@@ -1,4 +1,4 @@
-//! Port of the `// -- NURBS` banner section of ufbx.c (ufbx.c:27769-28241):
+//! Port of the `// -- NURBS` banner section of ufbx.c (ufbx.c:27777-28249):
 //! the basis weight/derivative helpers, `ufbxi_line_curve_imp`, and — under
 //! `feature = "tessellation"` (C: `UFBXI_FEATURE_TESSELLATION`) — the curve /
 //! surface tessellation contexts and `ufbxi_tessellate_nurbs_*_imp`. The
@@ -81,7 +81,7 @@ impl View<Vec2> {
     }
 }
 
-// ufbx.c:27771-27780 `ufbxi_nurbs_weight`
+// ufbx.c:27779-27788 `ufbxi_nurbs_weight`
 // C copies `ufbx_real_list` by value at the call sites and passes `&knots`;
 // the Rust caller passes a bounded read-only run over the same stored list.
 #[inline(always)]
@@ -114,7 +114,7 @@ pub(crate) fn nurbs_weight(
     (u - prev_u) / (next_u - prev_u)
 }
 
-// ufbx.c:27782-27789 `ufbxi_nurbs_deriv`
+// ufbx.c:27790-27797 `ufbxi_nurbs_deriv`
 #[inline(always)]
 pub(crate) fn nurbs_deriv(knots: Run<'_, Real, Const>, knot: usize, degree: usize) -> Real {
     if knot >= knots.len() {
@@ -132,7 +132,7 @@ pub(crate) fn nurbs_deriv(knots: Run<'_, Real, Const>, knot: usize, degree: usiz
     degree as Real / (next_u - prev_u)
 }
 
-// ufbx.c:27791-27795 `ufbxi_line_curve_imp`
+// ufbx.c:27799-27803 `ufbxi_line_curve_imp`
 // NOT gated: like the struct in C, it sits before `#if UFBXI_FEATURE_TESSELLATION`
 // (`ufbx_free_line_curve`/`ufbx_retain_line_curve` dereference it unconditionally).
 #[repr(C)]
@@ -142,7 +142,7 @@ pub(crate) struct LineCurveImp {
     pub magic: u32,
 }
 
-// ufbx.c:27797 `ufbx_static_assert(line_curve_imp_offset, offsetof(ufbxi_line_curve_imp, curve) == sizeof(ufbxi_refcount));`
+// ufbx.c:27805 `ufbx_static_assert(line_curve_imp_offset, offsetof(ufbxi_line_curve_imp, curve) == sizeof(ufbxi_refcount));`
 const _: () = assert!(core::mem::offset_of!(LineCurveImp, curve) == size_of::<Refcount>());
 
 // SAFETY: `#[repr(C)]` with `refcount` leading, `LINE_CURVE_IMP_MAGIC` is the
@@ -180,9 +180,9 @@ unsafe impl ImpHeader for LineCurveImp {
     }
 }
 
-// ufbx.c:27799 `#if UFBXI_FEATURE_TESSELLATION`
+// ufbx.c:27807 `#if UFBXI_FEATURE_TESSELLATION`
 
-// ufbx.c:27801-27817 `ufbxi_tessellate_curve_context`
+// ufbx.c:27809-27825 `ufbxi_tessellate_curve_context`
 #[cfg(feature = "tessellation")]
 #[repr(C)]
 pub(crate) struct InnerTessellateCurveContext {
@@ -388,7 +388,7 @@ impl TessellateCurveContext {
     }
 }
 
-// ufbx.c:27819-27838 `ufbxi_tessellate_surface_context`
+// ufbx.c:27827-27846 `ufbxi_tessellate_surface_context`
 #[cfg(feature = "tessellation")]
 #[repr(C)]
 pub(crate) struct InnerTessellateSurfaceContext {
@@ -548,7 +548,7 @@ impl TessellateSurfaceContext {
     }
 }
 
-// ufbx.c:27840-27931 `ufbxi_tessellate_nurbs_curve_imp`
+// ufbx.c:27848-27939 `ufbxi_tessellate_nurbs_curve_imp`
 #[cfg(feature = "tessellation")]
 #[inline(never)]
 pub(crate) fn tessellate_nurbs_curve_imp(
@@ -730,7 +730,7 @@ pub(crate) fn tessellate_nurbs_curve_imp(
     Ok(finished_imp)
 }
 
-// ufbx.c:27933-28239 `ufbxi_tessellate_nurbs_surface_imp`
+// ufbx.c:27941-28247 `ufbxi_tessellate_nurbs_surface_imp`
 #[cfg(feature = "tessellation")]
 #[inline(never)]
 pub(crate) fn tessellate_nurbs_surface_imp(
@@ -856,7 +856,7 @@ pub(crate) fn tessellate_nurbs_surface_imp(
         tc.result_view().push::<Vec3>(num_indices + 1),
     );
     // C checks `positions && normals` only after writing their zero elements
-    // (ufbx.c:27995-27996 vs 28141), so an allocation failure dereferences
+    // (ufbx.c:28003-28004 vs 28141), so an allocation failure dereferences
     // null there. The port folds both into this check: on success the order
     // is unobservable, on failure the load reports the error instead.
     ufbxi_check_err!(
@@ -1167,7 +1167,7 @@ pub(crate) fn tessellate_nurbs_surface_imp(
     mesh_view.vertex_uv().set_exists(true);
     // SAFETY: `uvs` is the checked non-null `num_indices + 1` push advanced
     // past its zero element, so `num_indices` initialized slots follow it.
-    // The `values` count is C's `dst_index` (ufbx.c:28165) and is NOT shown
+    // The `values` count is C's `dst_index` (ufbx.c:28173) and is NOT shown
     // here to be bounded by those slots (see the note above): the pair is
     // kept for C byte parity and no in-crate reader
     // iterates it. Values are only reached through `indices`, which is sound:
@@ -1362,4 +1362,4 @@ pub(crate) fn tessellate_nurbs_surface_imp(
     Ok(finished_imp)
 }
 
-// ufbx.c:28241 `#endif` (UFBXI_FEATURE_TESSELLATION)
+// ufbx.c:28249 `#endif` (UFBXI_FEATURE_TESSELLATION)

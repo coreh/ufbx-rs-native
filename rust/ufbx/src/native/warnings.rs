@@ -1,5 +1,5 @@
-//! Port of the `// -- Warnings` banner section (ufbx.c:4822-4894), plus the
-//! `uc`-context warning macros (ufbx.c:6673-6674; C defines them next to
+//! Port of the `// -- Warnings` banner section (ufbx.c:4829-4901), plus the
+//! `uc`-context warning macros (ufbx.c:6659-6660; C defines them next to
 //! `ufbxi_context` — the Rust forms take the context as an explicit first
 //! argument because `macro_rules!` hygiene cannot capture a call-site `uc`,
 //! same convention as the check macros in `native/error.rs`).
@@ -42,7 +42,7 @@ const _: () = {
     }
 };
 
-// ufbx.c:4824-4831 `ufbxi_warnings`
+// ufbx.c:4831-4838 `ufbxi_warnings`
 // NOT `Copy`/`Clone`: embeds an owning `Buf` (`tmp_stack`) — see PORTING.md
 // "Copy vs non-Copy structs".
 #[repr(C)]
@@ -152,7 +152,7 @@ pub(crate) unsafe fn opt_warnings_view<'a>(ws: *mut Warnings) -> Option<&'a Warn
     }
 }
 
-// ufbx.c:4833-4872 `ufbxi_vwarnf_imp`
+// ufbx.c:4840-4879 `ufbxi_vwarnf_imp`
 // C: `ufbxi_nodiscard static ufbxi_noinline int` — `return 1` becomes
 // `Ok(())`, the `ufbxi_check_err` failure path returns `Err(Fail)`.
 #[inline(never)]
@@ -251,7 +251,7 @@ pub(crate) fn vwarnf_imp(
     Ok(())
 }
 
-// ufbx.c:4874-4882 `ufbxi_warnf_imp` (variadic entry point — see
+// ufbx.c:4881-4889 `ufbxi_warnf_imp` (variadic entry point — see
 // `ufbxi_warnf_imp!` / `ufbxi_warnf!` / `ufbxi_warnf_tag!`).
 #[inline(never)]
 pub(crate) fn warnf_imp(
@@ -262,7 +262,7 @@ pub(crate) fn warnf_imp(
     args: &[PrintArg],
 ) -> Result<(), Fail> {
     // NOTE: `ws` may be `NULL` here, handled by `ufbxi_vwarnf()`
-    // C: `va_list args; // ufbxi_uninit` (ufbx.c:4876) — collapsed into `args`.
+    // C: `va_list args; // ufbxi_uninit` (ufbx.c:4883) — collapsed into `args`.
 
     vwarnf_imp(ws, type_, element_id, fmt, args)
 }
@@ -278,7 +278,7 @@ macro_rules! ufbxi_warnf_imp {
 }
 pub(crate) use ufbxi_warnf_imp;
 
-// ufbx.c:6673 `ufbxi_warnf(type, ...)` — C hardcodes `&uc->warnings`; the
+// ufbx.c:6659 `ufbxi_warnf(type, ...)` — C hardcodes `&uc->warnings`; the
 // Rust form takes the context as an explicit first argument (see module docs).
 // `warnings_view()` is a safe accessor, so the whole invocation is safe.
 macro_rules! ufbxi_warnf {
@@ -290,7 +290,7 @@ macro_rules! ufbxi_warnf {
 }
 pub(crate) use ufbxi_warnf;
 
-// ufbx.c:6674 `ufbxi_warnf_tag(type, element_id, ...)`
+// ufbx.c:6660 `ufbxi_warnf_tag(type, element_id, ...)`
 macro_rules! ufbxi_warnf_tag {
     ($uc:expr, $type:expr, $element_id:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {
         $crate::native::warnings::ufbxi_warnf_imp!(
@@ -300,7 +300,7 @@ macro_rules! ufbxi_warnf_tag {
 }
 pub(crate) use ufbxi_warnf_tag;
 
-// ufbx.c:4884-4893 `ufbxi_pop_warnings`
+// ufbx.c:4891-4900 `ufbxi_pop_warnings`
 #[inline(never)]
 pub(crate) unsafe fn pop_warnings(
     ws: *mut Warnings,

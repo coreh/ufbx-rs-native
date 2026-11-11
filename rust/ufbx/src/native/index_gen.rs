@@ -1,15 +1,15 @@
-//! Port of the `// -- Utility` banner section (ufbx.c:30083-30241) — the
+//! Port of the `// -- Utility` banner section (ufbx.c:30091-30249) — the
 //! vertex-stream index generator backing `ufbx_generate_indices`.
 //!
 //! The section holds the map comparator `ufbxi_map_cmp_vertex`
-//! (ufbx.c:30087-30099), the internal `ufbxi_vertex_stream` cursor struct
+//! (ufbx.c:30095-30107), the internal `ufbxi_vertex_stream` cursor struct
 //! (30101-30105) and `ufbxi_generate_indices` (30107-30227). The `#else`
-//! (feature-disabled) arm at ufbx.c:30231-30239 is ported here as well so the
+//! (feature-disabled) arm at ufbx.c:30239-30247 is ported here as well so the
 //! module's contract is complete in both feature configurations.
 //!
 //! The remainder of the C banner section — `ufbxi_free_scene_imp`,
 //! `ufbxi_init_ref` / `ufbxi_retain_ref` / `ufbxi_release_ref`,
-//! `ufbxi_uninitialized_options` (ufbx.c:30243-30311) and the
+//! `ufbxi_uninitialized_options` (ufbx.c:30251-30319) and the
 //! `ufbxi_check_opts_*` macros (30313-30332) — lives in `native/api.rs` and
 //! `native/error.rs` respectively, next to the entry points that use them.
 //!
@@ -43,7 +43,7 @@ use core::mem::size_of;
 #[cfg(feature = "index-gen")]
 use core::mem::MaybeUninit;
 
-// ufbx.c:30087-30099 `ufbxi_map_cmp_vertex`
+// ufbx.c:30095-30107 `ufbxi_map_cmp_vertex`
 // C-parity: the `uint64_t` loads are typed (aligned) in C — both operands are
 // 8-aligned in practice (`map.items` sits at a `ufbxi_alloc` base plus an
 // 8-multiple offset, and `packed_vertex` is either a `uint64_t` array or a
@@ -55,7 +55,7 @@ unsafe extern "C" fn map_cmp_vertex(
     vb: *const c_void,
 ) -> i32 {
     // SAFETY: `map_init` receives `&packed_size` as the comparator user pointer
-    // (ufbx.c:30163), so `user` addresses that live `usize`.
+    // (ufbx.c:30171), so `user` addresses that live `usize`.
     let size: usize = unsafe { *(user as *mut usize) };
     #[cfg(feature = "regression")]
     ufbx_assert!(size % 8 == 0);
@@ -82,7 +82,7 @@ unsafe extern "C" fn map_cmp_vertex(
     0
 }
 
-// ufbx.c:30101-30105 `ufbxi_vertex_stream`
+// ufbx.c:30109-30113 `ufbxi_vertex_stream`
 #[cfg(feature = "index-gen")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -157,16 +157,16 @@ impl View<VertexStream> {
     }
 }
 
-// ufbx.c:30118 `ufbxi_arraycount(local_streams)`
+// ufbx.c:30126 `ufbxi_arraycount(local_streams)`
 #[cfg(feature = "index-gen")]
 const LOCAL_STREAMS_COUNT: usize = 16;
-// ufbx.c:30115 `uint64_t local_packed_vertex[64]`
+// ufbx.c:30123 `uint64_t local_packed_vertex[64]`
 #[cfg(feature = "index-gen")]
 const LOCAL_PACKED_VERTEX_COUNT: usize = 64;
 
-// ufbx.c:30107-30227 `ufbxi_generate_indices`
+// ufbx.c:30115-30235 `ufbxi_generate_indices`
 // `allow(unused_assignments)`: C's `ufbxi_vertex_stream *streams = NULL;`
-// initializer (ufbx.c:30117) is kept even though both branches below assign it.
+// initializer (ufbx.c:30125) is kept even though both branches below assign it.
 #[cfg(feature = "index-gen")]
 #[allow(unused_assignments)]
 #[inline(never)]
@@ -235,7 +235,7 @@ pub(crate) unsafe fn generate_indices(
     };
 
     // C-parity: `packed_size` is a local whose ADDRESS is handed to
-    // `ufbxi_map_init` as the comparator's user pointer (ufbx.c:30163), so the
+    // `ufbxi_map_init` as the comparator's user pointer (ufbx.c:30171), so the
     // comparator reads the final value through that pointer.
     let mut packed_size: usize = 0;
     if !fail {
@@ -485,7 +485,7 @@ pub(crate) unsafe fn generate_indices(
     result_vertices
 }
 
-// ufbx.c:30231-30239 `ufbxi_generate_indices` (`#else` branch — feature disabled)
+// ufbx.c:30239-30247 `ufbxi_generate_indices` (`#else` branch — feature disabled)
 #[cfg(not(feature = "index-gen"))]
 #[inline(never)]
 pub(crate) unsafe fn generate_indices(

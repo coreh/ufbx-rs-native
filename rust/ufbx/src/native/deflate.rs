@@ -1,4 +1,4 @@
-//! Port of the `// -- DEFLATE implementation` banner section, ufbx.c:1848-3279
+//! Port of the `// -- DEFLATE implementation` banner section, ufbx.c:1848-3283
 //! (COMPLETE): lookup tables, the bit-stream reader (`ufbxi_bit_*` machinery),
 //! Huffman tree construction (`ufbxi_huff_build_imp` / `ufbxi_huff_build`, the
 //! `ufbxi_trees` overlay), static/dynamic tree init, `ufbxi_adler32`, the
@@ -63,7 +63,7 @@ pub(crate) const HUFF_MAX_EXTRA_SYMS: usize = 32;
 pub(crate) const HUFF_CODELEN_SYMS: usize = 19;
 pub(crate) const HUFF_MAX_COMBINED_SYMS: usize = 320;
 
-// ufbx.c:1890-1930 `ufbxi_bit_stream`
+// ufbx.c:1890-1931 `ufbxi_bit_stream`
 // NOTE: no `Clone`/`Copy` derive (trap #15 exception): `buffer`/`chunk_*` may
 // point into `local_buffer`, so a bitwise copy would dangle; the C code never
 // struct-assigns a `ufbxi_bit_stream` (verified — it is embedded by value in
@@ -102,10 +102,11 @@ pub(crate) struct BitStream {
     // Progress tracking, maybe `NULL` it not requested
     pub progress_cb: RawProgressCb,
 
-    // When `progress_cb.fn()` returns `false` set the `cancelled` flag and
-    // set the buffered bits to `cancel_bits`.
-    pub cancel_bits: u64,
-    pub cancelled: bool,
+    // When `progress_cb.fn()` returns `false`, set `nstop_error` to -28.
+    pub seen_end: bool,
+
+    // If set, the decoding has been cancelled, or we read past EOF
+    pub stop_error: i8,
 
     pub local_buffer: [u8; 256],
 }
@@ -149,12 +150,12 @@ impl BitStreamView {
         view_read!(self, chunk_yield)
     }
     #[inline(always)]
-    pub(crate) fn cancelled(&self) -> bool {
-        view_read!(self, cancelled)
+    pub(crate) fn stop_error(&self) -> i8 {
+        view_read!(self, stop_error)
     }
 }
 
-// C comment (ufbx.c:1932-1980):
+// C comment (ufbx.c:1933-1981):
 // Packed symbol information:
 //
 //   [0:5]   total_bits    // [fast=1] Number of bits in the symbol _including_ extra bits
@@ -204,10 +205,10 @@ impl BitStreamView {
 //
 // (*1) Never necessary if `fast_bits >= 10` due to `long_sym[]` covering all possible codes,
 //
-// ufbx.c:1981 `ufbxi_huff_sym`
+// ufbx.c:1982 `ufbxi_huff_sym`
 pub(crate) type HuffSym = u16;
 
-// ufbx.c:1983-1986 symbol accessor macros
+// ufbx.c:1984-1987 symbol accessor macros
 #[inline(always)]
 pub(crate) fn huff_sym_total_bits(sym: HuffSym) -> u32 {
     (sym as u32) & 0x1f
@@ -225,17 +226,17 @@ pub(crate) fn huff_sym_value(sym: HuffSym) -> u32 {
     (sym as u32) >> 8u32
 }
 
-// ufbx.c:1988-1992
+// ufbx.c:1989-1993
 pub(crate) const HUFF_SYM_END: u32 = 0x20;
 pub(crate) const HUFF_SYM_MATCH: u32 = 0x40;
 pub(crate) const HUFF_SYM_FAST: u32 = 0x80;
 
-// ufbx.c:1994 Error symbol, END (value 1)
+// ufbx.c:1995 Error symbol, END (value 1)
 pub(crate) const HUFF_ERROR_SYM: HuffSym = 0x0120;
-// ufbx.c:1995 Uninitialized symbol for regression, END (value 2)
+// ufbx.c:1996 Uninitialized symbol for regression, END (value 2)
 pub(crate) const HUFF_UNINITIALIZED_SYM: HuffSym = 0x0220;
 
-// ufbx.c:1997-2010 `ufbxi_huff_tree`
+// ufbx.c:1998-2011 `ufbxi_huff_tree`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct HuffTree {
@@ -253,7 +254,7 @@ pub(crate) struct HuffTree {
     pub end_of_block_bits: u32,
 }
 
-// ufbx.c:2012-2021 `ufbxi_trees`
+// ufbx.c:2013-2022 `ufbxi_trees`
 // C: anonymous union overlaying `struct { lit_length; dist; }` with
 // `ufbxi_huff_tree trees[2]` — BOTH members are read. Ported as the real
 // overlay (PORTING.md "Unions" table row 2012-2020): `[HuffTree; 2]` with
@@ -286,17 +287,17 @@ impl Trees {
     }
 }
 
-// ufbx.c:2023-2026 `ufbxi_inflate_retain_imp`
+// ufbx.c:2024-2027 `ufbxi_inflate_retain_imp`
 #[repr(C)]
 pub(crate) struct InflateRetainImp {
     pub initialized: bool,
     pub static_trees: Trees,
 }
 
-// ufbx.c:2028 `ufbx_static_assert(inflate_retain_size, ...)`
+// ufbx.c:2029 `ufbx_static_assert(inflate_retain_size, ...)`
 const _: () = assert!(size_of::<InflateRetainImp>() <= size_of::<InflateRetain>());
 
-// ufbx.c:2030-2037 `ufbxi_deflate_context`
+// ufbx.c:2031-2038 `ufbxi_deflate_context`
 #[repr(C)]
 pub(crate) struct InnerDeflateContext {
     pub stream: BitStream,
@@ -379,7 +380,7 @@ impl DeflateContext {
     }
 }
 
-// ufbx.c:2039-2049 `ufbxi_bit_reverse`
+// ufbx.c:2040-2050 `ufbxi_bit_reverse`
 #[inline(always)]
 pub(crate) fn bit_reverse(mask: u32, num_bits: u32) -> u32 {
     ufbxi_dev_assert!(num_bits <= 16);
@@ -391,7 +392,7 @@ pub(crate) fn bit_reverse(mask: u32, num_bits: u32) -> u32 {
     x >> (16 - num_bits)
 }
 
-// ufbx.c:2051-2086 `ufbxi_bit_chunk_refill`
+// ufbx.c:2052-2092 `ufbxi_bit_chunk_refill`
 #[inline(never)]
 pub(crate) unsafe fn bit_chunk_refill(s: &BitStreamView, ptr: *const u8) -> *const u8 {
     // `s.buffer` may point into `s.local_buffer` (see `bit_stream_init`), i.e.
@@ -427,7 +428,7 @@ pub(crate) unsafe fn bit_chunk_refill(s: &BitStreamView, ptr: *const u8) -> *con
     // Read more user data if the user supplied a `read_fn()`, otherwise
     // we assume the initial data chunk is the whole input buffer.
     // SAFETY: field reads through the live `s.get()` pointer (see fn header).
-    if unsafe { (*s.get()).read_fn.is_some() && !(*s.get()).cancelled } {
+    if unsafe { (*s.get()).read_fn.is_some() && (*s.get()).stop_error == 0 } {
         // SAFETY: field reads through the live `s.get()` pointer.
         let to_read = min_sz(
             unsafe { (*s.get()).input_left },
@@ -459,17 +460,27 @@ pub(crate) unsafe fn bit_chunk_refill(s: &BitStreamView, ptr: *const u8) -> *con
         }
     }
 
-    // Pad the rest with zeros
+    // Pad the rest with zeros, leaving at least 64 zeros of slack.
+    // If we end up here again after padding once, we're reading past EOF.
     if left < 64 {
-        // C: memset(s->buffer + left, 0, 64 - left)
-        // SAFETY: `left < 64 <= buffer_size`, so `buffer + left` and the `64 -
-        // left` bytes written stay within the buffer.
-        unsafe { core::ptr::write_bytes((*s.get()).buffer.add(left), 0, 64 - left) };
-        left = 64;
+        // SAFETY: field reads/writes through the live `s.get()` pointer.
+        unsafe {
+            if (*s.get()).seen_end {
+                (*s.get()).stop_error = -31;
+            }
+            (*s.get()).seen_end = true;
+        }
+        // C: memset(s->buffer + left, 0, 128 - left)
+        // SAFETY: `left < 64` and the buffer holds at least 256 bytes (the
+        // `local_buffer`, or a caller buffer `bit_stream_init` accepted only
+        // because it is larger), so `buffer + left` and the `128 - left`
+        // bytes written stay within it.
+        unsafe { core::ptr::write_bytes((*s.get()).buffer.add(left), 0, 128 - left) };
+        left = 128;
     }
 
     // SAFETY: field reads/writes through the live `s.get()` pointer;
-    // `64 <= left <= buffer_size` here (padded up to 64, and the read capped at
+    // `64 <= left <= buffer_size` here (padded up to 128, or the read capped at
     // `buffer_size - left`), so `buffer + (left - 8)` and `buffer + left` are
     // in-bounds one-past positions.
     unsafe {
@@ -481,7 +492,7 @@ pub(crate) unsafe fn bit_chunk_refill(s: &BitStreamView, ptr: *const u8) -> *con
     }
 }
 
-// ufbx.c:2088-2139 `ufbxi_bit_stream_init`
+// ufbx.c:2094-2146 `ufbxi_bit_stream_init`
 #[inline(never)]
 unsafe fn bit_stream_init(s: &BitStreamView, input: &InflateInput) {
     // `s.buffer` may point into `s.local_buffer` (set below), i.e. the
@@ -561,10 +572,15 @@ unsafe fn bit_stream_init(s: &BitStreamView, input: &InflateInput) {
         }
     }
 
+    // SAFETY: field writes through the live `s.get()` pointer.
+    unsafe {
+        (*s.get()).seen_end = false;
+        (*s.get()).stop_error = 0;
+    }
+
     // Clear the initial bit buffer
     // SAFETY: field writes through the live `s.get()` pointer.
     unsafe {
-        (*s.get()).cancelled = false;
         (*s.get()).bits = 0;
         (*s.get()).left = 0;
     }
@@ -580,7 +596,7 @@ unsafe fn bit_stream_init(s: &BitStreamView, input: &InflateInput) {
 
     // C-parity: `s->progress_interval + 8` wraps in size_t when
     // progress_interval == SIZE_MAX (progress_cb set + hint >= SIZE_MAX,
-    // ufbx.c:2115-2116); the pointer `+` likewise wraps in practice.
+    // ufbx.c:2121-2122); the pointer `+` likewise wraps in practice.
     // SAFETY: field reads through the live `s.get()` pointer; `chunk_end` and
     // `chunk_ptr` are two positions in the same chunk, so `offset_from` is in
     // bounds.
@@ -603,7 +619,7 @@ unsafe fn bit_stream_init(s: &BitStreamView, input: &InflateInput) {
     }
 }
 
-// ufbx.c:2141-2174 `ufbxi_bit_yield`
+// ufbx.c:2148-2181 `ufbxi_bit_yield`
 #[inline(never)]
 pub(crate) unsafe fn bit_yield(s: &BitStreamView, ptr: *const u8) -> *const u8 {
     // `s.buffer` may point into `s.local_buffer` (see `bit_stream_init`), i.e.
@@ -656,7 +672,7 @@ pub(crate) unsafe fn bit_yield(s: &BitStreamView, ptr: *const u8) -> *const u8 {
             // `ptr + 256` stay within that 256-byte field, which is also the
             // `write_bytes` target and length.
             unsafe {
-                (*s.get()).cancelled = true;
+                (*s.get()).stop_error = -28;
                 ptr = (*s.get()).local_buffer.as_ptr();
                 (*s.get()).buffer = (*s.get()).local_buffer.as_mut_ptr();
                 (*s.get()).buffer_size = size_of::<[u8; 256]>();
@@ -696,7 +712,7 @@ pub(crate) unsafe fn bit_yield(s: &BitStreamView, ptr: *const u8) -> *const u8 {
     ptr
 }
 
-// ufbx.c:2176-2194 `ufbxi_bit_refill`
+// ufbx.c:2183-2196 `ufbxi_bit_refill`
 #[inline(always)]
 pub(crate) unsafe fn bit_refill(
     p_bits: &mut u64,
@@ -714,12 +730,6 @@ pub(crate) unsafe fn bit_refill(
         // SAFETY: `bit_yield` takes this same `&BitStreamView` and the current
         // position `*p_data`.
         *p_data = unsafe { bit_yield(s, *p_data) };
-        if s.cancelled() {
-            // Force an end-of-block symbol when cancelled so we don't need an
-            // extra branch in the chunk decoding loop.
-            // SAFETY: `cancel_bits` read through the live `s.get()` pointer.
-            *p_bits = unsafe { (*s.get()).cancel_bits };
-        }
     }
 
     // See https://fgiesen.wordpress.com/2018/02/20/reading-bits-in-far-too-many-ways-part-2/
@@ -735,7 +745,7 @@ pub(crate) unsafe fn bit_refill(
     *p_left |= 56;
 }
 
-// ufbx.c:2196-2202 `ufbxi_macro_bit_refill_fast(m_bits, m_left, m_data, m_refill_bits)`
+// ufbx.c:2198-2204 `ufbxi_macro_bit_refill_fast(m_bits, m_left, m_data, m_refill_bits)`
 // See `ufbxi_bit_refill()`
 macro_rules! macro_bit_refill_fast {
     ($m_bits:ident, $m_left:ident, $m_data:ident, $m_refill_bits:expr) => {{
@@ -747,7 +757,7 @@ macro_rules! macro_bit_refill_fast {
 }
 pub(crate) use macro_bit_refill_fast;
 
-// ufbx.c:2204-2248 `ufbxi_bit_copy_bytes`
+// ufbx.c:2206-2250 `ufbxi_bit_copy_bytes`
 #[inline(never)]
 pub(crate) unsafe fn bit_copy_bytes(dst: *mut c_void, s: &BitStreamView, len: usize) -> i32 {
     // `s.buffer` may point into `s.local_buffer` (see `bit_stream_init`), i.e.
@@ -829,7 +839,7 @@ pub(crate) unsafe fn bit_copy_bytes(dst: *mut c_void, s: &BitStreamView, len: us
     // SAFETY: `read_fn` read through the live `s.get()` pointer.
     if unsafe { (*s.get()).read_fn.is_some() } {
         // C-parity: no clamp on `num_read` here (unlike ufbxi_bit_chunk_refill,
-        // ufbx.c:2068); a misbehaving read_fn wraps `input_left` in size_t and
+        // ufbx.c:2069); a misbehaving read_fn wraps `input_left` in size_t and
         // the function returns 0 below.
         // SAFETY: `read_fn` is `Some` (checked above); calling it honours the C
         // read-callback contract with its paired `read_user`, and `ptr`/`len`
@@ -843,11 +853,11 @@ pub(crate) unsafe fn bit_copy_bytes(dst: *mut c_void, s: &BitStreamView, len: us
     (num_read == len) as i32
 }
 
-// C comment (ufbx.c:2250-2252):
+// C comment (ufbx.c:2252-2254):
 // 0: Success
 // -1: Overfull
 // -2: Underfull
-// ufbx.c:2253-2453 `ufbxi_huff_build_imp`
+// ufbx.c:2255-2455 `ufbxi_huff_build_imp`
 #[inline(never)]
 pub(crate) fn huff_build_imp(
     tree: &mut HuffTree,
@@ -1077,11 +1087,11 @@ pub(crate) fn huff_build_imp(
     0
 }
 
-// C comment (ufbx.c:2455-2457):
+// C comment (ufbx.c:2457-2459):
 // 0: Success
 // -1: Overfull
 // -2: Underfull
-// ufbx.c:2458-2472 `ufbxi_huff_build`
+// ufbx.c:2460-2474 `ufbxi_huff_build`
 #[inline(never)]
 pub(crate) fn huff_build(
     tree: &mut HuffTree,
@@ -1110,7 +1120,7 @@ pub(crate) fn huff_build(
     )
 }
 
-// ufbx.c:2474-2508 `ufbxi_huff_decode_bits`
+// ufbx.c:2476-2510 `ufbxi_huff_decode_bits`
 // C: `static ufbxi_forceinline ufbxi_huff_sym`.
 #[inline(always)]
 fn huff_decode_bits(tree: &HuffTree, bits: u64, fast_bits: u32, fast_mask: u32) -> HuffSym {
@@ -1149,7 +1159,7 @@ fn huff_decode_bits(tree: &HuffTree, bits: u64, fast_bits: u32, fast_mask: u32) 
     }
 }
 
-// ufbx.c:2510-2538 `ufbxi_init_static_huff`
+// ufbx.c:2512-2540 `ufbxi_init_static_huff`
 // `input` may be absent during eager retain initialization.
 #[inline(never)]
 unsafe fn init_static_huff(trees: *mut Trees, input: Option<&InflateInput>) {
@@ -1202,7 +1212,7 @@ unsafe fn init_static_huff(trees: *mut Trees, input: Option<&InflateInput>) {
     ufbx_assert!(err == 0);
 }
 
-// ufbx.c:2540-2602 `ufbxi_decode_dynamic_huff_bits`
+// ufbx.c:2542-2604 `ufbxi_decode_dynamic_huff_bits`
 #[inline(never)]
 fn decode_dynamic_huff_bits(
     dc: &DeflateContext,
@@ -1224,8 +1234,8 @@ fn decode_dynamic_huff_bits(
         // SAFETY: the locals mirror the stream's `bits`/`left`/`chunk_ptr`, and
         // `dc.stream_view()` is `dc`'s own live bit-stream view.
         unsafe { bit_refill(&mut bits, &mut left, &mut data, dc.stream_view()) };
-        if dc.stream_view().cancelled() {
-            return -28;
+        if dc.stream_view().stop_error() != 0 {
+            return dc.stream_view().stop_error().into();
         }
 
         let sym: HuffSym = huff_decode_bits(
@@ -1296,7 +1306,7 @@ fn decode_dynamic_huff_bits(
     0
 }
 
-// ufbx.c:2603-2662 `ufbxi_init_dynamic_huff`
+// ufbx.c:2605-2664 `ufbxi_init_dynamic_huff`
 #[inline(never)]
 fn init_dynamic_huff(dc: &DeflateContext, trees: &mut Trees) -> isize {
     // `(*dc.get()).stream` holds a self-referential `buffer`→`local_buffer` pointer (see
@@ -1309,8 +1319,8 @@ fn init_dynamic_huff(dc: &DeflateContext, trees: &mut Trees) -> isize {
     // SAFETY: the locals mirror the stream's `bits`/`left`/`chunk_ptr`, and
     // `dc.stream_view()` is `dc`'s own live bit-stream view.
     unsafe { bit_refill(&mut bits, &mut left, &mut data, dc.stream_view()) };
-    if dc.stream_view().cancelled() {
-        return -28;
+    if dc.stream_view().stop_error() != 0 {
+        return dc.stream_view().stop_error().into();
     }
 
     trees.fast_bits = dc.fast_bits();
@@ -1336,8 +1346,8 @@ fn init_dynamic_huff(dc: &DeflateContext, trees: &mut Trees) -> isize {
             // SAFETY: the locals mirror the stream's `bits`/`left`/`chunk_ptr`,
             // and `dc.stream_view()` is `dc`'s own live bit-stream view.
             unsafe { bit_refill(&mut bits, &mut left, &mut data, dc.stream_view()) };
-            if dc.stream_view().cancelled() {
-                return -28;
+            if dc.stream_view().stop_error() != 0 {
+                return dc.stream_view().stop_error().into();
             }
         }
         code_lengths[DEFLATE_CODE_LENGTH_PERMUTATION[len_i] as usize] = (bits as u32 & 0x7) as u8;
@@ -1404,12 +1414,12 @@ fn init_dynamic_huff(dc: &DeflateContext, trees: &mut Trees) -> isize {
     0
 }
 
-// ufbx.c:2664-2803 `ufbxi_adler32`
+// ufbx.c:2666-2805 `ufbxi_adler32`
 // C-parity: C has three inner-loop variants — SSE (`UFBXI_HAS_SSE`), a scalar
 // 64-bit SWAR loop (`UFBX_LITTLE_ENDIAN`), and the plain byte loop. All three
 // produce bit-identical sums (the SIMD/SWAR forms are pure strength
 // reductions of the same modular arithmetic); the Rust port carries the SWAR
-// branch (ufbx.c:2746-2790) on little-endian targets and the plain loop
+// branch (ufbx.c:2748-2792) on little-endian targets and the plain loop
 // otherwise — the SSE branch is intentionally not ported.
 #[inline(never)]
 pub(crate) fn adler32(data: &[u8]) -> u32 {
@@ -1443,7 +1453,7 @@ pub(crate) fn adler32(data: &[u8]) -> u32 {
             p += 1;
         }
 
-        // ufbx.c:2746-2790 `#elif UFBX_LITTLE_ENDIAN` scalar SWAR branch
+        // ufbx.c:2748-2792 `#elif UFBX_LITTLE_ENDIAN` scalar SWAR branch
         #[cfg(target_endian = "little")]
         {
             loop {
@@ -1529,7 +1539,7 @@ pub(crate) fn adler32(data: &[u8]) -> u32 {
     ((b << 16) | (a & 0xffff)) as u32
 }
 
-// ufbx.c:2805-2904 `ufbxi_inflate_block_slow`
+// ufbx.c:2807-2907 `ufbxi_inflate_block_slow`
 #[inline(never)]
 pub(crate) unsafe fn inflate_block_slow(
     dc: &DeflateContext,
@@ -1567,6 +1577,9 @@ pub(crate) unsafe fn inflate_block_slow(
         // SAFETY: the locals mirror the stream's `bits`/`left`/`chunk_ptr`, and
         // `dc.stream_view()` is `dc`'s own live bit-stream view.
         unsafe { bit_refill(&mut bits, &mut left, &mut data, dc.stream_view()) };
+        if dc.stream_view().stop_error() != 0 {
+            return dc.stream_view().stop_error().into();
+        }
         let sym_bits = bits;
 
         let sym0: HuffSym = huff_decode_bits(trees.lit_length(), bits, fast_bits, fast_mask);
@@ -1697,12 +1710,12 @@ pub(crate) unsafe fn inflate_block_slow(
     1
 }
 
-// ufbx.c:2906 `ufbx_static_assert(inflate_huff_fast_bits, ...)`
+// ufbx.c:2909 `ufbx_static_assert(inflate_huff_fast_bits, ...)`
 const _: () = assert!(HUFF_FAST_BITS <= 11); // `fast lit, fast len, slow dist` in 56 bits
-                                             // ufbx.c:2907 `ufbx_static_assert(inflate_huff_long_bits, ...)`
+                                             // ufbx.c:2910 `ufbx_static_assert(inflate_huff_long_bits, ...)`
 const _: () = assert!(HUFF_FAST_BITS + HUFF_MAX_LONG_BITS >= 15); // Largest code fits in a single long lookup
 
-// ufbx.c:2909-3091 `ufbxi_inflate_block_fast`
+// ufbx.c:2912-3094 `ufbxi_inflate_block_fast`
 // Optimized version of `ufbxi_inflate_block_slow()`.
 // Has a lot of assumptions (see asserts) and does not call _any_ (even forceinlined) functions.
 #[inline(never)]
@@ -1719,7 +1732,7 @@ pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: *mut Trees) 
     // built `Trees` that stays borrowable for this call.
     let trees = unsafe { &*trees };
 
-    ufbxi_dev_assert!(!dc.stream_view().cancelled());
+    ufbxi_dev_assert!(dc.stream_view().stop_error() == 0);
     ufbxi_dev_assert!(trees.fast_bits == HUFF_FAST_BITS);
     // SAFETY: `chunk_yield` and `chunk_ptr` are two positions in the same chunk,
     // so `offset_from` is in bounds.
@@ -2008,10 +2021,10 @@ pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: *mut Trees) 
     1
 }
 
-// ufbx.c:3094-3101 `ufbxi_inflate_init_retain`
+// ufbx.c:3097-3104 `ufbxi_inflate_init_retain`
 pub(crate) unsafe fn inflate_init_retain(retain: *mut InflateRetain) {
     // SAFETY: the caller provides writable `InflateRetain` storage large
-    // enough for `InflateRetainImp` (layout asserted at ufbx.c:2028). Keep the
+    // enough for `InflateRetainImp` (layout asserted at ufbx.c:2029). Keep the
     // projection raw so initializing the cached tree does not assert an
     // exclusive Rust borrow over caller-owned retain storage.
     let ret_imp = retain.cast::<InflateRetainImp>();
@@ -2023,7 +2036,7 @@ pub(crate) unsafe fn inflate_init_retain(retain: *mut InflateRetain) {
     }
 }
 
-// C comment (ufbx.c:3103-3130):
+// C comment (ufbx.c:3106-3133):
 // TODO: Error codes should have a quick test if the destination buffer overflowed
 // Returns actual number of decompressed bytes or negative error:
 // -1: Bad compression method (ZLIB header)
@@ -2052,7 +2065,8 @@ pub(crate) unsafe fn inflate_init_retain(retain: *mut InflateRetain) {
 // -28: Cancelled
 // -29: Invalid ufbx_inflate_input.internal_fast_bits value
 // -30: Bad window size (ZLIB header)
-// ufbx.c:3131-3276 `ufbx_inflate` (public entry; C ABI shim lives in capi.rs)
+// -31: Truncated stream
+// ufbx.c:3135-3280 `ufbx_inflate` (public entry; C ABI shim lives in capi.rs)
 pub(crate) unsafe fn inflate(
     dst: *mut c_void,
     dst_size: usize,
@@ -2072,19 +2086,10 @@ pub(crate) unsafe fn inflate(
     let input = unsafe { &*input };
 
     let mut err: isize;
-    // C: `ufbxi_deflate_context dc;` (uninitialized). Zero-init: C never reads
-    // uninit fields except `stream.cancel_bits`, which upstream never writes —
-    // it is read on cancellation (ufbx.c:2184) as stack garbage. Zero-init pins
-    // that read to 0 (benign: cancellation is re-checked after every block).
-    // PORT DIVERGENCE (ufbx.c:2184): because the block loop checks
-    // `err < 0` before `dc.stream_view().cancelled()` (ufbx.c:3242-3245), C's garbage
-    // bits can produce a data-dependent decode error (-10/-11/-12/-13) before
-    // the -28 cancel return; pinned-0 bits make the mid-block cancellation
-    // return code deterministic here, which may differ from a given C build.
-    // No deterministic port can reproduce C's uninit read.
+    // C: `ufbxi_deflate_context dc;` (uninitialized). C never reads a field
+    // before writing it, so the zero-init is unobservable.
     // SAFETY: `DeflateContext` wraps `MaybeUninit<InnerDeflateContext>`, whose
-    // all-zero bit pattern is a valid `MaybeUninit`, and the zero-init is the
-    // intended C-parity initial state (see the note above).
+    // all-zero bit pattern is a valid `MaybeUninit`.
     let dc: DeflateContext = unsafe { core::mem::zeroed() };
     // SAFETY: `dc.stream_view()` is `dc`'s own live bit-stream view, and `input`
     // is the borrow established above.
@@ -2111,8 +2116,8 @@ pub(crate) unsafe fn inflate(
     // SAFETY: the locals mirror the stream's `bits`/`left`/`chunk_ptr`, and
     // `dc.stream_view()` is `dc`'s own live bit-stream view.
     unsafe { bit_refill(&mut bits, &mut left, &mut data, dc.stream_view()) };
-    if dc.stream_view().cancelled() {
-        return -28;
+    if dc.stream_view().stop_error() != 0 {
+        return dc.stream_view().stop_error().into();
     }
 
     // Zlib header
@@ -2140,8 +2145,8 @@ pub(crate) unsafe fn inflate(
         // SAFETY: the locals mirror the stream's `bits`/`left`/`chunk_ptr`, and
         // `dc.stream_view()` is `dc`'s own live bit-stream view.
         unsafe { bit_refill(&mut bits, &mut left, &mut data, dc.stream_view()) };
-        if dc.stream_view().cancelled() {
-            return -28;
+        if dc.stream_view().stop_error() != 0 {
+            return dc.stream_view().stop_error().into();
         }
 
         // Block header: [0:1] BFINAL [1:3] BTYPE
@@ -2256,8 +2261,8 @@ pub(crate) unsafe fn inflate(
                 }
 
                 // `ufbxi_inflate_block()` returns normally on cancel so check it here
-                if dc.stream_view().cancelled() {
-                    return -28;
+                if dc.stream_view().stop_error() != 0 {
+                    return dc.stream_view().stop_error().into();
                 }
 
                 if err == 0 {
@@ -2288,8 +2293,8 @@ pub(crate) unsafe fn inflate(
         // SAFETY: the locals mirror the stream's `bits`/`left`/`chunk_ptr`, and
         // `dc.stream_view()` is `dc`'s own live bit-stream view.
         unsafe { bit_refill(&mut bits, &mut left, &mut data, dc.stream_view()) };
-        if dc.stream_view().cancelled() {
-            return -28;
+        if dc.stream_view().stop_error() != 0 {
+            return dc.stream_view().stop_error().into();
         }
 
         if !input.no_checksum {
@@ -2317,7 +2322,7 @@ pub(crate) unsafe fn inflate(
     unsafe { dc.out_ptr().offset_from(dc.out_begin()) }
 }
 
-// ufbx.c:3278 `#endif // !defined(ufbx_inflate)` — END of the DEFLATE section.
+// ufbx.c:3282 `#endif // !defined(ufbx_inflate)` — END of the DEFLATE section.
 
 #[cfg(test)]
 mod tests {

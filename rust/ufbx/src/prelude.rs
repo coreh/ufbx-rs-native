@@ -266,7 +266,7 @@ impl<T> Deref for Ref<T> {
 /// Layout twin of [`String`] for values that cross the public boundary, and it
 /// carries NO per-leaf discipline of its own: `data` is whatever the caller
 /// stored, and `length` may be the `SIZE_MAX` NUL-terminated sentinel that
-/// `ufbxi_check_string` normalizes (ufbx.c:26500). Hence no `bytes()` here —
+/// `ufbxi_check_string` normalizes (ufbx.c:26508). Hence no `bytes()` here —
 /// a byte run is only recoverable under a caller promise. Strings that have
 /// passed `ufbxi_check_string` or the string pool are [`String`].
 #[repr(C)]
@@ -739,7 +739,7 @@ impl<M: crate::native::view::Mode> crate::native::view::View<String, M> {
         // SAFETY: per the mint's per-leaf discipline a viewed `String` field
         // holds a valid `ufbx_string`: `data` addresses `length` readable
         // bytes that stay live and unwritten while this view borrow lasts
-        // (interned pool strings are never moved or rewritten; ufbx.c:4897).
+        // (interned pool strings are never moved or rewritten; ufbx.c:4904).
         unsafe { slice_from_ptr(self.data(), self.length()) }
     }
 }
@@ -867,7 +867,7 @@ impl Debug for String {
 #[repr(C)]
 // Clone/Copy: C `ufbx_blob` assignment is a memcpy (PORTING.md checklist #15);
 // the native port copies `ufbx_prop` (which embeds one) by value, e.g. the
-// property sort at ufbx.c:11881 and `ufbxi_deduplicate_properties` ufbx.c:11894.
+// property sort at ufbx.c:11877 and `ufbxi_deduplicate_properties` ufbx.c:11890.
 #[derive(Clone, Copy)]
 pub struct Blob {
     // pub(crate): the native string-pool port interns blob payloads in place

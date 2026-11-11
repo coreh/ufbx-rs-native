@@ -1,10 +1,10 @@
-//! Port of the `// -- Allocator` banner section (ufbx.c:3614-3815), plus its
+//! Port of the `// -- Allocator` banner section (ufbx.c:3618-3819), plus its
 //! two satellites:
 //! - the default global allocator `ufbx_malloc`/`ufbx_realloc`/`ufbx_free`
 //!   (ufbx.c:370-386 — macros over libc in the default build; the
 //!   `UFBX_NO_MALLOC` / `UFBX_EXTERNAL_MALLOC` / user-macro forks are not
 //!   exposed as cargo features),
-//! - `ufbxi_init_ator` (ufbx.c:6936-6953 — C defines it next to
+//! - `ufbxi_init_ator` (ufbx.c:6922-6939 — C defines it next to
 //!   `ufbxi_context`, but it is pure allocator setup and every non-context
 //!   user (`ufbxi_begin_file_context`, caches, baking) reaches it through
 //!   this module).
@@ -76,7 +76,7 @@ pub(crate) unsafe fn ufbx_free(ptr: *mut c_void, old_size: usize) {
 
 // -- Allocator
 
-// ufbx.c:3616-3622
+// ufbx.c:3620-3626
 // C comment: Returned for zero size allocations, place in the constant data
 // to catch writes to bad allocations.
 // C-parity: C returns `(void*)ufbxi_zero_size_buffer` — a const object with
@@ -107,23 +107,23 @@ pub(crate) static ZERO_SIZE_BUFFER: ZeroSizeBuffer<4096> = ZeroSizeBuffer([0; 40
 #[cfg(not(feature = "regression"))]
 pub(crate) static ZERO_SIZE_BUFFER: ZeroSizeBuffer<64> = ZeroSizeBuffer([0; 64]);
 
-// ufbx.c:3624-3627 `ufbxi_align_to_mask`
+// ufbx.c:3628-3631 `ufbxi_align_to_mask`
 #[inline(always)]
 pub(crate) fn align_to_mask(value: usize, align_mask: usize) -> usize {
     // C: `value + (((size_t)0 - value) & align_mask)` — unsigned wrap.
     value.wrapping_add(0usize.wrapping_sub(value) & align_mask)
 }
 
-// ufbx.c:3629-3633 `ufbxi_size_align_mask`
+// ufbx.c:3633-3637 `ufbxi_size_align_mask`
 #[inline(always)]
 pub(crate) fn size_align_mask(size: usize) -> usize {
     // Align to the all bits below the lowest set one in `size` up to the maximum alignment.
     ((size ^ size.wrapping_sub(1)) >> 1) & (MAXIMUM_ALIGNMENT - 1)
 }
 
-// ufbx.c:3635-3645 `ufbxi_allocator`
+// ufbx.c:3639-3649 `ufbxi_allocator`
 // `Clone, Copy` so C by-value copies (e.g. `ufbxi_release_ref`,
-// ufbx.c:30289-30297) stay memcpy-like `=` (PORTING.md checklist #15).
+// ufbx.c:30297-30305) stay memcpy-like `=` (PORTING.md checklist #15).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Allocator {
@@ -209,7 +209,7 @@ impl AllocatorView {
     }
 }
 
-// ufbx.c:3647-3654 `ufbxi_does_overflow`
+// ufbx.c:3651-3658 `ufbxi_does_overflow`
 #[inline(always)]
 pub(crate) fn does_overflow(total: usize, a: usize, b: usize) -> bool {
     // If `a` and `b` have at most 4 bits per `size_t` byte, the product can't overflow.
@@ -221,7 +221,7 @@ pub(crate) fn does_overflow(total: usize, a: usize, b: usize) -> bool {
     false
 }
 
-// ufbx.c:3656-3696 `ufbxi_alloc_size`
+// ufbx.c:3660-3700 `ufbxi_alloc_size`
 //
 // The `&AllocatorView` param carries liveness and write-capable provenance of
 // the allocator, so the fn is safe; the residual `unsafe` blocks below reach
@@ -230,7 +230,7 @@ pub(crate) fn does_overflow(total: usize, a: usize, b: usize) -> bool {
 //
 // Those residual blocks rest on an `Allocator` TYPE INVARIANT rather than on a
 // per-call obligation: every `Allocator` is established by `init_ator`
-// (ufbx.c:6936-6953), which wires the `error` slot to a live `ufbx_error`
+// (ufbx.c:6922-6939), which wires the `error` slot to a live `ufbx_error`
 // outliving the allocator, the `name` slot to a `'static` NUL-terminated
 // string, and `ator.allocator` to the caller's `ufbx_allocator` — whose
 // callbacks ufbx contracts to be valid for the allocator's lifetime. Every
@@ -278,9 +278,9 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
         // any failing-allocation path, so this is a write-capable mint of it.
         // C requires that too: the `ufbxi_report_err_msg!` just above bottoms
         // out in `ufbxi_fail_imp_err`, which reads `err->description.data`
-        // unguarded (ufbx.c:3413). `ufbxi_init_ator` (ufbx.c:6947) only ever
+        // unguarded (ufbx.c:3417). `ufbxi_init_ator` (ufbx.c:6933) only ever
         // stores a real error slot; the `ator.error = NULL` stores
-        // (ufbx.c:25389, 26424) back retained, free-only refcount buffers
+        // (ufbx.c:25397, 26424) back retained, free-only refcount buffers
         // whose allocator never allocates. `ator.name()` is its NUL-terminated
         // allocator name, the `PrintArg::c_str` contract.
         unsafe {
@@ -303,9 +303,9 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
         // any failing-allocation path, so this is a write-capable mint of it.
         // C requires that too: the `ufbxi_report_err_msg!` just above bottoms
         // out in `ufbxi_fail_imp_err`, which reads `err->description.data`
-        // unguarded (ufbx.c:3413). `ufbxi_init_ator` (ufbx.c:6947) only ever
+        // unguarded (ufbx.c:3417). `ufbxi_init_ator` (ufbx.c:6933) only ever
         // stores a real error slot; the `ator.error = NULL` stores
-        // (ufbx.c:25389, 26424) back retained, free-only refcount buffers
+        // (ufbx.c:25397, 26424) back retained, free-only refcount buffers
         // whose allocator never allocates. `ator.name()` is its NUL-terminated
         // allocator name, the `PrintArg::c_str` contract.
         unsafe {
@@ -354,9 +354,9 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
         // any failing-allocation path, so this is a write-capable mint of it.
         // C requires that too: the `ufbxi_report_err_msg!` just above bottoms
         // out in `ufbxi_fail_imp_err`, which reads `err->description.data`
-        // unguarded (ufbx.c:3413). `ufbxi_init_ator` (ufbx.c:6947) only ever
+        // unguarded (ufbx.c:3417). `ufbxi_init_ator` (ufbx.c:6933) only ever
         // stores a real error slot; the `ator.error = NULL` stores
-        // (ufbx.c:25389, 26424) back retained, free-only refcount buffers
+        // (ufbx.c:25397, 26424) back retained, free-only refcount buffers
         // whose allocator never allocates. `ator.name()` is its NUL-terminated
         // allocator name, the `PrintArg::c_str` contract.
         unsafe {
@@ -383,12 +383,12 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
     ptr
 }
 
-// ufbx.c:3699-3740 `ufbxi_realloc_size`
+// ufbx.c:3703-3744 `ufbxi_realloc_size`
 // (C forward-declares `ufbxi_free_size` at 3698; no Rust analogue needed.)
 //
 // The `&AllocatorView` param carries the allocator's liveness and write-capable
 // provenance, and the `Allocator` type invariant established by `init_ator`
-// (ufbx.c:6936-6953 — live `error` slot, `'static` NUL-terminated `name`,
+// (ufbx.c:6922-6939 — live `error` slot, `'static` NUL-terminated `name`,
 // caller-supplied callbacks valid for the allocator's lifetime; see
 // `alloc_size`) covers the slot reads and callback dispatch below.
 //
@@ -483,7 +483,7 @@ pub(crate) unsafe fn realloc_size(
             // because the only live caller (`grow_array_size`) never shrinks —
             // a shrinking call through this branch would copy past the new
             // block, mirroring the same latent assumption of the C-parity
-            // `memcpy` (ufbx.c:3725). Two live allocations cannot overlap.
+            // `memcpy` (ufbx.c:3729). Two live allocations cannot overlap.
             unsafe {
                 core::ptr::copy_nonoverlapping(old_ptr as *const u8, ptr as *mut u8, old_total)
             };
@@ -519,11 +519,11 @@ pub(crate) unsafe fn realloc_size(
     ptr
 }
 
-// ufbx.c:3742-3766 `ufbxi_free_size`
+// ufbx.c:3746-3770 `ufbxi_free_size`
 //
 // The `&AllocatorView` param carries the allocator's liveness and write-capable
 // provenance, and the `Allocator` type invariant established by `init_ator`
-// (ufbx.c:6936-6953 — caller-supplied callbacks valid for the allocator's
+// (ufbx.c:6922-6939 — caller-supplied callbacks valid for the allocator's
 // lifetime; see `alloc_size`) covers the slot reads and callback dispatch
 // below.
 //
@@ -576,7 +576,7 @@ pub(crate) unsafe fn free_size(ator: &AllocatorView, size: usize, ptr: *mut c_vo
     }
 }
 
-// ufbx.c:3768-3787 `ufbxi_grow_array_size`
+// ufbx.c:3772-3791 `ufbxi_grow_array_size`
 // C: `ufbxi_noinline ufbxi_nodiscard static bool`; `p_ptr` is a `void *`
 // pointing at the caller's `T *` slot, read/written via `*(void**)p_ptr`.
 //
@@ -647,13 +647,13 @@ pub(crate) unsafe fn grow_array_size(
     true
 }
 
-// ufbx.c:3789-3798 `ufbxi_free_ator`
+// ufbx.c:3793-3802 `ufbxi_free_ator`
 //
 // The `&AllocatorView` param discharges liveness and provenance, but the view
 // is a freely copied, interior-mutable handle mintable from safe accessors
 // (`uc.ator_tmp_view()`, …), so it cannot carry the remaining obligation: that
 // this is the allocator's FINAL teardown. The body invokes the user's
-// `free_allocator_fn` (ufbx.c:3796), which ufbx contracts to call exactly once
+// `free_allocator_fn` (ufbx.c:3800), which ufbx contracts to call exactly once
 // per allocator — a second call is a user-side double free. That obligation
 // stays declared on the signature, as on the sibling teardowns `buf_free`,
 // `map_free` and `string_pool_temp_free`.
@@ -681,18 +681,18 @@ pub(crate) unsafe fn free_ator(ator: &AllocatorView) {
     }
 }
 
-// -- Typed wrappers (ufbx.c:3800-3806)
+// -- Typed wrappers (ufbx.c:3804-3810)
 //
 // C: `#define ufbxi_alloc(ator, type, n) ufbxi_maybe_null((type*)ufbxi_alloc_size((ator), sizeof(type), (n)))`
 // The `sizeof(type)` argument becomes a generic parameter.
 //
-// NOTE: `ufbxi_alloc_zero` (ufbx.c:3801) and `ufbxi_realloc_zero` (ufbx.c:3803)
+// NOTE: `ufbxi_alloc_zero` (ufbx.c:3805) and `ufbxi_realloc_zero` (ufbx.c:3807)
 // are DEAD macros upstream: they expand to `ufbxi_alloc_zero_size` /
 // `ufbxi_realloc_zero_size`, which are not defined anywhere in ufbx.c, and the
 // macros have zero call sites (any use would fail to compile in C too). Not
 // ported; revisit if an upstream sync adds the backing functions.
 
-// ufbx.c:3800 `ufbxi_alloc(ator, type, n)`
+// ufbx.c:3804 `ufbxi_alloc(ator, type, n)`
 //
 // The `&AllocatorView` param carries the allocator's liveness and write-capable
 // provenance, which is the whole contract `alloc_size` needs, so the fn is safe.
@@ -701,7 +701,7 @@ pub(crate) fn alloc<T>(ator: &AllocatorView, n: usize) -> *mut T {
     ufbxi_maybe_null!(alloc_size(ator, size_of::<T>(), n) as *mut T)
 }
 
-// ufbx.c:3802 `ufbxi_realloc(ator, type, old_ptr, old_n, n)`
+// ufbx.c:3806 `ufbxi_realloc(ator, type, old_ptr, old_n, n)`
 // C-parity: the `ufbxi_realloc` macro has zero call sites in ufbx.c (C never
 // warns about an unexpanded macro); kept for 1:1 coverage of the alloc family.
 //
@@ -731,7 +731,7 @@ pub(crate) unsafe fn realloc<T>(
     } as *mut T)
 }
 
-// ufbx.c:3804 `ufbxi_free(ator, type, ptr, n)`
+// ufbx.c:3808 `ufbxi_free(ator, type, ptr, n)`
 //
 // The `Option<&AllocatorView>` param carries the allocator's liveness and
 // write-capable provenance; `None` is C's NULL allocator slot, which the
@@ -751,7 +751,7 @@ pub(crate) unsafe fn realloc<T>(
 pub(crate) unsafe fn free<T>(ator: Option<&AllocatorView>, ptr: *mut T, n: usize) {
     ufbx_assert!(size_of::<T>() > 0);
     // C-parity: `ufbxi_free_size` returns before it reads `ator` when `n == 0`,
-    // and `ufbxi_map_free` (ufbx.c:4421) relies on that — a never-grown map
+    // and `ufbxi_map_free` (ufbx.c:4428) relies on that — a never-grown map
     // releases its zero-length entry block through a NULL `ator` slot, which
     // arrives here as `None`; `free_size` takes the same `n == 0` return.
     if n == 0 {
@@ -767,7 +767,7 @@ pub(crate) unsafe fn free<T>(ator: Option<&AllocatorView>, ptr: *mut T, n: usize
     }
 }
 
-// ufbx.c:3806 `ufbxi_grow_array(ator, p_ptr, p_cap, n)` — `sizeof(**(p_ptr))`
+// ufbx.c:3810 `ufbxi_grow_array(ator, p_ptr, p_cap, n)` — `sizeof(**(p_ptr))`
 //
 // The `&AllocatorView` param carries the allocator's liveness and write-capable
 // provenance; the fn stays `unsafe` for `p_ptr`/`p_cap`, the same pair of raw
@@ -791,7 +791,7 @@ pub(crate) unsafe fn grow_array<T>(
     unsafe { grow_array_size(ator, size_of::<T>(), p_ptr as *mut c_void, p_cap, n) }
 }
 
-// ufbx.c:3808-3815 implementation-header magic values
+// ufbx.c:3812-3819 implementation-header magic values
 pub(crate) const SCENE_IMP_MAGIC: u32 = 0x58424655;
 pub(crate) const MESH_IMP_MAGIC: u32 = 0x48534d55;
 pub(crate) const LINE_CURVE_IMP_MAGIC: u32 = 0x55434c55;
@@ -809,7 +809,7 @@ pub(crate) const BUF_CHUNK_IMP_MAGIC: u32 = 0x46554255;
 #[allow(dead_code)]
 pub(crate) const NO_ATOR_OPTS: Option<&'static View<RawAllocatorOpts, Const>> = None;
 
-// ufbx.c:6936-6953 `ufbxi_init_ator`
+// ufbx.c:6922-6939 `ufbxi_init_ator`
 //
 // The `&AllocatorView` param carries liveness and write-capable provenance of
 // the allocator this fn fills in, and `Option<&View<RawAllocatorOpts, M>>` is

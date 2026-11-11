@@ -1,6 +1,6 @@
-//! Port of the `// -- Binary parsing` banner section (ufbx.c:8607-…).
+//! Port of the `// -- Binary parsing` banner section (ufbx.c:8599-…).
 //!
-//! PORTED: ufbx.c:8607-9402 — the whole `// -- Binary parsing` section: the
+//! PORTED: ufbx.c:8599-9397 — the whole `// -- Binary parsing` section: the
 //! endian-swap layer (`ufbxi_swap_endian`, `ufbxi_swap_endian_array`,
 //! `ufbxi_swap_endian_value`), the post-7000 array converter
 //! (`ufbxi_binary_convert_array`), the pre-7000 multivalue array reader
@@ -106,7 +106,7 @@ macro_rules! ufbxi_cast_f64_to_i64 {
     };
 }
 
-// ufbx.c:8609-8645 `ufbxi_swap_endian`
+// ufbx.c:8601-8637 `ufbxi_swap_endian`
 // C: `ufbxi_nodiscard static ufbxi_noinline char *` — returns NULL on failure.
 #[inline(never)]
 #[must_use]
@@ -190,7 +190,7 @@ pub(crate) fn swap_endian(uc: &Context, src: &[u8], count: usize, elem_size: usi
 }
 
 // Swap the endianness of an array typed with a lowercase letter
-// ufbx.c:8648-8655 `ufbxi_swap_endian_array`
+// ufbx.c:8640-8647 `ufbxi_swap_endian_array`
 #[inline(never)]
 #[must_use]
 pub(crate) fn swap_endian_array(uc: &Context, src: &[u8], count: usize, type_: u8) -> *const u8 {
@@ -217,7 +217,7 @@ pub(crate) fn swapped_value_size(type_: u8) -> usize {
 }
 
 // Swap the endianness of a single value (shallow, swaps string/array header words)
-// ufbx.c:8658-8668 `ufbxi_swap_endian_value`
+// ufbx.c:8650-8660 `ufbxi_swap_endian_value`
 #[inline(never)]
 #[must_use]
 pub(crate) fn swap_endian_value(uc: &Context, src: &[u8], type_: u8) -> *const u8 {
@@ -233,7 +233,7 @@ pub(crate) fn swap_endian_value(uc: &Context, src: &[u8], type_: u8) -> *const u
 
 // Read and convert a post-7000 FBX data array into a different format. `src_type` may be equal to `dst_type`
 // if the platform is not binary compatible with the FBX data representation.
-// ufbx.c:8672-8764 `ufbxi_binary_convert_array`
+// ufbx.c:8664-8756 `ufbxi_binary_convert_array`
 // C returns `int`: 1 on success, 0 on failure. The `default:` arms return 0
 // WITHOUT recording an error (and with `maybe_uc == NULL` so can they not) —
 // `Err(Fail::unrecorded())` carries no payload, so that maps directly.
@@ -478,7 +478,7 @@ pub(crate) unsafe fn binary_convert_array(
 }
 
 // Read pre-7000 separate properties as an array.
-// ufbx.c:8767-8873 `ufbxi_binary_parse_multivalue_array`
+// ufbx.c:8759-8865 `ufbxi_binary_parse_multivalue_array`
 #[inline(never)]
 pub(crate) unsafe fn binary_parse_multivalue_array(
     uc: &Context,
@@ -693,7 +693,7 @@ pub(crate) unsafe fn binary_parse_multivalue_array(
     Ok(())
 }
 
-// ufbx.c:8875-8895 `ufbxi_push_array_data`
+// ufbx.c:8867-8890 `ufbxi_push_array_data`
 // C: `ufbxi_nodiscard ufbxi_noinline static void *` — returns NULL on failure.
 #[inline(never)]
 #[must_use]
@@ -707,6 +707,12 @@ pub(crate) fn push_array_data(
     // C: `uint32_t flags = info->flags;` (widened from the `uint8_t` field).
     let flags: u32 = info.flags as u32;
     if flags & ARRAY_FLAG_PAD_BEGIN as u32 != 0 {
+        ufbxi_check_return!(
+            uc,
+            size <= usize::MAX - 4,
+            core::ptr::null_mut(),
+            "size <= SIZE_MAX - 4"
+        );
         size += 4;
     }
 
@@ -739,7 +745,7 @@ pub(crate) fn push_array_data(
     data as *mut c_void
 }
 
-// ufbx.c:8897-8902 `ufbxi_postprocess_bool_array`
+// ufbx.c:8892-8897 `ufbxi_postprocess_bool_array`
 #[inline(never)]
 pub(crate) fn postprocess_bool_array(data: &mut [u8]) {
     // C: `ufbxi_for(char, b, (char*)data, size)`
@@ -748,7 +754,7 @@ pub(crate) fn postprocess_bool_array(data: &mut [u8]) {
     }
 }
 
-// ufbx.c:8904-8915 `ufbxi_deflate_task`
+// ufbx.c:8899-8910 `ufbxi_deflate_task`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct DeflateTask {
@@ -764,7 +770,7 @@ pub(crate) struct DeflateTask {
     pub inflate_retain: *mut InflateRetain,
 }
 
-// ufbx.c:8917-8961 `ufbxi_deflate_task_fn`
+// ufbx.c:8912-8956 `ufbxi_deflate_task_fn`
 // `ufbxi_task_fn` run from the thread pool; dispatched by the threading branch
 // in `ufbxi_binary_parse_node` below.
 pub(crate) unsafe extern "C" fn deflate_task_fn(task: *mut Task) -> bool {
@@ -852,9 +858,9 @@ pub(crate) unsafe extern "C" fn deflate_task_fn(task: *mut Task) -> bool {
 }
 
 // Recursion limited by check at the start
-// ufbx.c:8964-9398 `ufbxi_binary_parse_node`
+// ufbx.c:8959-9393 `ufbxi_binary_parse_node`
 // `ufbxi_recursive_function(int, ufbxi_binary_parse_node, ..., UFBXI_MAX_NODE_DEPTH + 1, ...)`
-// (ufbx.c:8965-8966): under regression, a thread-local depth guard wraps the
+// (ufbx.c:8960-8961): under regression, a thread-local depth guard wraps the
 // recursive body (which C splits into `ufbxi_binary_parse_node_rec`);
 // otherwise the macro is empty and the wrapper is a plain call.
 #[inline(never)]
@@ -1069,6 +1075,11 @@ fn binary_parse_node_rec(
             }
             let src_elem_size: usize = array_type_size(src_type);
             let decoded_data_size: usize = src_elem_size.wrapping_mul(size as usize);
+            ufbxi_check!(
+                uc,
+                !does_overflow(decoded_data_size, src_elem_size, size as usize),
+                "!ufbxi_does_overflow(decoded_data_size, src_elem_size, size)"
+            );
 
             // Allocate `size` elements for the array.
             let arr_data: *mut u8 =
@@ -1124,6 +1135,7 @@ fn binary_parse_node_rec(
                         // SAFETY: `t` is the live task; point its encoded source
                         // at `uc`'s in-memory read cursor.
                         unsafe { (*t).encoded_data = uc.data() as *const c_void };
+                        skip_bytes(uc, encoded_size as u64)?;
                     } else {
                         let encoded_data: *mut c_void =
                             tmp_buf.push::<u8>(encoded_size as usize) as *mut c_void;
@@ -1509,6 +1521,7 @@ fn binary_parse_node_rec(
                     };
                     if length == 0 {
                         s.set_raw_data(EMPTY_CHAR.as_ptr());
+                        s.set_utf8_data(EMPTY_CHAR.as_ptr());
                         s.set_raw_length(0);
                         s.set_utf8_length(0);
                     } else {
@@ -1520,14 +1533,15 @@ fn binary_parse_node_rec(
                         let hash: u32 = hash_string_check_ascii(str_bytes, &mut non_ascii);
                         // SAFETY: `name` is the pooled node name; `is_raw_string`
                         // classifies value `i` under `parent_state`.
-                        let raw: bool =
-                            !non_ascii || unsafe { is_raw_string(uc, parent_state, name, i) };
-                        push_sanitized_string(uc.string_pool_view(), s, str_bytes, hash, raw)?;
-
-                        // Mark the data as invalid UTF-8
-                        if non_ascii && raw {
-                            s.set_utf8_length(u32::MAX);
-                        }
+                        let raw: bool = unsafe { is_raw_string(uc, parent_state, name, i) };
+                        push_sanitized_string(
+                            uc.string_pool_view(),
+                            s,
+                            str_bytes,
+                            hash,
+                            non_ascii,
+                            raw,
+                        )?;
                     }
 
                     type_mask |= (ValueType::String as u32) << (i * 2);
@@ -1610,11 +1624,11 @@ fn binary_parse_node_rec(
     Ok(())
 }
 
-// ufbx.c:9400 `#define UFBXI_BINARY_MAGIC_SIZE 22`
+// ufbx.c:9395 `#define UFBXI_BINARY_MAGIC_SIZE 22`
 pub(crate) const BINARY_MAGIC_SIZE: usize = 22;
-// ufbx.c:9401 `#define UFBXI_BINARY_HEADER_SIZE 27`
+// ufbx.c:9396 `#define UFBXI_BINARY_HEADER_SIZE 27`
 pub(crate) const BINARY_HEADER_SIZE: usize = 27;
-// ufbx.c:9402 `static const char ufbxi_binary_magic[] = "Kaydara FBX Binary  \x00\x1a";`
+// ufbx.c:9397 `static const char ufbxi_binary_magic[] = "Kaydara FBX Binary  \x00\x1a";`
 // C-parity: the C array is 23 bytes (22 magic bytes + the implicit NUL); only
 // the first `UFBXI_BINARY_MAGIC_SIZE` bytes are ever compared.
 pub(crate) static BINARY_MAGIC: [u8; 23] = *b"Kaydara FBX Binary  \x00\x1a\x00";

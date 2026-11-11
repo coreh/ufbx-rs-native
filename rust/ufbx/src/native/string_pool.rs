@@ -1,5 +1,5 @@
-//! Port of the `// -- String pool` banner section (ufbx.c:4895-5286) plus the
-//! `// -- String constants` section (ufbx.c:5288-5979): interning into the
+//! Port of the `// -- String pool` banner section (ufbx.c:4902-5272) plus the
+//! `// -- String constants` section (ufbx.c:5274-5965): interning into the
 //! string arena (`pool.buf`) via the hashmap (`pool.map` of `ufbx_string`),
 //! UTF-8 sanitization, the canonical static string table, and the small vec2/
 //! vec3 helpers that close the constants section.
@@ -25,8 +25,7 @@ use crate::generated::{Error, UnicodeErrorHandling, Vec2, Vec3, WarningType};
 use crate::native::allocator::{free, grow_array, AllocatorView};
 use crate::native::buf::Buf;
 use crate::native::error::{
-    strlen, ufbxi_check_err, ufbxi_check_err_msg, ufbxi_check_return_err, utf8_valid_length, Fail,
-    EMPTY_CHAR,
+    strlen, ufbxi_check_err, ufbxi_check_err_msg, utf8_valid_length, Fail, EMPTY_CHAR,
 };
 use crate::native::hash::{hash_string, hash_string_check_ascii, map_free, Map};
 use crate::native::platform::{math, min_real, min_sz, ufbx_assert, ufbxi_regression_assert};
@@ -35,14 +34,14 @@ use crate::native::warnings::{ufbxi_warnf_imp, Warnings};
 use crate::prelude::as_f64;
 use crate::prelude::{Blob, BlobView, Real, String, StringView};
 
-// -- String pool (ufbx.c:4895)
+// -- String pool (ufbx.c:4902)
 //
-// C comment (ufbx.c:4897-4899):
+// C comment (ufbx.c:4904-4906):
 // All strings found in FBX files are interned for deduplication and fast
 // comparison. Our fixed internal strings (`ufbxi_String`) are considered the
 // canonical pointers for said strings so we can compare them by address.
 
-// ufbx.c:4901-4910 `ufbxi_string_pool`
+// ufbx.c:4908-4917 `ufbxi_string_pool`
 // NOT `Copy`/`Clone`: embeds an owning `Buf` and `Map` — see PORTING.md
 // "Copy vs non-Copy structs".
 #[repr(C)]
@@ -157,13 +156,14 @@ impl StringPoolView {
     }
 }
 
-// ufbx.c:4912-4916 `ufbxi_sanitized_string`
+// ufbx.c:4919-4924 `ufbxi_sanitized_string`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct SanitizedString {
-    pub raw_data: *const u8, // < UTF-8 data follows at `raw_length+1` if `utf8_length > 0`
-    pub raw_length: u32,     // < Length of the non-sanitized original string
-    pub utf8_length: u32,    // < Length of sanitized UTF-8 string (or zero)
+    pub raw_data: *const u8,  // < Original non-sanitized string
+    pub utf8_data: *const u8, // < Sanitized UTF-8 string, may alias to `raw_data` or be `NULL`
+    pub raw_length: u32,      // < Length of the non-sanitized original string
+    pub utf8_length: u32,     // < Length of sanitized UTF-8 string
 }
 
 // Typed interior-mutable VIEW over a `SanitizedString` out-slot, reinterpreted
@@ -180,6 +180,10 @@ impl SanitizedStringView {
     #[inline(always)]
     pub(crate) fn set_raw_data(&self, raw_data: *const u8) {
         view_write!(self, raw_data, raw_data)
+    }
+    #[inline(always)]
+    pub(crate) fn set_utf8_data(&self, utf8_data: *const u8) {
+        view_write!(self, utf8_data, utf8_data)
     }
     #[inline(always)]
     pub(crate) fn raw_length(&self) -> u32 {
@@ -199,7 +203,7 @@ impl SanitizedStringView {
     }
 }
 
-// ufbx.c:4918-4921 `ufbxi_str_equal`
+// ufbx.c:4926-4929 `ufbxi_str_equal`
 // Slice equality is exactly C's shape: length compare first, then a byte
 // memcmp over the (equal) lengths.
 #[inline(always)]
@@ -207,7 +211,7 @@ pub(crate) fn str_equal(a: &[u8], b: &[u8]) -> bool {
     a == b
 }
 
-// ufbx.c:4923-4929 `ufbxi_str_less`
+// ufbx.c:4931-4937 `ufbxi_str_less`
 #[inline(always)]
 pub(crate) fn str_less(a: &[u8], b: &[u8]) -> bool {
     let len = min_sz(a.len(), b.len());
@@ -220,7 +224,7 @@ pub(crate) fn str_less(a: &[u8], b: &[u8]) -> bool {
     a.len() < b.len()
 }
 
-// ufbx.c:4931-4938 `ufbxi_str_cmp`
+// ufbx.c:4939-4946 `ufbxi_str_cmp`
 // C returns raw `memcmp` output whose magnitude is unspecified; every caller
 // uses only the sign, so the `Ordering` mapped to -1/0/1 is equivalent.
 #[inline(always)]
@@ -240,7 +244,7 @@ pub(crate) fn str_cmp(a: &[u8], b: &[u8]) -> i32 {
     0
 }
 
-// ufbx.c:4940-4944 `ufbxi_str_c`
+// ufbx.c:4948-4952 `ufbxi_str_c`
 #[inline(always)]
 pub(crate) fn str_c(str_: &'static CStr) -> String {
     let bytes = str_.to_bytes();
@@ -309,7 +313,7 @@ impl<'a> Iterator for ConcatPartIter<'a> {
     }
 }
 
-// ufbx.c:4946-4958 `ufbxi_get_concat_key`
+// ufbx.c:4954-4966 `ufbxi_get_concat_key`
 #[inline(never)]
 pub(crate) fn get_concat_key(parts: ConcatParts<'_>) -> u32 {
     let mut key: u32 = 0;
@@ -328,7 +332,7 @@ pub(crate) fn get_concat_key(parts: ConcatParts<'_>) -> u32 {
     key
 }
 
-// ufbx.c:4960-4972 `ufbxi_concat_str_cmp`
+// ufbx.c:4968-4980 `ufbxi_concat_str_cmp`
 // The `memcmp` leg is sign-mapped to -1/0/1 (slice `cmp` over unsigned bytes ==
 // `memcmp` ordering); every caller and the C code use only the sign.
 #[inline(never)]
@@ -357,7 +361,7 @@ pub(crate) fn concat_str_cmp(ref_: &[u8], parts: ConcatParts<'_>) -> i32 {
     }
 }
 
-// ufbx.c:4974-4977 `ufbxi_starts_with`
+// ufbx.c:4982-4985 `ufbxi_starts_with`
 #[inline(always)]
 pub(crate) fn starts_with(str_: &[u8], prefix: &[u8]) -> bool {
     // C: `str.length >= prefix.length && !memcmp(str.data, prefix.data, prefix.length)`
@@ -366,7 +370,7 @@ pub(crate) fn starts_with(str_: &[u8], prefix: &[u8]) -> bool {
     str_.len() >= prefix.len() && str_equal(&str_[..prefix.len()], prefix)
 }
 
-// ufbx.c:4979-4982 `ufbxi_ends_with`
+// ufbx.c:4987-4990 `ufbxi_ends_with`
 #[inline(always)]
 pub(crate) fn ends_with(str_: &[u8], suffix: &[u8]) -> bool {
     // C: `str.length >= suffix.length && !memcmp(str.data + str.length - suffix.length,
@@ -375,7 +379,7 @@ pub(crate) fn ends_with(str_: &[u8], suffix: &[u8]) -> bool {
     str_.len() >= suffix.len() && str_equal(&str_[str_.len() - suffix.len()..], suffix)
 }
 
-// ufbx.c:4984-4993 `ufbxi_remove_prefix_len`
+// ufbx.c:4992-5001 `ufbxi_remove_prefix_len`
 #[inline(never)]
 pub(crate) fn remove_prefix_len(str_: &StringView, prefix: &[u8]) -> bool {
     // C: `ufbx_string prefix_str = { prefix, prefix_len };` — the (pointer,
@@ -403,7 +407,7 @@ pub(crate) fn remove_prefix_len(str_: &StringView, prefix: &[u8]) -> bool {
     false
 }
 
-// ufbx.c:4995-5003 `ufbxi_remove_suffix_len`
+// ufbx.c:5003-5011 `ufbxi_remove_suffix_len`
 #[inline(never)]
 pub(crate) fn remove_suffix_len(str_: &StringView, suffix: &[u8]) -> bool {
     // C: `ufbx_string suffix_str = { suffix, suffix_len };` — the (pointer,
@@ -422,13 +426,13 @@ pub(crate) fn remove_suffix_len(str_: &StringView, suffix: &[u8]) -> bool {
     false
 }
 
-// ufbx.c:5005-5008 `ufbxi_remove_prefix_str`
+// ufbx.c:5013-5016 `ufbxi_remove_prefix_str`
 #[inline(always)]
 pub(crate) fn remove_prefix_str<M: Mode>(str_: &StringView, prefix: &View<String, M>) -> bool {
     remove_prefix_len(str_, prefix.bytes())
 }
 
-// ufbx.c:5010-5013 `ufbxi_remove_suffix_c`
+// ufbx.c:5018-5021 `ufbxi_remove_suffix_c`
 #[inline(always)]
 pub(crate) fn remove_suffix_c(str_: &StringView, suffix: &[u8]) -> bool {
     // C: `strlen(suffix)` — the slice carries the C string's NUL terminator, so
@@ -441,7 +445,7 @@ pub(crate) fn remove_suffix_c(str_: &StringView, suffix: &[u8]) -> bool {
     remove_suffix_len(str_, &suffix[..suffix_len])
 }
 
-// ufbx.c:5015-5020 `ufbxi_map_cmp_string`
+// ufbx.c:5023-5028 `ufbxi_map_cmp_string`
 pub(crate) unsafe extern "C" fn map_cmp_string(
     user: *mut c_void,
     va: *const c_void,
@@ -455,7 +459,7 @@ pub(crate) unsafe extern "C" fn map_cmp_string(
     unsafe { str_cmp((*a).as_bytes(), (*b).as_bytes()) }
 }
 
-// ufbx.c:5022-5026 `ufbxi_safe_string`
+// ufbx.c:5030-5034 `ufbxi_safe_string`
 //
 // # Safety
 // The `String::new_c` contract for `(data, length)`; a zero `length` ignores
@@ -476,7 +480,7 @@ pub(crate) unsafe fn safe_string(data: *const u8, length: usize) -> String {
     }
 }
 
-// ufbx.c:5028-5032 `ufbxi_string_pool_temp_free`
+// ufbx.c:5036-5040 `ufbxi_string_pool_temp_free`
 /// # Safety
 /// Single teardown — must be called at most once per pool, after its last use
 /// of `temp_str`; `temp_str`/`temp_cap` are not reset (C parity), so a second
@@ -503,7 +507,82 @@ pub(crate) unsafe fn string_pool_temp_free(pool: &StringPoolView) {
     map_free(pool.map_view());
 }
 
-// ufbx.c:5034-5063 `ufbxi_add_replacement_char`
+// ufbx.c:5042-5068 `ufbxi_push_string_entry`
+//
+// # Safety
+//
+// `*p_data` must be readable for `length` bytes, and when `copy` is false
+// those bytes must outlive every use of the pool's interned strings — the
+// pointer itself is stored in the map entry and handed back.
+#[inline(never)]
+pub(crate) unsafe fn push_string_entry(
+    pool: &StringPoolView,
+    p_data: &mut *const u8,
+    length: usize,
+    hash: u32,
+    copy: bool,
+) -> Result<(), Fail> {
+    if length == 0 {
+        *p_data = EMPTY_CHAR.as_ptr();
+        return Ok(());
+    }
+
+    // SAFETY: `*p_data` is readable for `length` bytes (fn contract); `ref_`
+    // is only a lookup key for this call.
+    let ref_ = unsafe { String::new_c(*p_data, length) };
+    ufbxi_check_err!(
+        pool.error_view(),
+        // SAFETY: the pool map stores `String` items (`map_init` in the pool's
+        // owner, compared by `map_cmp_string`).
+        unsafe { pool.map_view().grow::<String>(pool.initial_size()) },
+        "ufbxi_map_grow_size((&pool->map), sizeof(ufbx_string), (pool->initial_size))"
+    );
+    // SAFETY: the pool map stores `String` items compared by `map_cmp_string`;
+    // `ref_` describes the `length` readable bytes at `*p_data`.
+    let mut entry: *mut String = unsafe { pool.map_view().find::<String, _>(hash, &ref_) };
+    if entry.is_null() {
+        // SAFETY: as for the `find` above — same map, same key run.
+        entry = unsafe { pool.map_view().insert::<String, _>(hash, &ref_) };
+        ufbxi_check_err!(pool.error_view(), !entry.is_null(), "entry");
+        // SAFETY: `entry` is the just-inserted non-null map slot — a live
+        // `String` owned by the pool's map, which stays alive, unmoved and
+        // write-capable for the rest of this call.
+        let entry: &StringView = unsafe { StringView::from_ptr(entry) };
+        // C sets `entry->length` here and `entry->data` in the branches
+        // below; the pair is published as one descriptor instead, since
+        // `data`/`length` is the run every reader of a pooled string trusts
+        // together. The only path that could observe the difference is the
+        // `dst` allocation failure below, which fails the load without
+        // reading the entry back.
+        if copy {
+            let dst: *mut u8 = pool.buf_view().push::<u8>(length + 1);
+            ufbxi_check_err!(pool.error_view(), !dst.is_null(), "dst");
+            // SAFETY: `dst` is a non-null run of `length + 1` bytes just
+            // pushed onto the pool's arena, so it is writable for the
+            // `length` copied bytes plus the trailing NUL; `ref_.data` is
+            // readable for `length` bytes and distinct from the fresh arena
+            // run.
+            unsafe {
+                ptr::copy_nonoverlapping(ref_.data, dst, length);
+                *dst.add(length) = b'\0';
+            }
+            // SAFETY: `dst` is the fresh pool-arena copy of `length` bytes
+            // plus a NUL; pool memory outlives every string interned in it.
+            entry.set(unsafe { String::new_c(dst, length) });
+        } else {
+            // On this no-copy path the caller keeps the run alive for the
+            // pool's lifetime (fn contract), which is what `ref_` already
+            // describes.
+            entry.set(ref_);
+        }
+    }
+
+    // SAFETY: `entry` is a non-null map slot addressing a live `String`.
+    *p_data = unsafe { (*entry).data };
+    Ok(())
+}
+
+// ufbx.c:5071-5100 `ufbxi_add_replacement_char`
 // C: `ufbxi_nodiscard static size_t` — infallible, plain return value.
 // `dst` is the writable sanitizer tail; the selected arm writes up to 3 bytes.
 pub(crate) fn add_replacement_char(pool: &StringPoolView, dst: &mut [u8], c: u8) -> usize {
@@ -539,15 +618,14 @@ pub(crate) fn add_replacement_char(pool: &StringPoolView, dst: &mut [u8], c: u8)
     }
 }
 
-// ufbx.c:5065-5166 `ufbxi_sanitize_string`
+// ufbx.c:5102-5180 `ufbxi_push_sanitized_string_entry`
+// C's `ufbx_string *sanitized` out-param is the returned value.
 #[inline(never)]
-pub(crate) fn sanitize_string(
+pub(crate) fn push_sanitized_string_entry(
     pool: &StringPoolView,
-    sanitized: &SanitizedStringView,
     str_: &[u8],
     valid_length: usize,
-    push_both: bool,
-) -> Result<(), Fail> {
+) -> Result<String, Fail> {
     // C's `length` parameter is the source slice's own length.
     let length = str_.len();
 
@@ -573,72 +651,35 @@ pub(crate) fn sanitize_string(
 
     let mut index = valid_length;
     let mut dst_len = index;
-    if push_both {
-        // Copy both the full raw string and the initial valid part
-        ufbxi_check_err!(
-            pool.error_view(),
-            length <= usize::MAX / 2 - 64,
-            "length <= SIZE_MAX / 2 - 64"
-        );
-        ufbxi_check_err!(
-            pool.error_view(),
-            // SAFETY: the growth targets are the pool's own `temp_str`/`temp_cap`
-            // buffer pair, grown through the pool's own `map.ator`, minted from
-            // that live slot — the pairing `grow_array` requires. The verbatim C
-            // condition text follows, so wrapping does not perturb the recorded
-            // error string.
-            unsafe {
-                grow_array::<u8>(
-                    AllocatorView::from_ptr(pool.map_view().ator()),
-                    pool.temp_str_mut_ptr(),
-                    pool.temp_cap_mut_ptr(),
-                    length * 2 + 64
-                )
-            },
-            "ufbxi_grow_array_size((pool->map.ator), sizeof(**(&pool->temp_str)), (&pool->temp_str), (&pool->temp_cap), (length * 2 + 64))"
-        );
-        // SAFETY: `grow_array` just ensured `temp_cap >= length * 2 + 64`, so
-        // `temp_str` is writable for the `length` copied bytes, the trailing NUL
-        // at `[length]`, and the `index <= length` bytes copied at `[length + 1]`;
-        // `str_` is a shared slice, so nothing writes through it for the borrow —
-        // in particular it is a distinct allocation from the pool's temp buffer,
-        // and the copies do not overlap.
+
+    // Copy the initial valid part
+    ufbxi_check_err!(
+        pool.error_view(),
+        length <= usize::MAX - 64,
+        "length <= SIZE_MAX - 64"
+    );
+    ufbxi_check_err!(
+        pool.error_view(),
+        // SAFETY: the growth targets are the pool's own `temp_str`/`temp_cap`
+        // buffer pair, grown through the pool's own `map.ator`, minted from
+        // that live slot — the pairing `grow_array` requires. The verbatim C
+        // condition text follows, so wrapping does not perturb the recorded
+        // error string.
         unsafe {
-            ptr::copy_nonoverlapping(str_.as_ptr(), pool.temp_str(), length);
-            *pool.temp_str().add(length) = b'\0';
-            ptr::copy_nonoverlapping(str_.as_ptr(), pool.temp_str().add(length + 1), index);
-        }
-        dst_len += length + 1;
-    } else {
-        // Copy the initial valid part
-        ufbxi_check_err!(
-            pool.error_view(),
-            length <= usize::MAX - 64,
-            "length <= SIZE_MAX - 64"
-        );
-        ufbxi_check_err!(
-            pool.error_view(),
-            // SAFETY: the growth targets are the pool's own `temp_str`/`temp_cap`
-            // buffer pair, grown through the pool's own `map.ator`, minted from
-            // that live slot — the pairing `grow_array` requires. The verbatim C
-            // condition text follows, so wrapping does not perturb the recorded
-            // error string.
-            unsafe {
-                grow_array::<u8>(
-                    AllocatorView::from_ptr(pool.map_view().ator()),
-                    pool.temp_str_mut_ptr(),
-                    pool.temp_cap_mut_ptr(),
-                    length + 64
-                )
-            },
-            "ufbxi_grow_array_size((pool->map.ator), sizeof(**(&pool->temp_str)), (&pool->temp_str), (&pool->temp_cap), (length + 64))"
-        );
-        // SAFETY: `grow_array` just ensured `temp_cap >= length + 64`, so
-        // `temp_str` is writable for the `index <= length` copied bytes; `str_` is
-        // a shared slice readable for `index` bytes and a distinct allocation from
-        // the pool's temp buffer, so the copy does not overlap.
-        unsafe { ptr::copy_nonoverlapping(str_.as_ptr(), pool.temp_str(), index) };
-    }
+            grow_array::<u8>(
+                AllocatorView::from_ptr(pool.map_view().ator()),
+                pool.temp_str_mut_ptr(),
+                pool.temp_cap_mut_ptr(),
+                length + 64
+            )
+        },
+        "ufbxi_grow_array_size((pool->map.ator), sizeof(**(&pool->temp_str)), (&pool->temp_str), (&pool->temp_cap), (length + 64))"
+    );
+    // SAFETY: `grow_array` just ensured `temp_cap >= length + 64`, so
+    // `temp_str` is writable for the `index <= length` copied bytes; `str_` is
+    // a shared slice readable for `index` bytes and a distinct allocation from
+    // the pool's temp buffer, so the copy does not overlap.
+    unsafe { ptr::copy_nonoverlapping(str_.as_ptr(), pool.temp_str(), index) };
 
     let mut dst = pool.temp_str();
     while index < length {
@@ -727,46 +768,29 @@ pub(crate) fn sanitize_string(
         index += 1;
     }
 
-    // Sanitized strings are packed to 32-bit integers, in practice this should be fine
-    // as strings are limited to 32-bit length in FBX itself.
-    // The only problem case is a massive string that is full of unicode errors, ie.
-    // >1GB binary blob, but these should never be sanitized.
-    ufbxi_check_err!(
-        pool.error_view(),
-        length <= u32::MAX as usize,
-        "length <= UINT32_MAX"
-    );
-    sanitized.set_raw_data(pool.temp_str());
-    if push_both {
-        // Reserve `UINT32_MAX` for invalid UTF-8 without sanitization
-        let utf8_length = dst_len - (length + 1);
-        ufbxi_check_err!(
-            pool.error_view(),
-            utf8_length < u32::MAX as usize,
-            "utf8_length < UINT32_MAX"
-        );
-        sanitized.set_raw_length(length as u32);
-        sanitized.set_utf8_length(utf8_length as u32);
-    } else {
-        ufbxi_check_err!(
-            pool.error_view(),
-            dst_len <= u32::MAX as usize,
-            "dst_len <= UINT32_MAX"
-        );
-        sanitized.set_raw_length(dst_len as u32);
-        sanitized.set_utf8_length(0);
-    }
+    // C: `sanitized->data = pool->temp_str; sanitized->length = dst_len;`
+    let mut data: *const u8 = pool.temp_str();
+    // SAFETY: the loop above wrote `dst_len` initialized bytes at the start
+    // of the pool's temp buffer, which nothing else touches for this borrow.
+    let hash = hash_string(unsafe { crate::prelude::slice_from_ptr(data, dst_len) });
+    // SAFETY: `data` is readable for `dst_len` bytes (as above) and is copied
+    // into the pool (`copy == true`), so it need not outlive this call.
+    unsafe { push_string_entry(pool, &mut data, dst_len, hash, true) }?;
 
-    Ok(())
+    // SAFETY: `data` is the interned pool copy of the `dst_len` sanitized
+    // (valid UTF-8) bytes, or the shared NUL byte when `dst_len == 0`; pool
+    // memory outlives every string interned in it.
+    Ok(unsafe { String::new_c(data, dst_len) })
 }
 
-// ufbx.c:5168-5209 `ufbxi_push_sanitized_string`
+// ufbx.c:5182-5214 `ufbxi_push_sanitized_string`
 #[inline(never)]
 pub(crate) fn push_sanitized_string(
     pool: &StringPoolView,
     sanitized: &SanitizedStringView,
     str_: &[u8],
-    mut hash: u32,
+    hash: u32,
+    non_ascii: bool,
     raw: bool,
 ) -> Result<(), Fail> {
     // C's `length` parameter is the source slice's own length.
@@ -779,85 +803,56 @@ pub(crate) fn push_sanitized_string(
         length <= u32::MAX as usize,
         "length <= UINT32_MAX"
     );
-    ufbxi_check_err!(
-        pool.error_view(),
-        // SAFETY: the pool map stores `String` items (`map_init` in the pool's
-        // owner, compared by `map_cmp_string`).
-        unsafe { pool.map_view().grow::<String>(pool.initial_size()) },
-        "ufbxi_map_grow_size((&pool->map), sizeof(ufbx_string), (pool->initial_size))"
-    );
 
-    let mut total_data: *const u8 = str_.as_ptr();
-    let mut total_length: usize = length;
-
+    sanitized.set_raw_data(str_.as_ptr());
     sanitized.set_raw_length(length as u32);
-    sanitized.set_utf8_length(0);
 
-    if !raw {
+    // C: `ufbxi_push_string_entry(pool, &sanitized->raw_data, ...)` — the
+    // in-out pointer rides in a local and is stored back on success (C leaves
+    // the slot untouched on failure too).
+    let mut raw_data: *const u8 = sanitized.raw_data();
+    // SAFETY: `raw_data` is `str_`'s own pointer, readable for its `length`
+    // bytes, and is copied into the pool (`copy == true`).
+    unsafe {
+        push_string_entry(
+            pool,
+            &mut raw_data,
+            sanitized.raw_length() as usize,
+            hash,
+            true,
+        )
+    }?;
+    sanitized.set_raw_data(raw_data);
+
+    if raw {
+        sanitized.set_utf8_data(ptr::null());
+        sanitized.set_utf8_length(0);
+    } else if !non_ascii {
+        sanitized.set_utf8_data(sanitized.raw_data());
+        sanitized.set_utf8_length(sanitized.raw_length());
+    } else {
         let valid_length = utf8_valid_length(str_);
         if valid_length != length {
-            // C: `ufbxi_check_err(pool->error, ufbxi_sanitize_string(...))` — `?`
-            // per PORTING.md error threading. `valid_length < length` (just
-            // checked) is the precondition `sanitize_string` asserts.
-            sanitize_string(pool, sanitized, str_, valid_length, true)?;
-            total_data = sanitized.raw_data();
-            // C-parity: `sanitized->raw_length + sanitized->utf8_length + 1` is
-            // computed in uint32_t (wraps) before widening to size_t.
-            total_length = sanitized
-                .raw_length()
-                .wrapping_add(sanitized.utf8_length())
-                .wrapping_add(1) as usize;
-            hash = hash_string(str_);
+            // `valid_length < length` (just checked) is the precondition
+            // `push_sanitized_string_entry` asserts.
+            let utf8: String = push_sanitized_string_entry(pool, str_, valid_length)?;
+            ufbxi_check_err!(
+                pool.error_view(),
+                utf8.length <= u32::MAX as usize,
+                "utf8.length <= UINT32_MAX"
+            );
+            sanitized.set_utf8_data(utf8.data);
+            sanitized.set_utf8_length(utf8.length as u32);
+        } else {
+            sanitized.set_utf8_data(sanitized.raw_data());
+            sanitized.set_utf8_length(sanitized.raw_length());
         }
-    }
-
-    // SAFETY: `total_data`/`total_length` describe the caller's input run or
-    // the sanitized copy assembled above; `ref_` is only a lookup key for this
-    // call.
-    let ref_ = unsafe { String::new_c(total_data, total_length) };
-
-    // SAFETY: the pool map stores `String` items compared by `map_cmp_string`;
-    // `ref_` describes the `total_length` bytes assembled in `sanitized` above.
-    let entry: *mut String = unsafe { pool.map_view().find::<String, _>(hash, &ref_) };
-    if !entry.is_null() {
-        // SAFETY: `entry` is a non-null map slot addressing a live `String`.
-        sanitized.set_raw_data(unsafe { (*entry).data });
-    } else {
-        // SAFETY: as for the `find` above — same map, same key run.
-        let entry = unsafe { pool.map_view().insert::<String, _>(hash, &ref_) };
-        ufbxi_check_err!(pool.error_view(), !entry.is_null(), "entry");
-        // SAFETY: `entry` is the just-inserted non-null map slot, addressing a
-        // live `ufbx_string` item of the pool's own map for the rest of this
-        // call.
-        let entry: &StringView = unsafe { StringView::from_ptr(entry) };
-        let dst: *mut u8 = pool.buf_view().push::<u8>(total_length + 1);
-        ufbxi_check_err!(pool.error_view(), !dst.is_null(), "dst");
-        // SAFETY: `dst` is a non-null run of `total_length + 1` bytes just pushed
-        // onto the pool's arena, so it is writable for the `total_length` copied
-        // bytes plus the trailing NUL; `total_data` is readable for
-        // `total_length` bytes — the source slice, or the pool's temp buffer as
-        // packed by `sanitize_string` — and is a distinct object from the fresh
-        // arena run.
-        unsafe {
-            ptr::copy_nonoverlapping(total_data, dst, total_length);
-            *dst.add(total_length) = b'\0';
-        }
-        // C writes `entry->length` before pushing `dst` and `entry->data` after
-        // the copy; the two halves are published here as one descriptor. The
-        // only path between C's two writes returns an error that abandons the
-        // whole pool, and C leaves `data` uninitialized on it, so the
-        // intermediate state is unobservable.
-        // SAFETY: `dst` is the fresh pool-arena copy of `total_length`
-        // sanitized (valid UTF-8) bytes plus a NUL; pool memory outlives every
-        // string interned in it.
-        entry.set(unsafe { String::new_c(dst, total_length) });
-        sanitized.set_raw_data(dst);
     }
 
     Ok(())
 }
 
-// ufbx.c:5211-5253 `ufbxi_push_string_imp`
+// ufbx.c:5216-5239 `ufbxi_push_string_imp`
 // C: `ufbxi_nodiscard static ufbxi_noinline const char *` — NULL on failure.
 //
 // # Safety
@@ -873,7 +868,7 @@ pub(crate) fn push_sanitized_string(
 pub(crate) unsafe fn push_string_imp(
     pool: &StringPoolView,
     mut str_: *const u8,
-    mut length: usize,
+    length: usize,
     p_out_length: *mut usize,
     copy: bool,
     raw: bool,
@@ -882,19 +877,11 @@ pub(crate) unsafe fn push_string_imp(
         return EMPTY_CHAR.as_ptr();
     }
 
-    ufbxi_check_return_err!(
-        pool.error_view(),
-        // SAFETY: the pool map stores `String` items compared by
-        // `map_cmp_string`.
-        unsafe { pool.map_view().grow::<String>(pool.initial_size()) },
-        ptr::null(),
-        "ufbxi_map_grow_size((&pool->map), sizeof(ufbx_string), (pool->initial_size))"
-    );
     // SAFETY: the caller vouches `str_` is readable for `length` bytes and
     // unwritten for this call.
-    let mut str_bytes = unsafe { crate::prelude::slice_from_ptr(str_, length) };
+    let str_bytes = unsafe { crate::prelude::slice_from_ptr(str_, length) };
 
-    let mut hash: u32;
+    let hash: u32;
     if raw {
         hash = hash_string(str_bytes);
     } else {
@@ -903,87 +890,31 @@ pub(crate) unsafe fn push_string_imp(
         if non_ascii {
             let valid_length = utf8_valid_length(str_bytes);
             if valid_length < length {
-                // C: `ufbxi_sanitized_string sanitized;` (written in full by
-                // `ufbxi_sanitize_string` before any read).
-                let mut sanitized = SanitizedString {
-                    raw_data: ptr::null(),
-                    raw_length: 0,
-                    utf8_length: 0,
-                };
-                // C: `ufbxi_check_return_err(pool->error, ufbxi_sanitize_string(...), NULL);`
+                // C: `ufbxi_check_return_err(pool->error,
+                // ufbxi_push_sanitized_string_entry(...), NULL);`
                 // `valid_length < length` (just checked) is the precondition
-                // `sanitize_string` asserts.
-                if sanitize_string(
-                    pool,
-                    SanitizedStringView::from_mut(&mut sanitized),
-                    str_bytes,
-                    valid_length,
-                    false,
-                )
-                .is_err()
-                {
+                // `push_sanitized_string_entry` asserts.
+                let Ok(sanitized) = push_sanitized_string_entry(pool, str_bytes, valid_length)
+                else {
                     return ptr::null();
-                }
-                str_ = sanitized.raw_data;
-                length = sanitized.raw_length as usize;
-                // SAFETY: `str_`/`length` are the sanitized run just produced;
-                // it stays live in the pool's temp buffer through this call.
-                str_bytes = unsafe { crate::prelude::slice_from_ptr(str_, length) };
-                hash = hash_string(str_bytes);
+                };
                 // SAFETY: the caller vouches `p_out_length` addresses a live
                 // `usize` out-param.
-                unsafe { *p_out_length = length };
+                unsafe { *p_out_length = sanitized.length };
+                return sanitized.data;
             }
         }
     }
 
-    // SAFETY: `str_` is readable for `length` bytes (fn contract); `ref_` is
-    // only a lookup key for this call.
-    let ref_ = unsafe { String::new_c(str_, length) };
-
-    // SAFETY: the pool map stores `String` items compared by `map_cmp_string`;
-    // `ref_` describes the `length` readable bytes at `str_` (fn contract).
-    let entry: *mut String = unsafe { pool.map_view().find::<String, _>(hash, &ref_) };
-    if !entry.is_null() {
-        // SAFETY: `entry` is a non-null map slot addressing a live `String`.
-        return unsafe { (*entry).data };
+    // SAFETY: `str_`/`length`/`copy` carry this fn's own contract, forwarded
+    // unchanged.
+    if unsafe { push_string_entry(pool, &mut str_, length, hash, copy) }.is_err() {
+        return ptr::null();
     }
-    // SAFETY: as for the `find` above — same map, same key run.
-    let entry = unsafe { pool.map_view().insert::<String, _>(hash, &ref_) };
-    ufbxi_check_return_err!(pool.error_view(), !entry.is_null(), ptr::null(), "entry");
-    // SAFETY: `entry` is the just-inserted non-null map slot — a live `String`
-    // owned by the pool's map, which stays alive, unmoved and write-capable for
-    // the rest of this call.
-    let entry: &StringView = unsafe { StringView::from_ptr(entry) };
-    // C sets `entry->length` here and `entry->data` in the branches below; the
-    // pair is published as one descriptor instead, since `data`/`length` is the
-    // run every reader of a pooled string trusts together. The only path that
-    // could observe the difference is the `dst` allocation failure below, which
-    // returns NULL and aborts the load without reading the entry back.
-    if copy {
-        let dst: *mut u8 = pool.buf_view().push::<u8>(length + 1);
-        ufbxi_check_return_err!(pool.error_view(), !dst.is_null(), ptr::null(), "dst");
-        // SAFETY: `dst` is a non-null run of `length + 1` bytes just pushed onto
-        // the pool's arena, so it is writable for the `length` copied bytes plus
-        // the trailing NUL; `str_` is readable for `length` bytes and distinct
-        // from the fresh arena run.
-        unsafe {
-            ptr::copy_nonoverlapping(str_, dst, length);
-            *dst.add(length) = b'\0';
-        }
-        // SAFETY: `dst` is the fresh pool-arena copy of `length` bytes plus a
-        // NUL; pool memory outlives every string interned in it.
-        entry.set(unsafe { String::new_c(dst, length) });
-    } else {
-        // SAFETY: `str_` is readable for `length` bytes and, on this no-copy
-        // path, the caller keeps it alive for the pool's lifetime (fn
-        // contract).
-        entry.set(unsafe { String::new_c(str_, length) });
-    }
-    entry.data()
+    str_
 }
 
-// ufbx.c:5255-5258 `ufbxi_push_string`
+// ufbx.c:5241-5244 `ufbxi_push_string`
 //
 // # Safety
 //
@@ -1003,7 +934,7 @@ pub(crate) unsafe fn push_string(
     unsafe { push_string_imp(pool, str_, length, p_out_length, true, raw) }
 }
 
-// ufbx.c:5271-5275 `ufbxi_push_string_place_str`
+// ufbx.c:5257-5261 `ufbxi_push_string_place_str`
 #[inline(never)]
 pub(crate) fn push_string_place_str(
     pool: &StringPoolView,
@@ -1033,7 +964,7 @@ pub(crate) fn push_string_place_str(
     Ok(())
 }
 
-// ufbx.c:5277-5286 `ufbxi_push_string_place_blob`
+// ufbx.c:5263-5272 `ufbxi_push_string_place_blob`
 #[inline(never)]
 pub(crate) fn push_string_place_blob(
     pool: &StringPoolView,
@@ -1059,9 +990,9 @@ pub(crate) fn push_string_place_blob(
     Ok(())
 }
 
-// -- String constants (ufbx.c:5288)
+// -- String constants (ufbx.c:5274)
 //
-// C comment (ufbx.c:5289-5292):
+// C comment (ufbx.c:5275-5278):
 // All strings in FBX files are pooled so by having canonical string constant
 // addresses we can compare strings to these constants by comparing pointers.
 // Keep the list alphabetically sorted!
@@ -1070,7 +1001,7 @@ pub(crate) fn push_string_place_blob(
 // constants (`"OO\0"`, `"R\0\0"`, ...) keep their extra embedded NULs so the
 // arrays are byte-identical to C (NUL conventions per PORTING.md).
 
-// ufbx.c:5294-5595 (`ufbxi_AllSame` ... `ufbxi_d_Z`)
+// ufbx.c:5280-5581 (`ufbxi_AllSame` ... `ufbxi_d_Z`)
 pub(crate) static AllSame: [u8; b"AllSame\0".len()] = *b"AllSame\0";
 pub(crate) static Alphas: [u8; b"Alphas\0".len()] = *b"Alphas\0";
 pub(crate) static AmbientColor: [u8; b"AmbientColor\0".len()] = *b"AmbientColor\0";
@@ -1404,7 +1335,7 @@ pub(crate) static d_X: [u8; b"d|X\0".len()] = *b"d|X\0";
 pub(crate) static d_Y: [u8; b"d|Y\0".len()] = *b"d|Y\0";
 pub(crate) static d_Z: [u8; b"d|Z\0".len()] = *b"d|Z\0";
 
-// ufbx.c:5597-5900 `ufbxi_strings` (canonical interned-string table; keep sorted)
+// ufbx.c:5583-5886 `ufbxi_strings` (canonical interned-string table; keep sorted)
 // `ufbx_string` holds a raw pointer (not auto-`Sync`); the table is
 // immutable data pointing at immutable statics, so sharing is sound.
 #[repr(transparent)]
@@ -1716,7 +1647,7 @@ pub(crate) static STRINGS: StringTable = StringTable([
     String::from_static(&d_Z, 3),
 ]);
 
-// ufbx.c:5902 `ufbxi_one_vec3`
+// ufbx.c:5888 `ufbxi_one_vec3`
 // C: `{ 1.0f, 1.0f, 1.0f }` — float literals widen exactly to `ufbx_real`.
 pub(crate) static ONE_VEC3: Vec3 = Vec3 {
     x: 1.0,
@@ -1724,28 +1655,28 @@ pub(crate) static ONE_VEC3: Vec3 = Vec3 {
     z: 1.0,
 };
 
-// ufbx.c:5904 `UFBXI_PI`
+// ufbx.c:5890 `UFBXI_PI`
 // C: `((ufbx_real)3.14159265358979323846)` — an unsuffixed (`double`) constant
 // narrowed to `ufbx_real`, so spell the literal `f64` and narrow explicitly.
 pub(crate) const PI: Real = 3.14159265358979323846_f64 as Real;
-// ufbx.c:5905 `UFBXI_DPI`
+// ufbx.c:5891 `UFBXI_DPI`
 pub(crate) const DPI: f64 = 3.14159265358979323846;
-// ufbx.c:5906 `UFBXI_DEG_TO_RAD`
+// ufbx.c:5892 `UFBXI_DEG_TO_RAD`
 // C: `((ufbx_real)(UFBXI_PI / 180.0))` — `UFBXI_PI` is `ufbx_real` but `180.0`
 // is `double`, so the division happens in `double` and narrows on the cast.
 pub(crate) const DEG_TO_RAD: Real = (as_f64!(PI) / 180.0) as Real;
-// ufbx.c:5907 `UFBXI_RAD_TO_DEG`
+// ufbx.c:5893 `UFBXI_RAD_TO_DEG`
 // C: `((ufbx_real)(180.0 / UFBXI_PI))` — same `double` division, same narrowing.
 pub(crate) const RAD_TO_DEG: Real = (180.0 / as_f64!(PI)) as Real;
-// ufbx.c:5908 `UFBXI_DEG_TO_RAD_DOUBLE`
+// ufbx.c:5894 `UFBXI_DEG_TO_RAD_DOUBLE`
 pub(crate) const DEG_TO_RAD_DOUBLE: f64 = DPI / 180.0;
-// ufbx.c:5909 `UFBXI_RAD_TO_DEG_DOUBLE`
+// ufbx.c:5895 `UFBXI_RAD_TO_DEG_DOUBLE`
 pub(crate) const RAD_TO_DEG_DOUBLE: f64 = 180.0 / DPI;
-// ufbx.c:5910 `UFBXI_MM_TO_INCH`
+// ufbx.c:5896 `UFBXI_MM_TO_INCH`
 // C: `((ufbx_real)0.0393700787)` — a `double` constant narrowed to `ufbx_real`.
 pub(crate) const MM_TO_INCH: Real = 0.0393700787_f64 as Real;
 
-// ufbx.c:5912-5915 `ufbxi_add3`
+// ufbx.c:5898-5901 `ufbxi_add3`
 #[inline(always)]
 pub(crate) fn add3(a: Vec3, b: Vec3) -> Vec3 {
     Vec3 {
@@ -1755,7 +1686,7 @@ pub(crate) fn add3(a: Vec3, b: Vec3) -> Vec3 {
     }
 }
 
-// ufbx.c:5917-5920 `ufbxi_sub3`
+// ufbx.c:5903-5906 `ufbxi_sub3`
 #[inline(always)]
 pub(crate) fn sub3(a: Vec3, b: Vec3) -> Vec3 {
     Vec3 {
@@ -1765,7 +1696,7 @@ pub(crate) fn sub3(a: Vec3, b: Vec3) -> Vec3 {
     }
 }
 
-// ufbx.c:5922-5925 `ufbxi_mul3`
+// ufbx.c:5908-5911 `ufbxi_mul3`
 #[inline(always)]
 pub(crate) fn mul3(a: Vec3, b: Real) -> Vec3 {
     Vec3 {
@@ -1775,7 +1706,7 @@ pub(crate) fn mul3(a: Vec3, b: Real) -> Vec3 {
     }
 }
 
-// ufbx.c:5927-5931 `ufbxi_lerp3`
+// ufbx.c:5913-5917 `ufbxi_lerp3`
 #[inline(always)]
 pub(crate) fn lerp3(a: Vec3, b: Vec3, t: Real) -> Vec3 {
     // C: `ufbx_real u = 1.0f - t;`
@@ -1788,13 +1719,13 @@ pub(crate) fn lerp3(a: Vec3, b: Vec3, t: Real) -> Vec3 {
     }
 }
 
-// ufbx.c:5933-5935 `ufbxi_dot3`
+// ufbx.c:5919-5921 `ufbxi_dot3`
 #[inline(always)]
 pub(crate) fn dot3(a: Vec3, b: Vec3) -> Real {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
 
-// ufbx.c:5937-5940 `ufbxi_length3`
+// ufbx.c:5923-5926 `ufbxi_length3`
 #[inline(always)]
 pub(crate) fn length3(v: Vec3) -> Real {
     // C: `(ufbx_real)ufbx_sqrt(v.x*v.x + v.y*v.y + v.z*v.z)` — the `ufbx_real`
@@ -1803,13 +1734,13 @@ pub(crate) fn length3(v: Vec3) -> Real {
     math::sqrt(as_f64!(v.x * v.x + v.y * v.y + v.z * v.z)) as Real
 }
 
-// ufbx.c:5942-5945 `ufbxi_min3`
+// ufbx.c:5928-5931 `ufbxi_min3`
 #[inline(always)]
 pub(crate) fn min3(v: Vec3) -> Real {
     min_real(min_real(v.x, v.y), v.z)
 }
 
-// ufbx.c:5947-5950 `ufbxi_cross3`
+// ufbx.c:5933-5936 `ufbxi_cross3`
 #[inline(always)]
 pub(crate) fn cross3(a: Vec3, b: Vec3) -> Vec3 {
     Vec3 {
@@ -1819,7 +1750,7 @@ pub(crate) fn cross3(a: Vec3, b: Vec3) -> Vec3 {
     }
 }
 
-// ufbx.c:5952-5960 `ufbxi_normalize3`
+// ufbx.c:5938-5946 `ufbxi_normalize3`
 #[inline(always)]
 pub(crate) fn normalize3(a: Vec3) -> Vec3 {
     // C: `ufbx_real len = (ufbx_real)ufbx_sqrt(ufbxi_dot3(a, a));` — the
@@ -1839,7 +1770,7 @@ pub(crate) fn normalize3(a: Vec3) -> Vec3 {
     }
 }
 
-// ufbx.c:5962-5965 `ufbxi_neg3`
+// ufbx.c:5948-5951 `ufbxi_neg3`
 #[inline(always)]
 pub(crate) fn neg3(a: Vec3) -> Vec3 {
     Vec3 {
@@ -1849,7 +1780,7 @@ pub(crate) fn neg3(a: Vec3) -> Vec3 {
     }
 }
 
-// ufbx.c:5967-5970 `ufbxi_distsq2`
+// ufbx.c:5953-5956 `ufbxi_distsq2`
 #[inline(always)]
 pub(crate) fn distsq2(a: Vec2, b: Vec2) -> Real {
     let dx = a.x - b.x;
@@ -1857,13 +1788,13 @@ pub(crate) fn distsq2(a: Vec2, b: Vec2) -> Real {
     dx * dx + dy * dy
 }
 
-// ufbx.c:5972-5974 `ufbxi_slow_normalize3`
+// ufbx.c:5958-5960 `ufbxi_slow_normalize3`
 #[inline(never)]
 pub(crate) fn slow_normalize3(a: &Vec3) -> Vec3 {
     normalize3(*a)
 }
 
-// ufbx.c:5976-5978 `ufbxi_slow_normalized_cross3`
+// ufbx.c:5962-5964 `ufbxi_slow_normalized_cross3`
 #[inline(never)]
 pub(crate) fn slow_normalized_cross3(a: &Vec3, b: &Vec3) -> Vec3 {
     normalize3(cross3(*a, *b))
@@ -1930,7 +1861,7 @@ mod tests {
                 core::ptr::null_mut(),
             );
         }
-        fx.pool.initial_size = 64; // ufbx.c:7192 `string_pool.initial_size = 1024` (smaller for tests)
+        fx.pool.initial_size = 64; // ufbx.c:7186 `string_pool.initial_size = 1024` (smaller for tests)
         fx.pool.error_handling = handling;
         fx.pool.warnings = core::ptr::null_mut();
         fx
@@ -2095,13 +2026,15 @@ mod tests {
         unsafe {
             let mut fx = make_fixture(UnicodeErrorHandling::ReplacementCharacter);
             let pool = StringPoolView::from_mut(&mut fx.pool);
-
-            // Valid UTF-8: raw_length = length, utf8_length = 0, interned copy.
-            let mut san = SanitizedString {
+            let empty = SanitizedString {
                 raw_data: core::ptr::null(),
+                utf8_data: core::ptr::null(),
                 raw_length: 0,
                 utf8_length: 0,
             };
+
+            // ASCII: interned copy, and the UTF-8 form aliases the raw one.
+            let mut san = empty;
             let hash = hash_string(b"Model");
             assert_eq!(
                 push_sanitized_string(
@@ -2109,47 +2042,44 @@ mod tests {
                     SanitizedStringView::from_mut(&mut san),
                     b"Model",
                     hash,
+                    false,
                     false
                 ),
                 Ok(())
             );
             assert_eq!(san.raw_length, 5);
-            assert_eq!(san.utf8_length, 0);
+            assert_eq!(san.utf8_length, 5);
+            assert_eq!(san.utf8_data, san.raw_data);
             assert_eq!(bytes(san.raw_data, 5), b"Model");
             assert_eq!(*san.raw_data.add(5), 0);
 
             // Same string again: dedup to the same pointer.
-            let mut san2 = SanitizedString {
-                raw_data: core::ptr::null(),
-                raw_length: 0,
-                utf8_length: 0,
-            };
+            let mut san2 = empty;
             assert_eq!(
                 push_sanitized_string(
                     pool,
                     SanitizedStringView::from_mut(&mut san2),
                     b"Model",
                     hash,
+                    false,
                     false
                 ),
                 Ok(())
             );
             assert_eq!(san2.raw_data, san.raw_data);
 
-            // Invalid UTF-8 with push_both: `raw\0utf8` packing.
+            // Invalid UTF-8: the raw and sanitized strings are interned
+            // separately.
             let inp = b"a\xffb";
             let h = hash_string(inp);
-            let mut san3 = SanitizedString {
-                raw_data: core::ptr::null(),
-                raw_length: 0,
-                utf8_length: 0,
-            };
+            let mut san3 = empty;
             assert_eq!(
                 push_sanitized_string(
                     pool,
                     SanitizedStringView::from_mut(&mut san3),
                     inp,
                     h,
+                    true,
                     false
                 ),
                 Ok(())
@@ -2158,22 +2088,27 @@ mod tests {
             assert_eq!(san3.utf8_length, 5); // "a" + EF BF BD + "b"
             assert_eq!(bytes(san3.raw_data, 3), b"a\xffb");
             assert_eq!(*san3.raw_data.add(3), 0);
-            // UTF-8 data follows at `raw_length+1`.
-            assert_eq!(bytes(san3.raw_data.add(4), 5), b"a\xef\xbf\xbdb");
+            assert_ne!(san3.utf8_data, san3.raw_data);
+            assert_eq!(bytes(san3.utf8_data, 5), b"a\xef\xbf\xbdb");
+            assert_eq!(*san3.utf8_data.add(5), 0);
 
-            // raw=true: no sanitization even for invalid bytes.
-            let mut san4 = SanitizedString {
-                raw_data: core::ptr::null(),
-                raw_length: 0,
-                utf8_length: 0,
-            };
+            // raw=true: no sanitized form, even for invalid bytes.
+            let mut san4 = empty;
             assert_eq!(
-                push_sanitized_string(pool, SanitizedStringView::from_mut(&mut san4), inp, h, true),
+                push_sanitized_string(
+                    pool,
+                    SanitizedStringView::from_mut(&mut san4),
+                    inp,
+                    h,
+                    true,
+                    true
+                ),
                 Ok(())
             );
             assert_eq!(san4.raw_length, 3);
             assert_eq!(san4.utf8_length, 0);
-            assert_eq!(bytes(san4.raw_data, 3), b"a\xffb");
+            assert!(san4.utf8_data.is_null());
+            assert_eq!(san4.raw_data, san3.raw_data);
 
             free_fixture(&mut fx);
         }
@@ -2376,7 +2311,7 @@ mod tests {
     #[test]
     fn test_string_constants_table() {
         unsafe {
-            // Mirror of C `ufbxi_check_string_ordering` (ufbx.c:11414-11424):
+            // Mirror of C `ufbxi_check_string_ordering` (ufbx.c:11410-11420):
             // the table must be strictly sorted by `ufbxi_str_less`.
             let mut prev = String::from_static(&EMPTY_CHAR, 0);
             for str_ in STRINGS.0.iter() {
@@ -2410,7 +2345,7 @@ mod tests {
         unsafe {
             // Interning a constant's bytes yields a pooled copy with identical
             // bytes (the canonicalization to constant ADDRESSES happens in the
-            // reader via `ufbxi_strings`, ufbx.c:11419 / 26609-26622).
+            // reader via `ufbxi_strings`, ufbx.c:11415 / 26609-26622).
             let mut fx = make_fixture(UnicodeErrorHandling::ReplacementCharacter);
             for str_ in STRINGS.0.iter() {
                 let mut out_len = str_.length;

@@ -4,10 +4,10 @@
 # success marker — two historical false-greens motivate the paranoia:
 #   * `misc/run_tests.py … --rust-lib` can print `0/0 targets succeeded` and
 #     exit 0; the hash gate here links hash_scene directly (the rust-port.yml
-#     recipe) and greps for the literal `2174/2174 hashes match`.
+#     recipe) and greps for the literal `2179/2179 hashes match`.
 #   * `test/runner` run without `-d data/` fails every test with "File not
 #     found", and `runner | tail` masks its exit code; here pipefail + a literal
-#     `Tests passed: 647/647` grep make that impossible to miss.
+#     `Tests passed: 658/658` grep make that impossible to miss.
 # Miri (SB+TB over tests/miri.rs) is slow (~3.5 min) and only relevant to
 # aliasing-affecting changes: opt in with GATE_MIRI=1.
 set -euo pipefail
@@ -44,21 +44,21 @@ echo "   -- fully lean (--no-default-features)"
 step "c-abi,dev release build"
 (cd rust && cargo build --quiet --features c-abi,dev --release)
 
-step "hash oracle (literal 2174/2174)"
+step "hash oracle (literal 2179/2179)"
 clang -O2 -std=gnu99 -DUFBX_DEV -ffp-contract=off -DEXTERNAL_UFBX \
   -o build/hash_scene_rust test/hash_scene.c extra/ufbx_math.c \
   rust/target/release/libufbx.a -lpthread -lm
 HASH_OUT=$(./build/hash_scene_rust --check build/hashes.txt)
 echo "$HASH_OUT" | tail -1
-grep -q '^2174/2174 hashes match$' <<<"$HASH_OUT"
+grep -q '^2179/2179 hashes match$' <<<"$HASH_OUT"
 
-step "C suite (literal 647/647)"
+step "C suite (literal 658/658)"
 clang -DUFBX_DEV -ffp-contract=off -DEXTERNAL_UFBX \
   -o build/runner_rust test/runner.c extra/ufbx_math.c \
   rust/target/release/libufbx.a -lpthread -lm
 RUNNER_OUT=$(./build/runner_rust -d data/ 2>/dev/null | tail -1)
 echo "$RUNNER_OUT"
-grep -q '^Tests passed: 647/647$' <<<"$RUNNER_OUT"
+grep -q '^Tests passed: 658/658$' <<<"$RUNNER_OUT"
 
 if [[ "${GATE_MIRI:-0}" == "1" ]]; then
   step "Miri SB + TB (tests/miri.rs corpus)"

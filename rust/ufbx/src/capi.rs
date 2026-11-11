@@ -27,7 +27,7 @@ pub use crate::native::api::{
     ZERO_VEC2 as ufbx_zero_vec2, ZERO_VEC3 as ufbx_zero_vec3, ZERO_VEC4 as ufbx_zero_vec4,
 };
 
-// ufbx.c:3131-3276 `ufbx_inflate` (impl: native/deflate.rs `inflate`)
+// ufbx.c:3135-3280 `ufbx_inflate` (impl: native/deflate.rs `inflate`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_inflate(
     dst: *mut core::ffi::c_void,
@@ -41,22 +41,22 @@ pub unsafe extern "C" fn ufbx_inflate(
     unsafe { crate::native::deflate::inflate(dst, dst_size, input, retain) }
 }
 
-// ufbx.c:30339-30404 `ufbx_abi_data_def` globals (`ufbx_empty_string`,
+// ufbx.c:30347-30412 `ufbx_abi_data_def` globals (`ufbx_empty_string`,
 // `ufbx_empty_blob`, `ufbx_identity_matrix`, `ufbx_identity_transform`,
 // `ufbx_zero_vec2/3/4`, `ufbx_identity_quat`, the four `ufbx_axes_*` and
 // `ufbx_element_type_size`): NO definitions here. C has exactly ONE object per
 // global — the internal reads (`ufbx_element_type_size[src->type]`
-// ufbx.c:26149, `ufbx_zero_vec2` ufbx.c:27997/33003) hit the same object the
+// ufbx.c:26157, `ufbx_zero_vec2` ufbx.c:28005/33003) hit the same object the
 // header exports — so the exports live directly on the impls in
 // `native::api` via `#[export_name]`, same as `ufbx_default_open_file` below.
 
-// ufbx.c:30406-30410 `ufbx_default_open_file`: NO shim here. C compares this
+// ufbx.c:30414-30418 `ufbx_default_open_file`: NO shim here. C compares this
 // callback BY ADDRESS (`uc->opts.open_file_cb.fn == &ufbx_default_open_file`,
-// ufbx.c:25224, stored at 24645/25532/32712), so there must be exactly one
+// ufbx.c:25232, stored at 24645/25532/32712), so there must be exactly one
 // function address; the export is `#[cfg_attr(feature = "c-abi", export_name = "ufbx_default_open_file")]`
 // directly on the impl `native::api::default_open_file`.
 
-// ufbx.c:30412-30415 `ufbx_open_file` (impl: native/api.rs `open_file`)
+// ufbx.c:30420-30423 `ufbx_open_file` (impl: native/api.rs `open_file`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_open_file(
     stream: *mut crate::generated::RawStream,
@@ -88,7 +88,7 @@ pub unsafe extern "C" fn ufbx_open_file(
     }
 }
 
-// ufbx.c:30417-30435 `ufbx_open_file_ctx` (impl: native/api.rs `open_file_ctx`)
+// ufbx.c:30425-30443 `ufbx_open_file_ctx` (impl: native/api.rs `open_file_ctx`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_open_file_ctx(
     stream: *mut crate::generated::RawStream,
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn ufbx_open_file_ctx(
     }
 }
 
-// ufbx.c:30437-30440 `ufbx_open_memory` (impl: native/api.rs `open_memory`)
+// ufbx.c:30445-30448 `ufbx_open_memory` (impl: native/api.rs `open_memory`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_open_memory(
     stream: *mut crate::generated::RawStream,
@@ -153,7 +153,7 @@ pub unsafe extern "C" fn ufbx_open_memory(
     }
 }
 
-// ufbx.c:30442-30495 `ufbx_open_memory_ctx` (impl: native/api.rs `open_memory_ctx`)
+// ufbx.c:30450-30503 `ufbx_open_memory_ctx` (impl: native/api.rs `open_memory_ctx`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_open_memory_ctx(
     stream: *mut crate::generated::RawStream,
@@ -186,13 +186,13 @@ pub unsafe extern "C" fn ufbx_open_memory_ctx(
     }
 }
 
-// ufbx.c:30497-30500 `ufbx_is_thread_safe` (impl: native/api.rs `is_thread_safe`)
+// ufbx.c:30505-30508 `ufbx_is_thread_safe` (impl: native/api.rs `is_thread_safe`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_is_thread_safe() -> bool {
     crate::native::api::is_thread_safe()
 }
 
-// ufbx.c:30502-30511 `ufbx_load_memory` (impl: native/api.rs `load_memory`)
+// ufbx.c:30510-30519 `ufbx_load_memory` (impl: native/api.rs `load_memory`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_load_memory(
     data: *const core::ffi::c_void,
@@ -225,7 +225,7 @@ pub unsafe extern "C" fn ufbx_load_memory(
     }
 }
 
-// ufbx.c:30513-30516 `ufbx_load_file` (impl: native/api.rs `load_file`)
+// ufbx.c:30521-30524 `ufbx_load_file` (impl: native/api.rs `load_file`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_load_file(
     filename: *const u8,
@@ -257,7 +257,7 @@ pub unsafe extern "C" fn ufbx_load_file(
     }
 }
 
-// ufbx.c:30518-30527 `ufbx_load_file_len` (impl: native/api.rs `load_file_len`)
+// ufbx.c:30526-30535 `ufbx_load_file_len` (impl: native/api.rs `load_file_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_load_file_len(
     filename: *const u8,
@@ -290,7 +290,7 @@ pub unsafe extern "C" fn ufbx_load_file_len(
     }
 }
 
-// ufbx.c:30529-30532 `ufbx_load_stdio` (impl: native/api.rs `load_stdio`)
+// ufbx.c:30537-30540 `ufbx_load_stdio` (impl: native/api.rs `load_stdio`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_load_stdio(
     file_void: *mut core::ffi::c_void,
@@ -322,7 +322,7 @@ pub unsafe extern "C" fn ufbx_load_stdio(
     }
 }
 
-// ufbx.c:30534-30554 `ufbx_load_stdio_prefix` (impl: native/api.rs `load_stdio_prefix`)
+// ufbx.c:30542-30562 `ufbx_load_stdio_prefix` (impl: native/api.rs `load_stdio_prefix`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_load_stdio_prefix(
     file_void: *mut core::ffi::c_void,
@@ -356,7 +356,7 @@ pub unsafe extern "C" fn ufbx_load_stdio_prefix(
     }
 }
 
-// ufbx.c:30556-30559 `ufbx_load_stream` (impl: native/api.rs `load_stream`)
+// ufbx.c:30564-30567 `ufbx_load_stream` (impl: native/api.rs `load_stream`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_load_stream(
     stream: *const crate::generated::RawStream,
@@ -388,7 +388,7 @@ pub unsafe extern "C" fn ufbx_load_stream(
     }
 }
 
-// ufbx.c:30561-30576 `ufbx_load_stream_prefix` (impl: native/api.rs `load_stream_prefix`)
+// ufbx.c:30569-30584 `ufbx_load_stream_prefix` (impl: native/api.rs `load_stream_prefix`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_load_stream_prefix(
     stream: *const crate::generated::RawStream,
@@ -422,7 +422,7 @@ pub unsafe extern "C" fn ufbx_load_stream_prefix(
     }
 }
 
-// ufbx.c:30578-30586 `ufbx_free_scene` (impl: native/api.rs `free_scene`)
+// ufbx.c:30586-30594 `ufbx_free_scene` (impl: native/api.rs `free_scene`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_free_scene(scene: *mut crate::generated::Scene) {
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
@@ -431,7 +431,7 @@ pub unsafe extern "C" fn ufbx_free_scene(scene: *mut crate::generated::Scene) {
     unsafe { crate::native::api::free_scene(scene) }
 }
 
-// ufbx.c:30588-30596 `ufbx_retain_scene` (impl: native/api.rs `retain_scene`)
+// ufbx.c:30596-30604 `ufbx_retain_scene` (impl: native/api.rs `retain_scene`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_retain_scene(scene: *mut crate::generated::Scene) {
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
@@ -440,7 +440,7 @@ pub unsafe extern "C" fn ufbx_retain_scene(scene: *mut crate::generated::Scene) 
     unsafe { crate::native::api::retain_scene(scene) }
 }
 
-// ufbx.c:30598-30633 `ufbx_format_error` (impl: native/api.rs `format_error`)
+// ufbx.c:30606-30641 `ufbx_format_error` (impl: native/api.rs `format_error`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_format_error(
     dst: *mut u8,
@@ -453,7 +453,7 @@ pub unsafe extern "C" fn ufbx_format_error(
     unsafe { crate::native::api::format_error(dst, dst_size, error) }
 }
 
-// ufbx.c:30635-30650 `ufbx_find_prop_len` (impl: native/api.rs `find_prop_len`)
+// ufbx.c:30643-30658 `ufbx_find_prop_len` (impl: native/api.rs `find_prop_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_prop_len(
     props: *const crate::generated::Props,
@@ -484,7 +484,7 @@ pub unsafe extern "C" fn ufbx_find_prop_len(
     }
 }
 
-// ufbx.c:30652-30660 `ufbx_find_real_len` (impl: native/api.rs `find_real_len`)
+// ufbx.c:30660-30668 `ufbx_find_real_len` (impl: native/api.rs `find_real_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_real_len(
     props: *const crate::generated::Props,
@@ -510,7 +510,7 @@ pub unsafe extern "C" fn ufbx_find_real_len(
     }
 }
 
-// ufbx.c:30662-30670 `ufbx_find_vec3_len` (impl: native/api.rs `find_vec3_len`)
+// ufbx.c:30670-30678 `ufbx_find_vec3_len` (impl: native/api.rs `find_vec3_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_vec3_len(
     props: *const crate::generated::Props,
@@ -536,7 +536,7 @@ pub unsafe extern "C" fn ufbx_find_vec3_len(
     }
 }
 
-// ufbx.c:30672-30680 `ufbx_find_int_len` (impl: native/api.rs `find_int_len`)
+// ufbx.c:30680-30688 `ufbx_find_int_len` (impl: native/api.rs `find_int_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_int_len(
     props: *const crate::generated::Props,
@@ -562,7 +562,7 @@ pub unsafe extern "C" fn ufbx_find_int_len(
     }
 }
 
-// ufbx.c:30682-30690 `ufbx_find_bool_len` (impl: native/api.rs `find_bool_len`)
+// ufbx.c:30690-30698 `ufbx_find_bool_len` (impl: native/api.rs `find_bool_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_bool_len(
     props: *const crate::generated::Props,
@@ -588,7 +588,7 @@ pub unsafe extern "C" fn ufbx_find_bool_len(
     }
 }
 
-// ufbx.c:30692-30700 `ufbx_find_string_len` (impl: native/api.rs `find_string_len`)
+// ufbx.c:30700-30708 `ufbx_find_string_len` (impl: native/api.rs `find_string_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_string_len(
     props: *const crate::generated::Props,
@@ -614,7 +614,7 @@ pub unsafe extern "C" fn ufbx_find_string_len(
     }
 }
 
-// ufbx.c:30702-30710 `ufbx_find_blob_len` (impl: native/api.rs `find_blob_len`)
+// ufbx.c:30710-30718 `ufbx_find_blob_len` (impl: native/api.rs `find_blob_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_blob_len(
     props: *const crate::generated::Props,
@@ -640,7 +640,7 @@ pub unsafe extern "C" fn ufbx_find_blob_len(
     }
 }
 
-// ufbx.c:30712-30728 `ufbx_find_prop_concat` (impl: native/api.rs `find_prop_concat`)
+// ufbx.c:30720-30736 `ufbx_find_prop_concat` (impl: native/api.rs `find_prop_concat`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_prop_concat(
     props: *const crate::generated::Props,
@@ -667,7 +667,7 @@ pub unsafe extern "C" fn ufbx_find_prop_concat(
     }
 }
 
-// ufbx.c:30730-30741 `ufbx_find_element_len` (impl: native/api.rs `find_element_len`)
+// ufbx.c:30738-30749 `ufbx_find_element_len` (impl: native/api.rs `find_element_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_element_len(
     scene: *const crate::generated::Scene,
@@ -688,7 +688,7 @@ pub unsafe extern "C" fn ufbx_find_element_len(
     }
 }
 
-// ufbx.c:30743-30748 `ufbx_get_prop_element` (impl: native/api.rs `get_prop_element`)
+// ufbx.c:30751-30756 `ufbx_get_prop_element` (impl: native/api.rs `get_prop_element`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_get_prop_element(
     element: *const crate::generated::Element,
@@ -701,7 +701,7 @@ pub unsafe extern "C" fn ufbx_get_prop_element(
     unsafe { crate::native::api::get_prop_element(element, prop, type_) }
 }
 
-// ufbx.c:30750-30757 `ufbx_find_prop_element_len` (impl: native/api.rs `find_prop_element_len`)
+// ufbx.c:30758-30765 `ufbx_find_prop_element_len` (impl: native/api.rs `find_prop_element_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_prop_element_len(
     element: *const crate::generated::Element,
@@ -722,7 +722,7 @@ pub unsafe extern "C" fn ufbx_find_prop_element_len(
     }
 }
 
-// ufbx.c:30760-30763 `ufbx_find_node_len` (impl: native/api.rs `find_node_len`)
+// ufbx.c:30768-30771 `ufbx_find_node_len` (impl: native/api.rs `find_node_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_node_len(
     scene: *const crate::generated::Scene,
@@ -741,7 +741,7 @@ pub unsafe extern "C" fn ufbx_find_node_len(
     }
 }
 
-// ufbx.c:30765-30768 `ufbx_find_anim_stack_len` (impl: native/api.rs `find_anim_stack_len`)
+// ufbx.c:30773-30776 `ufbx_find_anim_stack_len` (impl: native/api.rs `find_anim_stack_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_anim_stack_len(
     scene: *const crate::generated::Scene,
@@ -760,7 +760,7 @@ pub unsafe extern "C" fn ufbx_find_anim_stack_len(
     }
 }
 
-// ufbx.c:30770-30773 `ufbx_find_material_len` (impl: native/api.rs `find_material_len`)
+// ufbx.c:30778-30781 `ufbx_find_material_len` (impl: native/api.rs `find_material_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_material_len(
     scene: *const crate::generated::Scene,
@@ -779,7 +779,7 @@ pub unsafe extern "C" fn ufbx_find_material_len(
     }
 }
 
-// ufbx.c:30775-30790 `ufbx_find_anim_prop_len` (impl: native/api.rs `find_anim_prop_len`)
+// ufbx.c:30783-30798 `ufbx_find_anim_prop_len` (impl: native/api.rs `find_anim_prop_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_anim_prop_len(
     layer: *const crate::generated::AnimLayer,
@@ -811,7 +811,7 @@ pub unsafe extern "C" fn ufbx_find_anim_prop_len(
     }
 }
 
-// ufbx.c:30792-30812 `ufbx_find_anim_props` (impl: native/api.rs `find_anim_props`)
+// ufbx.c:30800-30820 `ufbx_find_anim_props` (impl: native/api.rs `find_anim_props`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_anim_props(
     layer: *const crate::generated::AnimLayer,
@@ -832,7 +832,7 @@ pub unsafe extern "C" fn ufbx_find_anim_props(
     )
 }
 
-// ufbx.c:30814-30825 `ufbx_get_compatible_matrix_for_normals`
+// ufbx.c:30822-30833 `ufbx_get_compatible_matrix_for_normals`
 // (impl: native/api.rs `get_compatible_matrix_for_normals`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_get_compatible_matrix_for_normals(
@@ -853,7 +853,7 @@ pub unsafe extern "C" fn ufbx_get_compatible_matrix_for_normals(
     crate::native::api::get_compatible_matrix_for_normals(node)
 }
 
-// ufbx.c:30827-30830 `ufbx_evaluate_curve` (impl: native/api.rs `evaluate_curve`)
+// ufbx.c:30835-30838 `ufbx_evaluate_curve` (impl: native/api.rs `evaluate_curve`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_curve(
     curve: *const crate::generated::AnimCurve,
@@ -873,7 +873,7 @@ pub unsafe extern "C" fn ufbx_evaluate_curve(
     crate::native::api::evaluate_curve(curve, time, default_value)
 }
 
-// ufbx.c:30832-30914 `ufbx_evaluate_curve_flags` (impl: native/api.rs
+// ufbx.c:30840-30922 `ufbx_evaluate_curve_flags` (impl: native/api.rs
 // `evaluate_curve_flags`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_curve_flags(
@@ -895,7 +895,7 @@ pub unsafe extern "C" fn ufbx_evaluate_curve_flags(
     crate::native::api::evaluate_curve_flags(curve, time, default_value, flags)
 }
 
-// ufbx.c:30916-30919 `ufbx_evaluate_anim_value_real` (impl: native/api.rs
+// ufbx.c:30924-30927 `ufbx_evaluate_anim_value_real` (impl: native/api.rs
 // `evaluate_anim_value_real`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_anim_value_real(
@@ -915,7 +915,7 @@ pub unsafe extern "C" fn ufbx_evaluate_anim_value_real(
     crate::native::api::evaluate_anim_value_real(anim_value, time)
 }
 
-// ufbx.c:30921-30924 `ufbx_evaluate_anim_value_vec3` (impl: native/api.rs
+// ufbx.c:30929-30932 `ufbx_evaluate_anim_value_vec3` (impl: native/api.rs
 // `evaluate_anim_value_vec3`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_anim_value_vec3(
@@ -935,7 +935,7 @@ pub unsafe extern "C" fn ufbx_evaluate_anim_value_vec3(
     crate::native::api::evaluate_anim_value_vec3(anim_value, time)
 }
 
-// ufbx.c:30926-30935 `ufbx_evaluate_anim_value_real_flags` (impl: native/api.rs
+// ufbx.c:30934-30943 `ufbx_evaluate_anim_value_real_flags` (impl: native/api.rs
 // `evaluate_anim_value_real_flags`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_anim_value_real_flags(
@@ -956,7 +956,7 @@ pub unsafe extern "C" fn ufbx_evaluate_anim_value_real_flags(
     crate::native::api::evaluate_anim_value_real_flags(anim_value, time, flags)
 }
 
-// ufbx.c:30937-30949 `ufbx_evaluate_anim_value_vec3_flags` (impl: native/api.rs
+// ufbx.c:30945-30957 `ufbx_evaluate_anim_value_vec3_flags` (impl: native/api.rs
 // `evaluate_anim_value_vec3_flags`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_anim_value_vec3_flags(
@@ -977,7 +977,7 @@ pub unsafe extern "C" fn ufbx_evaluate_anim_value_vec3_flags(
     crate::native::api::evaluate_anim_value_vec3_flags(anim_value, time, flags)
 }
 
-// ufbx.c:30951-30954 `ufbx_evaluate_prop_len` (impl: native/api.rs
+// ufbx.c:30959-30962 `ufbx_evaluate_prop_len` (impl: native/api.rs
 // `evaluate_prop_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_prop_len(
@@ -993,7 +993,7 @@ pub unsafe extern "C" fn ufbx_evaluate_prop_len(
     unsafe { crate::native::api::evaluate_prop_len(anim, element, name, name_len, time) }
 }
 
-// ufbx.c:30956-30989 `ufbx_evaluate_prop_flags_len` (impl: native/api.rs
+// ufbx.c:30964-30997 `ufbx_evaluate_prop_flags_len` (impl: native/api.rs
 // `evaluate_prop_flags_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_prop_flags_len(
@@ -1012,7 +1012,7 @@ pub unsafe extern "C" fn ufbx_evaluate_prop_flags_len(
     }
 }
 
-// ufbx.c:30991-30994 `ufbx_evaluate_props` (impl: native/api.rs `evaluate_props`)
+// ufbx.c:30999-31002 `ufbx_evaluate_props` (impl: native/api.rs `evaluate_props`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_props(
     anim: *const crate::generated::Anim,
@@ -1027,7 +1027,7 @@ pub unsafe extern "C" fn ufbx_evaluate_props(
     unsafe { crate::native::api::evaluate_props(anim, element, time, buffer, buffer_size) }
 }
 
-// ufbx.c:30996-31023 `ufbx_evaluate_props_flags` (impl: native/api.rs
+// ufbx.c:31004-31031 `ufbx_evaluate_props_flags` (impl: native/api.rs
 // `evaluate_props_flags`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_props_flags(
@@ -1046,7 +1046,7 @@ pub unsafe extern "C" fn ufbx_evaluate_props_flags(
     }
 }
 
-// ufbx.c:31025-31028 `ufbx_evaluate_transform` (impl: native/api.rs
+// ufbx.c:31033-31036 `ufbx_evaluate_transform` (impl: native/api.rs
 // `evaluate_transform`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_transform(
@@ -1080,7 +1080,7 @@ pub unsafe extern "C" fn ufbx_evaluate_transform(
     }
 }
 
-// ufbx.c:31062-31160 `ufbx_evaluate_transform_flags` (impl: native/api.rs
+// ufbx.c:31070-31168 `ufbx_evaluate_transform_flags` (impl: native/api.rs
 // `evaluate_transform_flags`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_transform_flags(
@@ -1115,7 +1115,7 @@ pub unsafe extern "C" fn ufbx_evaluate_transform_flags(
     }
 }
 
-// ufbx.c:31162-31165 `ufbx_evaluate_blend_weight` (impl: native/api.rs
+// ufbx.c:31170-31173 `ufbx_evaluate_blend_weight` (impl: native/api.rs
 // `evaluate_blend_weight`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_blend_weight(
@@ -1135,7 +1135,7 @@ pub unsafe extern "C" fn ufbx_evaluate_blend_weight(
     }
 }
 
-// ufbx.c:31167-31176 `ufbx_evaluate_blend_weight_flags` (impl: native/api.rs
+// ufbx.c:31175-31184 `ufbx_evaluate_blend_weight_flags` (impl: native/api.rs
 // `evaluate_blend_weight_flags`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_blend_weight_flags(
@@ -1157,7 +1157,7 @@ pub unsafe extern "C" fn ufbx_evaluate_blend_weight_flags(
     }
 }
 
-// ufbx.c:31178-31192 `ufbx_evaluate_scene` (impl: native/api.rs
+// ufbx.c:31186-31200 `ufbx_evaluate_scene` (impl: native/api.rs
 // `evaluate_scene` — a cfg'd fn per C arm, so the shim itself is
 // unconditional).
 #[cfg_attr(feature = "c-abi", no_mangle)]
@@ -1192,7 +1192,7 @@ pub unsafe extern "C" fn ufbx_evaluate_scene(
     }
 }
 
-// ufbx.c:31194-31218 `ufbx_create_anim` (impl: native/api.rs `create_anim`)
+// ufbx.c:31202-31226 `ufbx_create_anim` (impl: native/api.rs `create_anim`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_create_anim(
     scene: *const crate::generated::Scene,
@@ -1224,7 +1224,7 @@ pub unsafe extern "C" fn ufbx_create_anim(
     }
 }
 
-// ufbx.c:31220-31229 `ufbx_free_anim` (impl: native/api.rs `free_anim`)
+// ufbx.c:31228-31237 `ufbx_free_anim` (impl: native/api.rs `free_anim`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_free_anim(anim: *mut crate::generated::Anim) {
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
@@ -1233,7 +1233,7 @@ pub unsafe extern "C" fn ufbx_free_anim(anim: *mut crate::generated::Anim) {
     unsafe { crate::native::api::free_anim(anim) }
 }
 
-// ufbx.c:31231-31240 `ufbx_retain_anim` (impl: native/api.rs `retain_anim`)
+// ufbx.c:31239-31248 `ufbx_retain_anim` (impl: native/api.rs `retain_anim`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_retain_anim(anim: *mut crate::generated::Anim) {
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
@@ -1242,7 +1242,7 @@ pub unsafe extern "C" fn ufbx_retain_anim(anim: *mut crate::generated::Anim) {
     unsafe { crate::native::api::retain_anim(anim) }
 }
 
-// ufbx.c:31242-31289 `ufbx_bake_anim` (impl: native/api.rs `bake_anim` — a
+// ufbx.c:31250-31297 `ufbx_bake_anim` (impl: native/api.rs `bake_anim` — a
 // cfg'd fn per C arm, so the shim itself is unconditional).
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_bake_anim(
@@ -1276,7 +1276,7 @@ pub unsafe extern "C" fn ufbx_bake_anim(
     }
 }
 
-// ufbx.c:31291-31299 `ufbx_retain_baked_anim` (impl: native/api.rs
+// ufbx.c:31299-31307 `ufbx_retain_baked_anim` (impl: native/api.rs
 // `retain_baked_anim`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_retain_baked_anim(bake: *mut crate::generated::BakedAnim) {
@@ -1286,7 +1286,7 @@ pub unsafe extern "C" fn ufbx_retain_baked_anim(bake: *mut crate::generated::Bak
     unsafe { crate::native::api::retain_baked_anim(bake) }
 }
 
-// ufbx.c:31301-31309 `ufbx_free_baked_anim` (impl: native/api.rs
+// ufbx.c:31309-31317 `ufbx_free_baked_anim` (impl: native/api.rs
 // `free_baked_anim`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_free_baked_anim(bake: *mut crate::generated::BakedAnim) {
@@ -1296,7 +1296,7 @@ pub unsafe extern "C" fn ufbx_free_baked_anim(bake: *mut crate::generated::Baked
     unsafe { crate::native::api::free_baked_anim(bake) }
 }
 
-// ufbx.c:31312-31318 `ufbx_find_baked_node_by_typed_id`
+// ufbx.c:31320-31326 `ufbx_find_baked_node_by_typed_id`
 // (impl: native/api.rs `find_baked_node_by_typed_id`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_baked_node_by_typed_id(
@@ -1318,7 +1318,7 @@ pub unsafe extern "C" fn ufbx_find_baked_node_by_typed_id(
     }
 }
 
-// ufbx.c:31320-31324 `ufbx_find_baked_node` (impl: native/api.rs `find_baked_node`)
+// ufbx.c:31328-31332 `ufbx_find_baked_node` (impl: native/api.rs `find_baked_node`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_baked_node(
     bake: *mut crate::generated::BakedAnim,
@@ -1357,7 +1357,7 @@ pub unsafe extern "C" fn ufbx_find_baked_node(
     }
 }
 
-// ufbx.c:31326-31332 `ufbx_find_baked_element_by_element_id`
+// ufbx.c:31334-31340 `ufbx_find_baked_element_by_element_id`
 // (impl: native/api.rs `find_baked_element_by_element_id`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_baked_element_by_element_id(
@@ -1379,7 +1379,7 @@ pub unsafe extern "C" fn ufbx_find_baked_element_by_element_id(
     }
 }
 
-// ufbx.c:31334-31338 `ufbx_find_baked_element` (impl: native/api.rs `find_baked_element`)
+// ufbx.c:31342-31346 `ufbx_find_baked_element` (impl: native/api.rs `find_baked_element`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_baked_element(
     bake: *mut crate::generated::BakedAnim,
@@ -1418,7 +1418,7 @@ pub unsafe extern "C" fn ufbx_find_baked_element(
     }
 }
 
-// ufbx.c:31340-31370 `ufbx_evaluate_baked_vec3` (impl: native/api.rs `evaluate_baked_vec3`)
+// ufbx.c:31348-31378 `ufbx_evaluate_baked_vec3` (impl: native/api.rs `evaluate_baked_vec3`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_baked_vec3(
     keyframes: crate::prelude::List<crate::generated::BakedVec3>,
@@ -1430,7 +1430,7 @@ pub unsafe extern "C" fn ufbx_evaluate_baked_vec3(
     unsafe { crate::native::api::evaluate_baked_vec3(keyframes, time) }
 }
 
-// ufbx.c:31372-31403 `ufbx_evaluate_baked_quat` (impl: native/api.rs `evaluate_baked_quat`)
+// ufbx.c:31380-31411 `ufbx_evaluate_baked_quat` (impl: native/api.rs `evaluate_baked_quat`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_baked_quat(
     keyframes: crate::prelude::List<crate::generated::BakedQuat>,
@@ -1442,7 +1442,7 @@ pub unsafe extern "C" fn ufbx_evaluate_baked_quat(
     unsafe { crate::native::api::evaluate_baked_quat(keyframes, time) }
 }
 
-// ufbx.c:31405-31412 `ufbx_get_bone_pose` (impl: native/api.rs `get_bone_pose`)
+// ufbx.c:31413-31420 `ufbx_get_bone_pose` (impl: native/api.rs `get_bone_pose`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_get_bone_pose(
     pose: *const crate::generated::Pose,
@@ -1454,7 +1454,7 @@ pub unsafe extern "C" fn ufbx_get_bone_pose(
     unsafe { crate::native::api::get_bone_pose(pose, node) }
 }
 
-// ufbx.c:31414-31423 `ufbx_find_prop_texture_len` (impl: native/api.rs `find_prop_texture_len`)
+// ufbx.c:31422-31431 `ufbx_find_prop_texture_len` (impl: native/api.rs `find_prop_texture_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_prop_texture_len(
     material: *const crate::generated::Material,
@@ -1473,7 +1473,7 @@ pub unsafe extern "C" fn ufbx_find_prop_texture_len(
     }
 }
 
-// ufbx.c:31425-31432 `ufbx_find_shader_prop_len` (impl: native/api.rs `find_shader_prop_len`)
+// ufbx.c:31433-31440 `ufbx_find_shader_prop_len` (impl: native/api.rs `find_shader_prop_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_shader_prop_len(
     shader: *const crate::generated::Shader,
@@ -1499,7 +1499,7 @@ pub unsafe extern "C" fn ufbx_find_shader_prop_len(
     }
 }
 
-// ufbx.c:31434-31461 `ufbx_find_shader_prop_bindings_len`
+// ufbx.c:31442-31469 `ufbx_find_shader_prop_bindings_len`
 // (impl: native/api.rs `find_shader_prop_bindings_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_shader_prop_bindings_len(
@@ -1526,7 +1526,7 @@ pub unsafe extern "C" fn ufbx_find_shader_prop_bindings_len(
     }
 }
 
-// ufbx.c:31463-31476 `ufbx_find_shader_texture_input_len`
+// ufbx.c:31471-31484 `ufbx_find_shader_texture_input_len`
 // (impl: native/api.rs `find_shader_texture_input_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_shader_texture_input_len(
@@ -1549,7 +1549,7 @@ pub unsafe extern "C" fn ufbx_find_shader_texture_input_len(
     }
 }
 
-// ufbx.c:31478-31490 `ufbx_coordinate_axes_valid` (impl: native/api.rs `coordinate_axes_valid`)
+// ufbx.c:31486-31498 `ufbx_coordinate_axes_valid` (impl: native/api.rs `coordinate_axes_valid`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_coordinate_axes_valid(
     axes: crate::generated::CoordinateAxes,
@@ -1557,7 +1557,7 @@ pub unsafe extern "C" fn ufbx_coordinate_axes_valid(
     crate::native::api::coordinate_axes_valid(axes)
 }
 
-// ufbx.c:31492-31495 `ufbx_quat_mul` (impl: native/api.rs `quat_mul`)
+// ufbx.c:31500-31503 `ufbx_quat_mul` (impl: native/api.rs `quat_mul`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_quat_mul(
     a: crate::generated::Quat,
@@ -1566,13 +1566,13 @@ pub unsafe extern "C" fn ufbx_quat_mul(
     crate::native::api::quat_mul(a, b)
 }
 
-// ufbx.c:31497-31500 `ufbx_vec3_normalize` (impl: native/api.rs `vec3_normalize`)
+// ufbx.c:31505-31508 `ufbx_vec3_normalize` (impl: native/api.rs `vec3_normalize`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_vec3_normalize(v: crate::generated::Vec3) -> crate::generated::Vec3 {
     crate::native::api::vec3_normalize(v)
 }
 
-// ufbx.c:31502-31505 `ufbx_quat_dot` (impl: native/api.rs `quat_dot`)
+// ufbx.c:31510-31513 `ufbx_quat_dot` (impl: native/api.rs `quat_dot`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_quat_dot(
     a: crate::generated::Quat,
@@ -1581,13 +1581,13 @@ pub unsafe extern "C" fn ufbx_quat_dot(
     crate::native::api::quat_dot(a, b)
 }
 
-// ufbx.c:31507-31517 `ufbx_quat_normalize` (impl: native/api.rs `quat_normalize`)
+// ufbx.c:31515-31525 `ufbx_quat_normalize` (impl: native/api.rs `quat_normalize`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_quat_normalize(q: crate::generated::Quat) -> crate::generated::Quat {
     crate::native::api::quat_normalize(q)
 }
 
-// ufbx.c:31519-31525 `ufbx_quat_fix_antipodal` (impl: native/api.rs `quat_fix_antipodal`)
+// ufbx.c:31527-31533 `ufbx_quat_fix_antipodal` (impl: native/api.rs `quat_fix_antipodal`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_quat_fix_antipodal(
     q: crate::generated::Quat,
@@ -1596,7 +1596,7 @@ pub unsafe extern "C" fn ufbx_quat_fix_antipodal(
     crate::native::api::quat_fix_antipodal(q, reference)
 }
 
-// ufbx.c:31527-31552 `ufbx_quat_slerp` (impl: native/api.rs `quat_slerp`)
+// ufbx.c:31535-31560 `ufbx_quat_slerp` (impl: native/api.rs `quat_slerp`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_quat_slerp(
     a: crate::generated::Quat,
@@ -1606,7 +1606,7 @@ pub unsafe extern "C" fn ufbx_quat_slerp(
     crate::native::api::quat_slerp(a, b, t)
 }
 
-// ufbx.c:31554-31564 `ufbx_quat_rotate_vec3` (impl: native/api.rs `quat_rotate_vec3`)
+// ufbx.c:31562-31572 `ufbx_quat_rotate_vec3` (impl: native/api.rs `quat_rotate_vec3`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_quat_rotate_vec3(
     q: crate::generated::Quat,
@@ -1615,7 +1615,7 @@ pub unsafe extern "C" fn ufbx_quat_rotate_vec3(
     crate::native::api::quat_rotate_vec3(q, v)
 }
 
-// ufbx.c:31566-31620 `ufbx_euler_to_quat` (impl: native/api.rs `euler_to_quat`)
+// ufbx.c:31574-31628 `ufbx_euler_to_quat` (impl: native/api.rs `euler_to_quat`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_euler_to_quat(
     v: crate::generated::Vec3,
@@ -1624,7 +1624,7 @@ pub unsafe extern "C" fn ufbx_euler_to_quat(
     crate::native::api::euler_to_quat(v, order)
 }
 
-// ufbx.c:31622-31721 `ufbx_quat_to_euler` (impl: native/api.rs `quat_to_euler`)
+// ufbx.c:31630-31729 `ufbx_quat_to_euler` (impl: native/api.rs `quat_to_euler`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_quat_to_euler(
     q: crate::generated::Quat,
@@ -1633,7 +1633,7 @@ pub unsafe extern "C" fn ufbx_quat_to_euler(
     crate::native::api::quat_to_euler(q, order)
 }
 
-// ufbx.c:31723-31747 `ufbx_matrix_mul` (impl: native/api.rs `matrix_mul`)
+// ufbx.c:31731-31755 `ufbx_matrix_mul` (impl: native/api.rs `matrix_mul`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_matrix_mul(
     a: *const crate::generated::Matrix,
@@ -1659,7 +1659,7 @@ pub unsafe extern "C" fn ufbx_matrix_mul(
     }
 }
 
-// ufbx.c:31749-31754 `ufbx_matrix_determinant` (impl: native/api.rs `matrix_determinant`)
+// ufbx.c:31757-31762 `ufbx_matrix_determinant` (impl: native/api.rs `matrix_determinant`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_matrix_determinant(
     m: *const crate::generated::Matrix,
@@ -1674,7 +1674,7 @@ pub unsafe extern "C" fn ufbx_matrix_determinant(
     }
 }
 
-// ufbx.c:31756-31782 `ufbx_matrix_invert` (impl: native/api.rs `matrix_invert`)
+// ufbx.c:31764-31790 `ufbx_matrix_invert` (impl: native/api.rs `matrix_invert`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_matrix_invert(
     m: *const crate::generated::Matrix,
@@ -1689,7 +1689,7 @@ pub unsafe extern "C" fn ufbx_matrix_invert(
     }
 }
 
-// ufbx.c:31784-31802 `ufbx_matrix_for_normals` (impl: native/api.rs `matrix_for_normals`)
+// ufbx.c:31792-31810 `ufbx_matrix_for_normals` (impl: native/api.rs `matrix_for_normals`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_matrix_for_normals(
     m: *const crate::generated::Matrix,
@@ -1704,7 +1704,7 @@ pub unsafe extern "C" fn ufbx_matrix_for_normals(
     }
 }
 
-// ufbx.c:31804-31814 `ufbx_transform_position` (impl: native/api.rs `transform_position`)
+// ufbx.c:31812-31822 `ufbx_transform_position` (impl: native/api.rs `transform_position`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_transform_position(
     m: *const crate::generated::Matrix,
@@ -1727,7 +1727,7 @@ pub unsafe extern "C" fn ufbx_transform_position(
     }
 }
 
-// ufbx.c:31816-31826 `ufbx_transform_direction` (impl: native/api.rs `transform_direction`)
+// ufbx.c:31824-31834 `ufbx_transform_direction` (impl: native/api.rs `transform_direction`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_transform_direction(
     m: *const crate::generated::Matrix,
@@ -1750,7 +1750,7 @@ pub unsafe extern "C" fn ufbx_transform_direction(
     }
 }
 
-// ufbx.c:31828-31852 `ufbx_transform_to_matrix` (impl: native/api.rs `transform_to_matrix`)
+// ufbx.c:31836-31860 `ufbx_transform_to_matrix` (impl: native/api.rs `transform_to_matrix`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_transform_to_matrix(
     t: *const crate::generated::Transform,
@@ -1769,7 +1769,7 @@ pub unsafe extern "C" fn ufbx_transform_to_matrix(
     }
 }
 
-// ufbx.c:31854-31926 `ufbx_matrix_to_transform` (impl: native/api.rs `matrix_to_transform`)
+// ufbx.c:31862-31934 `ufbx_matrix_to_transform` (impl: native/api.rs `matrix_to_transform`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_matrix_to_transform(
     m: *const crate::generated::Matrix,
@@ -1788,7 +1788,7 @@ pub unsafe extern "C" fn ufbx_matrix_to_transform(
     }
 }
 
-// ufbx.c:31928-32018 `ufbx_catch_get_skin_vertex_matrix`
+// ufbx.c:31936-32026 `ufbx_catch_get_skin_vertex_matrix`
 // (impl: native/api.rs `catch_get_skin_vertex_matrix`). `ufbx_get_skin_vertex_matrix`
 // is `ufbx_inline` in ufbx.h (5601-5603) and needs no shim.
 #[cfg_attr(feature = "c-abi", no_mangle)]
@@ -1824,7 +1824,7 @@ pub unsafe extern "C" fn ufbx_catch_get_skin_vertex_matrix(
     crate::native::api::catch_get_skin_vertex_matrix(panic, skin, vertex, fallback)
 }
 
-// ufbx.c:32020-32033 `ufbx_get_blend_shape_offset_index`
+// ufbx.c:32028-32041 `ufbx_get_blend_shape_offset_index`
 // (impl: native/api.rs `get_blend_shape_offset_index`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_get_blend_shape_offset_index(
@@ -1850,7 +1850,7 @@ pub unsafe extern "C" fn ufbx_get_blend_shape_offset_index(
     )
 }
 
-// ufbx.c:32035-32040 `ufbx_get_blend_shape_vertex_offset`
+// ufbx.c:32043-32048 `ufbx_get_blend_shape_vertex_offset`
 // (impl: native/api.rs `get_blend_shape_vertex_offset`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_get_blend_shape_vertex_offset(
@@ -1863,7 +1863,7 @@ pub unsafe extern "C" fn ufbx_get_blend_shape_vertex_offset(
     unsafe { crate::native::api::get_blend_shape_vertex_offset(shape, vertex) }
 }
 
-// ufbx.c:32042-32060 `ufbx_get_blend_vertex_offset`
+// ufbx.c:32050-32068 `ufbx_get_blend_vertex_offset`
 // (impl: native/api.rs `get_blend_vertex_offset`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_get_blend_vertex_offset(
@@ -1876,7 +1876,7 @@ pub unsafe extern "C" fn ufbx_get_blend_vertex_offset(
     unsafe { crate::native::api::get_blend_vertex_offset(blend, vertex) }
 }
 
-// ufbx.c:32062-32081 `ufbx_add_blend_shape_vertex_offsets`
+// ufbx.c:32070-32089 `ufbx_add_blend_shape_vertex_offsets`
 // (impl: native/api.rs `add_blend_shape_vertex_offsets`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_add_blend_shape_vertex_offsets(
@@ -1893,7 +1893,7 @@ pub unsafe extern "C" fn ufbx_add_blend_shape_vertex_offsets(
     }
 }
 
-// ufbx.c:32083-32095 `ufbx_add_blend_vertex_offsets`
+// ufbx.c:32091-32103 `ufbx_add_blend_vertex_offsets`
 // (impl: native/api.rs `add_blend_vertex_offsets`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_add_blend_vertex_offsets(
@@ -1908,7 +1908,7 @@ pub unsafe extern "C" fn ufbx_add_blend_vertex_offsets(
     unsafe { crate::native::api::add_blend_vertex_offsets(blend, vertices, num_vertices, weight) }
 }
 
-// ufbx.c:32097-32166 `ufbx_evaluate_nurbs_basis` (impl: native/api.rs
+// ufbx.c:32105-32174 `ufbx_evaluate_nurbs_basis` (impl: native/api.rs
 // `evaluate_nurbs_basis`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_nurbs_basis(
@@ -1934,7 +1934,7 @@ pub unsafe extern "C" fn ufbx_evaluate_nurbs_basis(
     }
 }
 
-// ufbx.c:32168-32212 `ufbx_evaluate_nurbs_curve` (impl: native/api.rs
+// ufbx.c:32176-32220 `ufbx_evaluate_nurbs_curve` (impl: native/api.rs
 // `evaluate_nurbs_curve`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_nurbs_curve(
@@ -1947,7 +1947,7 @@ pub unsafe extern "C" fn ufbx_evaluate_nurbs_curve(
     unsafe { crate::native::api::evaluate_nurbs_curve(curve, u) }
 }
 
-// ufbx.c:32214-32280 `ufbx_evaluate_nurbs_surface` (impl: native/api.rs
+// ufbx.c:32222-32288 `ufbx_evaluate_nurbs_surface` (impl: native/api.rs
 // `evaluate_nurbs_surface`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_nurbs_surface(
@@ -1961,7 +1961,7 @@ pub unsafe extern "C" fn ufbx_evaluate_nurbs_surface(
     unsafe { crate::native::api::evaluate_nurbs_surface(surface, u, v) }
 }
 
-// ufbx.c:32282-32318 `ufbx_tessellate_nurbs_curve` (impl: native/api.rs
+// ufbx.c:32290-32326 `ufbx_tessellate_nurbs_curve` (impl: native/api.rs
 // `tessellate_nurbs_curve` — a cfg'd fn per C arm, so the shim itself is
 // unconditional).
 #[cfg_attr(feature = "c-abi", no_mangle)]
@@ -1995,7 +1995,7 @@ pub unsafe extern "C" fn ufbx_tessellate_nurbs_curve(
     }
 }
 
-// ufbx.c:32320-32357 `ufbx_tessellate_nurbs_surface` (impl: native/api.rs
+// ufbx.c:32328-32365 `ufbx_tessellate_nurbs_surface` (impl: native/api.rs
 // `tessellate_nurbs_surface`). Same cfg rationale.
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_tessellate_nurbs_surface(
@@ -2028,7 +2028,7 @@ pub unsafe extern "C" fn ufbx_tessellate_nurbs_surface(
     }
 }
 
-// ufbx.c:32359-32368 `ufbx_free_line_curve` (impl: native/api.rs
+// ufbx.c:32367-32376 `ufbx_free_line_curve` (impl: native/api.rs
 // `free_line_curve`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_free_line_curve(line_curve: *mut crate::generated::LineCurve) {
@@ -2038,7 +2038,7 @@ pub unsafe extern "C" fn ufbx_free_line_curve(line_curve: *mut crate::generated:
     unsafe { crate::native::api::free_line_curve(line_curve) }
 }
 
-// ufbx.c:32370-32379 `ufbx_retain_line_curve` (impl: native/api.rs
+// ufbx.c:32378-32387 `ufbx_retain_line_curve` (impl: native/api.rs
 // `retain_line_curve`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_retain_line_curve(line_curve: *mut crate::generated::LineCurve) {
@@ -2048,7 +2048,7 @@ pub unsafe extern "C" fn ufbx_retain_line_curve(line_curve: *mut crate::generate
     unsafe { crate::native::api::retain_line_curve(line_curve) }
 }
 
-// ufbx.c:32381-32390 `ufbx_find_face_index` (impl: native/api.rs
+// ufbx.c:32389-32398 `ufbx_find_face_index` (impl: native/api.rs
 // `find_face_index`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_face_index(
@@ -2061,7 +2061,7 @@ pub unsafe extern "C" fn ufbx_find_face_index(
     unsafe { crate::native::api::find_face_index(mesh, index) }
 }
 
-// ufbx.c:32392-32475 `ufbx_catch_triangulate_face` (impl: native/api.rs
+// ufbx.c:32400-32483 `ufbx_catch_triangulate_face` (impl: native/api.rs
 // `catch_triangulate_face`). Both `#if UFBXI_FEATURE_TRIANGULATION` arms are
 // ported, so the shim is unconditional.
 #[cfg_attr(feature = "c-abi", no_mangle)]
@@ -2089,7 +2089,7 @@ pub unsafe extern "C" fn ufbx_catch_triangulate_face(
     }
 }
 
-// ufbx.c:32477-32482 `ufbx_catch_compute_topology` (impl: native/api.rs
+// ufbx.c:32485-32490 `ufbx_catch_compute_topology` (impl: native/api.rs
 // `catch_compute_topology`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_compute_topology(
@@ -2114,7 +2114,7 @@ pub unsafe extern "C" fn ufbx_catch_compute_topology(
     }
 }
 
-// ufbx.c:32484-32492 `ufbx_catch_topo_next_vertex_edge` (impl: native/api.rs
+// ufbx.c:32492-32500 `ufbx_catch_topo_next_vertex_edge` (impl: native/api.rs
 // `catch_topo_next_vertex_edge`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_topo_next_vertex_edge(
@@ -2131,7 +2131,7 @@ pub unsafe extern "C" fn ufbx_catch_topo_next_vertex_edge(
     }
 }
 
-// ufbx.c:32494-32499 `ufbx_catch_topo_prev_vertex_edge` (impl: native/api.rs
+// ufbx.c:32502-32507 `ufbx_catch_topo_prev_vertex_edge` (impl: native/api.rs
 // `catch_topo_prev_vertex_edge`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_topo_prev_vertex_edge(
@@ -2148,7 +2148,7 @@ pub unsafe extern "C" fn ufbx_catch_topo_prev_vertex_edge(
     }
 }
 
-// ufbx.c:32501-32532 `ufbx_catch_get_weighted_face_normal` (impl: native/api.rs
+// ufbx.c:32509-32540 `ufbx_catch_get_weighted_face_normal` (impl: native/api.rs
 // `catch_get_weighted_face_normal`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_get_weighted_face_normal(
@@ -2171,7 +2171,7 @@ pub unsafe extern "C" fn ufbx_catch_get_weighted_face_normal(
     )
 }
 
-// ufbx.c:32534-32578 `ufbx_catch_generate_normal_mapping` (impl: native/api.rs
+// ufbx.c:32542-32586 `ufbx_catch_generate_normal_mapping` (impl: native/api.rs
 // `catch_generate_normal_mapping`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_generate_normal_mapping(
@@ -2202,7 +2202,7 @@ pub unsafe extern "C" fn ufbx_catch_generate_normal_mapping(
     }
 }
 
-// ufbx.c:32580-32583 `ufbx_generate_normal_mapping` (impl: native/api.rs
+// ufbx.c:32588-32591 `ufbx_generate_normal_mapping` (impl: native/api.rs
 // `generate_normal_mapping`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_generate_normal_mapping(
@@ -2228,7 +2228,7 @@ pub unsafe extern "C" fn ufbx_generate_normal_mapping(
     }
 }
 
-// ufbx.c:32585-32612 `ufbx_catch_compute_normals` (impl: native/api.rs
+// ufbx.c:32593-32620 `ufbx_catch_compute_normals` (impl: native/api.rs
 // `catch_compute_normals`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_compute_normals(
@@ -2257,7 +2257,7 @@ pub unsafe extern "C" fn ufbx_catch_compute_normals(
     }
 }
 
-// ufbx.c:32614-32617 `ufbx_compute_normals` (impl: native/api.rs
+// ufbx.c:32622-32625 `ufbx_compute_normals` (impl: native/api.rs
 // `compute_normals`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_compute_normals(
@@ -2283,7 +2283,7 @@ pub unsafe extern "C" fn ufbx_compute_normals(
     }
 }
 
-// ufbx.c:32619-32625 `ufbx_subdivide_mesh` (impl: native/api.rs
+// ufbx.c:32627-32633 `ufbx_subdivide_mesh` (impl: native/api.rs
 // `subdivide_mesh`). Unconditional: the `UFBXI_FEATURE_SUBDIVISION` split lives
 // in `ufbxi_subdivide_mesh` (native/subdivision.rs), which keeps both arms.
 #[cfg_attr(feature = "c-abi", no_mangle)]
@@ -2319,7 +2319,7 @@ pub unsafe extern "C" fn ufbx_subdivide_mesh(
     }
 }
 
-// ufbx.c:32627-32636 `ufbx_free_mesh` (impl: native/api.rs `free_mesh`)
+// ufbx.c:32635-32644 `ufbx_free_mesh` (impl: native/api.rs `free_mesh`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_free_mesh(mesh: *mut crate::generated::Mesh) {
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
@@ -2328,7 +2328,7 @@ pub unsafe extern "C" fn ufbx_free_mesh(mesh: *mut crate::generated::Mesh) {
     unsafe { crate::native::api::free_mesh(mesh) }
 }
 
-// ufbx.c:32638-32647 `ufbx_retain_mesh` (impl: native/api.rs `retain_mesh`)
+// ufbx.c:32646-32655 `ufbx_retain_mesh` (impl: native/api.rs `retain_mesh`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_retain_mesh(mesh: *mut crate::generated::Mesh) {
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
@@ -2337,7 +2337,7 @@ pub unsafe extern "C" fn ufbx_retain_mesh(mesh: *mut crate::generated::Mesh) {
     unsafe { crate::native::api::retain_mesh(mesh) }
 }
 
-// ufbx.c:32649-32655 `ufbx_load_geometry_cache` (impl: native/api.rs
+// ufbx.c:32657-32663 `ufbx_load_geometry_cache` (impl: native/api.rs
 // `load_geometry_cache`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_load_geometry_cache(
@@ -2368,7 +2368,7 @@ pub unsafe extern "C" fn ufbx_load_geometry_cache(
     }
 }
 
-// ufbx.c:32657-32664 `ufbx_load_geometry_cache_len` (impl: native/api.rs
+// ufbx.c:32665-32672 `ufbx_load_geometry_cache_len` (impl: native/api.rs
 // `load_geometry_cache_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_load_geometry_cache_len(
@@ -2400,7 +2400,7 @@ pub unsafe extern "C" fn ufbx_load_geometry_cache_len(
     }
 }
 
-// ufbx.c:32666-32675 `ufbx_free_geometry_cache` (impl: native/api.rs
+// ufbx.c:32674-32683 `ufbx_free_geometry_cache` (impl: native/api.rs
 // `free_geometry_cache`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_free_geometry_cache(cache: *mut crate::generated::GeometryCache) {
@@ -2410,7 +2410,7 @@ pub unsafe extern "C" fn ufbx_free_geometry_cache(cache: *mut crate::generated::
     unsafe { crate::native::api::free_geometry_cache(cache) }
 }
 
-// ufbx.c:32677-32686 `ufbx_retain_geometry_cache` (impl: native/api.rs
+// ufbx.c:32685-32694 `ufbx_retain_geometry_cache` (impl: native/api.rs
 // `retain_geometry_cache`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_retain_geometry_cache(cache: *mut crate::generated::GeometryCache) {
@@ -2420,7 +2420,7 @@ pub unsafe extern "C" fn ufbx_retain_geometry_cache(cache: *mut crate::generated
     unsafe { crate::native::api::retain_geometry_cache(cache) }
 }
 
-// ufbx.c:32696-32859 `ufbx_read_geometry_cache_real` (impl: native/api.rs
+// ufbx.c:32704-32867 `ufbx_read_geometry_cache_real` (impl: native/api.rs
 // `read_geometry_cache_real`; `#[cfg]` internally returns 0 when
 // `feature = "geometry-cache"` is off, matching C's `#else return 0`).
 #[cfg_attr(feature = "c-abi", no_mangle)]
@@ -2436,7 +2436,7 @@ pub unsafe extern "C" fn ufbx_read_geometry_cache_real(
     unsafe { crate::native::api::read_geometry_cache_real(frame, data, num_data, opts) }
 }
 
-// ufbx.c:32861-32931 `ufbx_sample_geometry_cache_real` (impl: native/api.rs
+// ufbx.c:32869-32939 `ufbx_sample_geometry_cache_real` (impl: native/api.rs
 // `sample_geometry_cache_real`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_sample_geometry_cache_real(
@@ -2452,7 +2452,7 @@ pub unsafe extern "C" fn ufbx_sample_geometry_cache_real(
     unsafe { crate::native::api::sample_geometry_cache_real(channel, time, data, num_data, opts) }
 }
 
-// ufbx.c:32933-32943 `ufbx_read_geometry_cache_vec3` (impl: native/api.rs
+// ufbx.c:32941-32951 `ufbx_read_geometry_cache_vec3` (impl: native/api.rs
 // `read_geometry_cache_vec3`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_read_geometry_cache_vec3(
@@ -2467,7 +2467,7 @@ pub unsafe extern "C" fn ufbx_read_geometry_cache_vec3(
     unsafe { crate::native::api::read_geometry_cache_vec3(frame, data, num_data, opts) }
 }
 
-// ufbx.c:32945-32955 `ufbx_sample_geometry_cache_vec3` (impl: native/api.rs
+// ufbx.c:32953-32963 `ufbx_sample_geometry_cache_vec3` (impl: native/api.rs
 // `sample_geometry_cache_vec3`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_sample_geometry_cache_vec3(
@@ -2483,7 +2483,7 @@ pub unsafe extern "C" fn ufbx_sample_geometry_cache_vec3(
     unsafe { crate::native::api::sample_geometry_cache_vec3(channel, time, data, num_data, opts) }
 }
 
-// ufbx.c:32957-32964 `ufbx_dom_find_len` (impl: native/api.rs `dom_find_len`)
+// ufbx.c:32965-32972 `ufbx_dom_find_len` (impl: native/api.rs `dom_find_len`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_dom_find_len(
     parent: *const crate::generated::DomNode,
@@ -2503,7 +2503,7 @@ pub unsafe extern "C" fn ufbx_dom_find_len(
     }
 }
 
-// ufbx.c:32966-32974 `ufbx_generate_indices` (impl: native/api.rs
+// ufbx.c:32974-32982 `ufbx_generate_indices` (impl: native/api.rs
 // `generate_indices`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_generate_indices(
@@ -2540,7 +2540,7 @@ pub unsafe extern "C" fn ufbx_generate_indices(
     }
 }
 
-// ufbx.c:32976-32979 `ufbx_thread_pool_run_task` (impl: native/api.rs
+// ufbx.c:32984-32987 `ufbx_thread_pool_run_task` (impl: native/api.rs
 // `thread_pool_run_task`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_thread_pool_run_task(
@@ -2553,7 +2553,7 @@ pub unsafe extern "C" fn ufbx_thread_pool_run_task(
     unsafe { crate::native::api::thread_pool_run_task(ctx, index) }
 }
 
-// ufbx.c:32981-32985 `ufbx_thread_pool_set_user_ptr` (impl: native/api.rs
+// ufbx.c:32989-32993 `ufbx_thread_pool_set_user_ptr` (impl: native/api.rs
 // `thread_pool_set_user_ptr`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_thread_pool_set_user_ptr(
@@ -2566,7 +2566,7 @@ pub unsafe extern "C" fn ufbx_thread_pool_set_user_ptr(
     unsafe { crate::native::api::thread_pool_set_user_ptr(ctx, user_ptr) }
 }
 
-// ufbx.c:32987-32991 `ufbx_thread_pool_get_user_ptr` (impl: native/api.rs
+// ufbx.c:32995-32999 `ufbx_thread_pool_get_user_ptr` (impl: native/api.rs
 // `thread_pool_get_user_ptr`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_thread_pool_get_user_ptr(
@@ -2578,7 +2578,7 @@ pub unsafe extern "C" fn ufbx_thread_pool_get_user_ptr(
     unsafe { crate::native::api::thread_pool_get_user_ptr(ctx) }
 }
 
-// ufbx.c:32993-32999 `ufbx_catch_get_vertex_real` (impl: native/api.rs
+// ufbx.c:33001-33007 `ufbx_catch_get_vertex_real` (impl: native/api.rs
 // `catch_get_vertex_real`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_get_vertex_real(
@@ -2601,7 +2601,7 @@ pub unsafe extern "C" fn ufbx_catch_get_vertex_real(
     )
 }
 
-// ufbx.c:33001-33007 `ufbx_catch_get_vertex_vec2` (impl: native/api.rs
+// ufbx.c:33009-33015 `ufbx_catch_get_vertex_vec2` (impl: native/api.rs
 // `catch_get_vertex_vec2`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_get_vertex_vec2(
@@ -2624,7 +2624,7 @@ pub unsafe extern "C" fn ufbx_catch_get_vertex_vec2(
     )
 }
 
-// ufbx.c:33009-33015 `ufbx_catch_get_vertex_vec3` (impl: native/api.rs
+// ufbx.c:33017-33023 `ufbx_catch_get_vertex_vec3` (impl: native/api.rs
 // `catch_get_vertex_vec3`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_get_vertex_vec3(
@@ -2647,7 +2647,7 @@ pub unsafe extern "C" fn ufbx_catch_get_vertex_vec3(
     )
 }
 
-// ufbx.c:33017-33023 `ufbx_catch_get_vertex_vec4` (impl: native/api.rs
+// ufbx.c:33025-33031 `ufbx_catch_get_vertex_vec4` (impl: native/api.rs
 // `catch_get_vertex_vec4`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_get_vertex_vec4(
@@ -2670,7 +2670,7 @@ pub unsafe extern "C" fn ufbx_catch_get_vertex_vec4(
     )
 }
 
-// ufbx.c:33025-33032 `ufbx_catch_get_vertex_w_vec3` (impl: native/api.rs
+// ufbx.c:33033-33040 `ufbx_catch_get_vertex_w_vec3` (impl: native/api.rs
 // `catch_get_vertex_w_vec3`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_catch_get_vertex_w_vec3(
@@ -2693,7 +2693,7 @@ pub unsafe extern "C" fn ufbx_catch_get_vertex_w_vec3(
     )
 }
 
-// ufbx.c:33034-33075 `ufbx_as_*` (impls: native/api.rs `as_*`)
+// ufbx.c:33042-33083 `ufbx_as_*` (impls: native/api.rs `as_*`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_unknown(
     element: *const crate::generated::Element,
@@ -3073,7 +3073,7 @@ pub unsafe extern "C" fn ufbx_as_metadata_object(
     unsafe { crate::native::api::as_metadata_object(element) }
 }
 
-// ufbx.c:33077-33081 `ufbx_dom_is_array` (impl: native/api.rs `dom_is_array`)
+// ufbx.c:33085-33089 `ufbx_dom_is_array` (impl: native/api.rs `dom_is_array`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_dom_is_array(node: *const crate::generated::DomNode) -> bool {
     crate::native::api::dom_is_array(if node.is_null() {
@@ -3090,7 +3090,7 @@ pub unsafe extern "C" fn ufbx_dom_is_array(node: *const crate::generated::DomNod
         })
     })
 }
-// ufbx.c:33082-33084 `ufbx_dom_array_size` (impl: native/api.rs `dom_array_size`)
+// ufbx.c:33090-33092 `ufbx_dom_array_size` (impl: native/api.rs `dom_array_size`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_dom_array_size(node: *const crate::generated::DomNode) -> usize {
     crate::native::api::dom_array_size(if node.is_null() {
@@ -3107,7 +3107,7 @@ pub unsafe extern "C" fn ufbx_dom_array_size(node: *const crate::generated::DomN
         })
     })
 }
-// ufbx.c:33085-33093 `ufbx_dom_as_int32_list` (impl: native/api.rs `dom_as_int32_list`)
+// ufbx.c:33093-33101 `ufbx_dom_as_int32_list` (impl: native/api.rs `dom_as_int32_list`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_dom_as_int32_list(
     node: *const crate::generated::DomNode,
@@ -3126,7 +3126,7 @@ pub unsafe extern "C" fn ufbx_dom_as_int32_list(
         })
     })
 }
-// ufbx.c:33094-33102 `ufbx_dom_as_int64_list` (impl: native/api.rs `dom_as_int64_list`)
+// ufbx.c:33102-33110 `ufbx_dom_as_int64_list` (impl: native/api.rs `dom_as_int64_list`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_dom_as_int64_list(
     node: *const crate::generated::DomNode,
@@ -3145,7 +3145,7 @@ pub unsafe extern "C" fn ufbx_dom_as_int64_list(
         })
     })
 }
-// ufbx.c:33103-33111 `ufbx_dom_as_float_list` (impl: native/api.rs `dom_as_float_list`)
+// ufbx.c:33111-33119 `ufbx_dom_as_float_list` (impl: native/api.rs `dom_as_float_list`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_dom_as_float_list(
     node: *const crate::generated::DomNode,
@@ -3164,7 +3164,7 @@ pub unsafe extern "C" fn ufbx_dom_as_float_list(
         })
     })
 }
-// ufbx.c:33112-33120 `ufbx_dom_as_double_list` (impl: native/api.rs `dom_as_double_list`)
+// ufbx.c:33120-33128 `ufbx_dom_as_double_list` (impl: native/api.rs `dom_as_double_list`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_dom_as_double_list(
     node: *const crate::generated::DomNode,
@@ -3183,7 +3183,7 @@ pub unsafe extern "C" fn ufbx_dom_as_double_list(
         })
     })
 }
-// ufbx.c:33121-33129 `ufbx_dom_as_real_list` (impl: native/api.rs `dom_as_real_list`)
+// ufbx.c:33129-33137 `ufbx_dom_as_real_list` (impl: native/api.rs `dom_as_real_list`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_dom_as_real_list(
     node: *const crate::generated::DomNode,
@@ -3202,7 +3202,7 @@ pub unsafe extern "C" fn ufbx_dom_as_real_list(
         })
     })
 }
-// ufbx.c:33130-33138 `ufbx_dom_as_blob_list` (impl: native/api.rs `dom_as_blob_list`)
+// ufbx.c:33138-33146 `ufbx_dom_as_blob_list` (impl: native/api.rs `dom_as_blob_list`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_dom_as_blob_list(
     node: *const crate::generated::DomNode,
@@ -3222,10 +3222,10 @@ pub unsafe extern "C" fn ufbx_dom_as_blob_list(
     })
 }
 
-// -- String API (ufbx.c:33140+): the `strlen` wrappers over the `_len` entry
+// -- String API (ufbx.c:33148+): the `strlen` wrappers over the `_len` entry
 // points above. Only the wrappers whose `_len` impl exists are defined here.
 
-// ufbx.c:33142 `ufbx_find_prop` (impl: native/api.rs `find_prop`)
+// ufbx.c:33150 `ufbx_find_prop` (impl: native/api.rs `find_prop`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_prop(
     props: *const crate::generated::Props,
@@ -3251,7 +3251,7 @@ pub unsafe extern "C" fn ufbx_find_prop(
     }
 }
 
-// ufbx.c:33143 `ufbx_find_real` (impl: native/api.rs `find_real`)
+// ufbx.c:33151 `ufbx_find_real` (impl: native/api.rs `find_real`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_real(
     props: *const crate::generated::Props,
@@ -3276,7 +3276,7 @@ pub unsafe extern "C" fn ufbx_find_real(
     }
 }
 
-// ufbx.c:33144 `ufbx_find_vec3` (impl: native/api.rs `find_vec3`)
+// ufbx.c:33152 `ufbx_find_vec3` (impl: native/api.rs `find_vec3`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_vec3(
     props: *const crate::generated::Props,
@@ -3301,7 +3301,7 @@ pub unsafe extern "C" fn ufbx_find_vec3(
     }
 }
 
-// ufbx.c:33145 `ufbx_find_int` (impl: native/api.rs `find_int`)
+// ufbx.c:33153 `ufbx_find_int` (impl: native/api.rs `find_int`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_int(
     props: *const crate::generated::Props,
@@ -3326,7 +3326,7 @@ pub unsafe extern "C" fn ufbx_find_int(
     }
 }
 
-// ufbx.c:33146 `ufbx_find_bool` (impl: native/api.rs `find_bool`)
+// ufbx.c:33154 `ufbx_find_bool` (impl: native/api.rs `find_bool`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_bool(
     props: *const crate::generated::Props,
@@ -3351,7 +3351,7 @@ pub unsafe extern "C" fn ufbx_find_bool(
     }
 }
 
-// ufbx.c:33147 `ufbx_find_string` (impl: native/api.rs `find_string`)
+// ufbx.c:33155 `ufbx_find_string` (impl: native/api.rs `find_string`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_string(
     props: *const crate::generated::Props,
@@ -3376,7 +3376,7 @@ pub unsafe extern "C" fn ufbx_find_string(
     }
 }
 
-// ufbx.c:33148 `ufbx_find_blob` (impl: native/api.rs `find_blob`)
+// ufbx.c:33156 `ufbx_find_blob` (impl: native/api.rs `find_blob`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_blob(
     props: *const crate::generated::Props,
@@ -3401,7 +3401,7 @@ pub unsafe extern "C" fn ufbx_find_blob(
     }
 }
 
-// ufbx.c:33149 `ufbx_find_prop_element` (impl: native/api.rs `find_prop_element`)
+// ufbx.c:33157 `ufbx_find_prop_element` (impl: native/api.rs `find_prop_element`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_prop_element(
     element: *const crate::generated::Element,
@@ -3414,7 +3414,7 @@ pub unsafe extern "C" fn ufbx_find_prop_element(
     unsafe { crate::native::api::find_prop_element(element, name, type_) }
 }
 
-// ufbx.c:33150 `ufbx_find_element` (impl: native/api.rs `find_element`)
+// ufbx.c:33158 `ufbx_find_element` (impl: native/api.rs `find_element`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_element(
     scene: *const crate::generated::Scene,
@@ -3427,7 +3427,7 @@ pub unsafe extern "C" fn ufbx_find_element(
     unsafe { crate::native::api::find_element(scene, type_, name) }
 }
 
-// ufbx.c:33151 `ufbx_find_node` (impl: native/api.rs `find_node`)
+// ufbx.c:33159 `ufbx_find_node` (impl: native/api.rs `find_node`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_node(
     scene: *const crate::generated::Scene,
@@ -3439,7 +3439,7 @@ pub unsafe extern "C" fn ufbx_find_node(
     unsafe { crate::native::api::find_node(scene, name) }
 }
 
-// ufbx.c:33152 `ufbx_find_anim_stack` (impl: native/api.rs `find_anim_stack`)
+// ufbx.c:33160 `ufbx_find_anim_stack` (impl: native/api.rs `find_anim_stack`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_anim_stack(
     scene: *const crate::generated::Scene,
@@ -3451,7 +3451,7 @@ pub unsafe extern "C" fn ufbx_find_anim_stack(
     unsafe { crate::native::api::find_anim_stack(scene, name) }
 }
 
-// ufbx.c:33153 `ufbx_find_material` (impl: native/api.rs `find_material`)
+// ufbx.c:33161 `ufbx_find_material` (impl: native/api.rs `find_material`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_material(
     scene: *const crate::generated::Scene,
@@ -3464,7 +3464,7 @@ pub unsafe extern "C" fn ufbx_find_material(
     unsafe { crate::native::api::find_material(crate::native::api::scene_const_view(scene), name) }
 }
 
-// ufbx.c:33154 `ufbx_find_anim_prop` (impl: native/api.rs `find_anim_prop`)
+// ufbx.c:33162 `ufbx_find_anim_prop` (impl: native/api.rs `find_anim_prop`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_anim_prop(
     layer: *const crate::generated::AnimLayer,
@@ -3477,7 +3477,7 @@ pub unsafe extern "C" fn ufbx_find_anim_prop(
     unsafe { crate::native::api::find_anim_prop(layer, element, prop) }
 }
 
-// ufbx.c:33155 `ufbx_evaluate_prop` (impl: native/api.rs `evaluate_prop`)
+// ufbx.c:33163 `ufbx_evaluate_prop` (impl: native/api.rs `evaluate_prop`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_prop(
     anim: *const crate::generated::Anim,
@@ -3502,7 +3502,7 @@ pub unsafe extern "C" fn ufbx_evaluate_prop(
     }
 }
 
-// ufbx.c:33156 `ufbx_evaluate_prop_flags` (impl: native/api.rs
+// ufbx.c:33164 `ufbx_evaluate_prop_flags` (impl: native/api.rs
 // `evaluate_prop_flags`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_evaluate_prop_flags(
@@ -3518,7 +3518,7 @@ pub unsafe extern "C" fn ufbx_evaluate_prop_flags(
     unsafe { crate::native::api::evaluate_prop_flags(anim, element, name, time, flags) }
 }
 
-// ufbx.c:33157 `ufbx_find_prop_texture` (impl: native/api.rs `find_prop_texture`)
+// ufbx.c:33165 `ufbx_find_prop_texture` (impl: native/api.rs `find_prop_texture`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_prop_texture(
     material: *const crate::generated::Material,
@@ -3530,7 +3530,7 @@ pub unsafe extern "C" fn ufbx_find_prop_texture(
     unsafe { crate::native::api::find_prop_texture(material, name) }
 }
 
-// ufbx.c:33158 `ufbx_find_shader_prop` (impl: native/api.rs `find_shader_prop`)
+// ufbx.c:33166 `ufbx_find_shader_prop` (impl: native/api.rs `find_shader_prop`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_shader_prop(
     shader: *const crate::generated::Shader,
@@ -3542,7 +3542,7 @@ pub unsafe extern "C" fn ufbx_find_shader_prop(
     unsafe { crate::native::api::find_shader_prop(shader, name) }
 }
 
-// ufbx.c:33159 `ufbx_find_shader_prop_bindings`
+// ufbx.c:33167 `ufbx_find_shader_prop_bindings`
 // (impl: native/api.rs `find_shader_prop_bindings`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_shader_prop_bindings(
@@ -3555,7 +3555,7 @@ pub unsafe extern "C" fn ufbx_find_shader_prop_bindings(
     unsafe { crate::native::api::find_shader_prop_bindings(shader, name) }
 }
 
-// ufbx.c:33160 `ufbx_find_shader_texture_input`
+// ufbx.c:33168 `ufbx_find_shader_texture_input`
 // (impl: native/api.rs `find_shader_texture_input`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_find_shader_texture_input(
@@ -3568,7 +3568,7 @@ pub unsafe extern "C" fn ufbx_find_shader_texture_input(
     unsafe { crate::native::api::find_shader_texture_input(shader, name) }
 }
 
-// ufbx.c:33161 `ufbx_dom_find` (impl: native/api.rs `dom_find`)
+// ufbx.c:33169 `ufbx_dom_find` (impl: native/api.rs `dom_find`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_dom_find(
     parent: *const crate::generated::DomNode,
@@ -3593,11 +3593,11 @@ pub unsafe extern "C" fn ufbx_dom_find(
     }
 }
 
-// -- Catch API (ufbx.c:33163-33179): non-catch wrappers passing `panic == NULL`
+// -- Catch API (ufbx.c:33171-33187): non-catch wrappers passing `panic == NULL`
 // to their `ufbx_catch_*` counterparts. Each rides its impl's cfg / DEFERRED
 // state.
 
-// ufbx.c:33165-33167 `ufbx_triangulate_face` (impl: native/api.rs
+// ufbx.c:33173-33175 `ufbx_triangulate_face` (impl: native/api.rs
 // `triangulate_face`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_triangulate_face(
@@ -3612,7 +3612,7 @@ pub unsafe extern "C" fn ufbx_triangulate_face(
     unsafe { crate::native::api::triangulate_face(indices, num_indices, mesh, face) }
 }
 
-// ufbx.c:33168-33170 `ufbx_compute_topology` (impl: native/api.rs
+// ufbx.c:33176-33178 `ufbx_compute_topology` (impl: native/api.rs
 // `compute_topology`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_compute_topology(
@@ -3626,7 +3626,7 @@ pub unsafe extern "C" fn ufbx_compute_topology(
     unsafe { crate::native::api::compute_topology(mesh, topo, num_topo) }
 }
 
-// ufbx.c:33171-33173 `ufbx_topo_next_vertex_edge` (impl: native/api.rs
+// ufbx.c:33179-33181 `ufbx_topo_next_vertex_edge` (impl: native/api.rs
 // `topo_next_vertex_edge`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_topo_next_vertex_edge(
@@ -3640,7 +3640,7 @@ pub unsafe extern "C" fn ufbx_topo_next_vertex_edge(
     unsafe { crate::native::api::topo_next_vertex_edge(topo, num_topo, index) }
 }
 
-// ufbx.c:33174-33176 `ufbx_topo_prev_vertex_edge` (impl: native/api.rs
+// ufbx.c:33182-33184 `ufbx_topo_prev_vertex_edge` (impl: native/api.rs
 // `topo_prev_vertex_edge`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_topo_prev_vertex_edge(
@@ -3654,7 +3654,7 @@ pub unsafe extern "C" fn ufbx_topo_prev_vertex_edge(
     unsafe { crate::native::api::topo_prev_vertex_edge(topo, num_topo, index) }
 }
 
-// ufbx.c:33177-33179 `ufbx_get_weighted_face_normal` (impl: native/api.rs
+// ufbx.c:33185-33187 `ufbx_get_weighted_face_normal` (impl: native/api.rs
 // `get_weighted_face_normal`)
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_get_weighted_face_normal(
