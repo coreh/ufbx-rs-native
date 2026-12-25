@@ -12,17 +12,19 @@
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
 #![cfg(feature = "geometry-cache")]
 use crate::native::view::view_project_mut;
+use crate::native::view::{Const, Mode};
+use crate::prelude::{List, ListView};
 use core::ffi::{c_void, CStr};
 
 use crate::generated::Error;
-use crate::native::allocator::{free, grow_array, Allocator, AllocatorView};
+use crate::native::allocator::{Allocator, AllocatorView};
 use crate::native::api::EMPTY_STRING;
 use crate::native::buf::{buf_free, Buf, BufView};
 use crate::native::error::{c_strcmp, ufbxi_check_err, ufbxi_check_err_msg, ufbxi_fail_err, Fail};
 use crate::native::platform::{ufbx_assert, IS_REGRESSION};
 use crate::native::view::{view_raw_mut, view_read, view_write};
 use crate::native::view::{Run, SliceViewIter, View};
-use crate::prelude::{slice_from_ptr, String, StringView};
+use crate::prelude::{String, StringView};
 
 // ufbx.c:53 `#define UFBXI_MAX_XML_DEPTH 32` — owned here; the XML tag parser
 // is its only user.
@@ -38,16 +40,12 @@ pub(crate) struct XmlAttrib {
 
 // ufbx.c:7253-7262 `ufbxi_xml_tag`
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub(crate) struct XmlTag {
     pub name: String,
     pub text: String,
 
-    pub attribs: *mut XmlAttrib,
-    pub num_attribs: usize,
-
-    pub children: *mut XmlTag,
-    pub num_children: usize,
+    pub attribs: List<XmlAttrib>,
+    pub children: List<XmlTag>,
 }
 
 // Reinterpret-in-place views over arena-allocated `XmlTag`/`XmlAttrib` runs
@@ -72,52 +70,22 @@ impl View<XmlTag> {
         view_project_mut!(self, text)
     }
     #[inline(always)]
-    pub(crate) fn attribs(&self) -> *mut XmlAttrib {
-        view_read!(self, attribs)
-    }
-    /// Publish the storage backing this tag's `num_attribs` items.
-    #[inline(always)]
-    pub(crate) fn set_attribs(&self, attribs: Run<'_, XmlAttrib>) {
-        view_write!(self, attribs, attribs.as_mut_ptr());
-        view_write!(self, num_attribs, attribs.len())
-    }
-    #[inline(always)]
-    pub(crate) fn num_attribs(&self) -> usize {
-        view_read!(self, num_attribs)
+    pub(crate) fn attribs_view(&self) -> &ListView<XmlAttrib> {
+        view_project_mut!(self, attribs)
     }
     /// C `ufbxi_for(ufbxi_xml_attrib, attrib, tag->attribs, tag->num_attribs)`.
     #[inline(always)]
     pub(crate) fn attribs_iter(&self) -> SliceViewIter<'_, XmlAttrib> {
-        // Preserve C field-read order: `attribs` before `num_attribs`.
-        let attribs = self.attribs();
-        let num_attribs = self.num_attribs();
-        // SAFETY: the pair is an empty zeroed one or was published together from
-        // a run (`set_attribs`), whose arena slots outlive the tag.
-        unsafe { Run::from_raw_parts(attribs, num_attribs) }.iter()
+        Run::from_list(self.attribs_view()).iter()
     }
     #[inline(always)]
-    pub(crate) fn children(&self) -> *mut XmlTag {
-        view_read!(self, children)
-    }
-    /// Publish the storage backing this tag's `num_children` items.
-    #[inline(always)]
-    pub(crate) fn set_children(&self, children: Run<'_, XmlTag>) {
-        view_write!(self, children, children.as_mut_ptr());
-        view_write!(self, num_children, children.len())
-    }
-    #[inline(always)]
-    pub(crate) fn num_children(&self) -> usize {
-        view_read!(self, num_children)
+    pub(crate) fn children_view(&self) -> &ListView<XmlTag> {
+        view_project_mut!(self, children)
     }
     /// C `ufbxi_for(ufbxi_xml_tag, child, tag->children, tag->num_children)`.
     #[inline(always)]
     pub(crate) fn children_iter(&self) -> SliceViewIter<'_, XmlTag> {
-        // Preserve C field-read order: `children` before `num_children`.
-        let children = self.children();
-        let num_children = self.num_children();
-        // SAFETY: the pair is an empty zeroed one or was published together from
-        // a run (`set_children`), whose arena slots outlive the tag.
-        unsafe { Run::from_raw_parts(children, num_children) }.iter()
+        Run::from_list(self.children_view()).iter()
     }
 }
 
@@ -162,8 +130,7 @@ pub(crate) struct InnerXmlContext {
     pub read_fn: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> usize>,
     pub read_user: *mut c_void,
 
-    pub tok: *mut u8,
-    pub tok_cap: usize,
+    pub tok: crate::native::allocator::GrowArray<u8>,
     pub tok_len: usize,
 
     pub pos: *const u8,
@@ -203,25 +170,11 @@ impl XmlContext {
         view_read!(self, result)
     }
 
-    // `data` (`[u8; 4096]`) — whole-array raw-ptr getters (read/write buffer base).
+    /// C: `xc->data`, all `sizeof(xc->data)` bytes of it.
     #[inline(always)]
-    pub(crate) fn data_ptr(&self) -> *const u8 {
-        // SAFETY: `&raw mut` computes the array's base address with the cell's
-        // provenance without forming a reference; no aliasing assertion.
-        unsafe { (&raw mut (*self.get()).data) as *const u8 }
-    }
-    #[inline(always)]
-    pub(crate) fn data_mut_ptr(&self) -> *mut u8 {
-        // SAFETY: `&raw mut` computes the array's base address with the cell's
-        // provenance without forming a reference; no aliasing assertion.
-        unsafe { (&raw mut (*self.get()).data) as *mut u8 }
-    }
-    #[inline(always)]
-    pub(crate) fn data_at(&self, i: usize) -> &crate::prelude::ScalarView<u8> {
-        // SAFETY: the indexing panics unless `i` is inside the `data` array, so
-        // the reinterpreted element cell lies in context-owned interior-mutable
-        // storage; the borrow of `self` anchors its lifetime.
-        unsafe { &*(&raw mut (*self.get()).data[i] as *mut crate::prelude::ScalarView<u8>) }
+    pub(crate) fn data_run(&self) -> Run<'_, u8> {
+        let data: &View<[u8; 4096]> = view_project_mut!(self, data);
+        data.elems()
     }
 
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
@@ -234,35 +187,6 @@ impl XmlContext {
     #[inline(always)]
     pub(crate) fn tmp_stack_view(&self) -> &crate::native::buf::BufView {
         view_project_mut!(self, tmp_stack)
-    }
-
-    // `tok_cap` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn tok_cap_mut_ptr(&self) -> *mut usize {
-        view_raw_mut!(self, tok_cap)
-    }
-
-    // `tok` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn tok_mut_ptr(&self) -> *mut *mut u8 {
-        view_raw_mut!(self, tok)
-    }
-
-    /// C: `ufbxi_grow_array(ator, &tok, &tok_cap, n)` on this context's own slots.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn grow_tok(&self, n: usize) -> bool {
-        // SAFETY: `tok`/`tok_cap` are the paired buffer/capacity slots of this
-        // context, only ever grown here through the one allocator named below
-        // (and freed through it), starting from `(null, 0)`.
-        unsafe {
-            grow_array::<u8>(
-                AllocatorView::from_ptr(self.ator()),
-                self.tok_mut_ptr(),
-                self.tok_cap_mut_ptr(),
-                n,
-            )
-        }
     }
 
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -283,49 +207,33 @@ impl XmlContext {
         view_write!(self, io_error, io_error)
     }
 
-    // `pos_end` — scalar value accessor.
+    /// Publish the scan window `pos..pos_end`: C writes the two fields separately. Like
+    /// any published run, the bytes stay live and unwritten until the next window.
     #[inline(always)]
-    pub(crate) fn pos_end(&self) -> *const u8 {
-        view_read!(self, pos_end)
+    pub(crate) fn set_window<M: Mode>(&self, window: Run<'_, u8, M>) {
+        view_write!(self, pos, window.as_ptr());
+        view_write!(self, pos_end, window.as_ptr().wrapping_add(window.len()));
     }
 
-    // `pos` — scalar value accessor.
+    /// The scan window `pos..pos_end`. It is never empty between calls: `xml_advance`
+    /// refills when `pos` reaches `pos_end`, and `xml_refill` always leaves a byte.
     #[inline(always)]
-    pub(crate) fn pos(&self) -> *const u8 {
-        view_read!(self, pos)
-    }
-
-    /// Publish the scan window `pos..pos_end` (C writes the two fields
-    /// separately; they are one invariant, so they are published together).
-    ///
-    /// # Safety
-    /// `pos..pos_end` must be one NON-EMPTY readable byte run (`pos < pos_end`,
-    /// same allocation) that stays live and unwritten until the window is next
-    /// published: the scanner reads `*pos` and steps `pos` up to `pos_end`
-    /// from safe code on the strength of this call.
-    #[inline(always)]
-    pub(crate) unsafe fn set_window(&self, pos: *const u8, pos_end: *const u8) {
-        view_write!(self, pos, pos);
-        view_write!(self, pos_end, pos_end);
+    pub(crate) fn window(&self) -> Run<'_, u8, Const> {
+        let (pos, pos_end) = (view_read!(self, pos), view_read!(self, pos_end));
+        // SAFETY: the pair written by `set_window`.
+        unsafe { Run::from_const_raw_parts(pos, pos_end as usize - pos as usize) }
     }
 
     /// C: `*xc->pos`
     #[inline(always)]
     pub(crate) fn cur(&self) -> u8 {
-        // SAFETY: the published window is non-empty (`set_window`): `xml_advance`
-        // refills exactly when `pos` reaches `pos_end`, and `xml_refill` always
-        // leaves a byte (a data byte, or the terminating NUL on a short read).
-        unsafe { *self.pos() }
+        self.window().copy_at(0)
     }
 
     /// The bytes pushed to the current token.
     #[inline(always)]
     pub(crate) fn token(&self) -> Run<'_, u8> {
-        if self.tok_len() == 0 {
-            return Run::empty();
-        }
-        // SAFETY: `tok` holds `tok_len` bytes, which `xml_push_token_char` pushed.
-        unsafe { Run::from_raw_parts(self.tok(), self.tok_len()) }
+        self.tok().run().subrun(0, self.tok_len())
     }
 
     // `tok_len` — scalar value accessor.
@@ -339,16 +247,10 @@ impl XmlContext {
         view_write!(self, tok_len, tok_len)
     }
 
-    // `tok_cap` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn tok_cap(&self) -> usize {
-        view_read!(self, tok_cap)
-    }
-
     // `tok` — scalar value accessor.
     #[inline(always)]
-    pub(crate) fn tok(&self) -> *mut u8 {
-        view_read!(self, tok)
+    pub(crate) fn tok(&self) -> &View<crate::native::allocator::GrowArray<u8>> {
+        view_project_mut!(self, tok)
     }
 
     // `read_user` — scalar value accessor.
@@ -391,8 +293,10 @@ impl XmlContext {
 
     // `ator` — scalar value accessor.
     #[inline(always)]
-    pub(crate) fn ator(&self) -> *mut Allocator {
-        view_read!(self, ator)
+    pub(crate) fn ator_view(&self) -> &AllocatorView {
+        let ator = view_read!(self, ator);
+        // SAFETY: `set_ator` publishes a live allocator before any use.
+        unsafe { AllocatorView::from_ptr(ator) }
     }
 
     /// Publish the allocator used by XML parsing and document storage.
@@ -448,7 +352,7 @@ pub(crate) fn xml_refill(xc: &XmlContext) {
     let mut num: usize = unsafe {
         (xc.read_fn().expect("stream read_fn"))(
             xc.read_user(),
-            xc.data_mut_ptr() as *mut c_void,
+            xc.data_run().as_mut_ptr() as *mut c_void,
             xc.data_size(),
         )
     };
@@ -464,47 +368,37 @@ pub(crate) fn xml_refill(xc: &XmlContext) {
     if num < xc.data_size() {
         xc.set_io_error(true);
         // C: `xc->data[num++] = '\0';`
-        xc.data_at(num).set(b'\0');
+        xc.data_run().write_at(num, b'\0');
         num += 1;
     }
     // C: `xc->pos = xc->data; xc->pos_end = xc->data + num;`
-    // SAFETY: `1 <= num <= data_size()` — a short read appended the sentinel
-    // and a full read filled the non-empty buffer — so the window is a
-    // non-empty prefix of `data`, which lives as long as the context.
-    unsafe { xc.set_window(xc.data_ptr(), xc.data_ptr().add(num)) };
+    xc.set_window(xc.data_run().subrun(0, num));
 }
 
 // ufbx.c:7318-7321 `ufbxi_xml_advance`
 #[inline(always)]
 pub(crate) fn xml_advance(xc: &XmlContext) {
     // C: `if (++xc->pos == xc->pos_end)` — pre-increment decomposed.
-    // SAFETY: the published window is non-empty (`set_window` contract; an
-    // exhausted one is refilled below before returning), so `pos < pos_end`
-    // here and advancing by one reaches at most `pos_end`.
-    let pos = unsafe { xc.pos().add(1) };
-    if pos == xc.pos_end() {
+    let window = xc.window();
+    let window = window.subrun(1, window.len() - 1);
+    if window.len() == 0 {
         xml_refill(xc);
     } else {
-        // SAFETY: `pos < pos_end` — a non-empty suffix of the published window.
-        unsafe { xc.set_window(pos, xc.pos_end()) };
+        xc.set_window(window);
     }
 }
 
 // ufbx.c:7323-7330 `ufbxi_xml_push_token_char`
 #[inline(never)]
 pub(crate) fn xml_push_token_char(xc: &XmlContext, c: u8) -> Result<(), Fail> {
-    if xc.tok_len() == xc.tok_cap() || IS_REGRESSION {
+    if xc.tok_len() == xc.tok().cap() || IS_REGRESSION {
         ufbxi_check_err!(
             xc.error_view(),
-            xc.grow_tok(xc.tok_len() + 1),
+            xc.tok().grow(xc.ator_view(), xc.tok_len() + 1),
             "ufbxi_grow_array_size((xc->ator), sizeof(**(&xc->tok)), (&xc->tok), (&xc->tok_cap), (xc->tok_len + 1))"
         );
     }
-    // C: `xc->tok[xc->tok_len++] = c;`
-    // SAFETY: `tok_len < tok_cap` holds here — either it already did, or the
-    // grow above succeeded to at least `tok_len + 1` — so this indexes within
-    // the token allocation.
-    unsafe { *xc.tok().add(xc.tok_len()) = c };
+    xc.tok().run().write_at(xc.tok_len(), c);
     xc.set_tok_len(xc.tok_len() + 1);
     Ok(())
 }
@@ -560,9 +454,7 @@ fn xml_publish_token_string(
 
     // Publish both descriptor leaves through the whole-value setter so no split
     // state is observable.
-    // SAFETY: `data` is the checked-non-null result-buffer copy of the token,
-    // readable for `tok_len - 1` bytes and alive as long as the document.
-    dst.set(unsafe { String::new_c(data.unwrap().as_ptr(), tok_len - 1) });
+    dst.set(String::from_run(data.unwrap(), tok_len - 1));
     Ok(())
 }
 
@@ -644,9 +536,7 @@ pub(crate) fn xml_read_until(
             xml_advance(xc);
             xml_push_token_char(xc, b'\0')?;
 
-            // SAFETY: `tok` contains the `tok_len` bytes pushed into the token
-            // allocation. `entity_begin` is a prior token length within it.
-            let token = unsafe { crate::prelude::slice_from_ptr(xc.tok(), xc.tok_len()) };
+            let token = xc.token().bytes();
             let entity = &token[entity_begin..];
             xc.set_tok_len(entity_begin);
 
@@ -800,12 +690,7 @@ fn xml_parse_tag_rec(
         xml_read_until(xc, None, XML_CTYPE_NAME_END)?;
         ufbxi_check_err!(
             xc.error_view(),
-            // SAFETY: the slice of the token dies before the next token byte is
-            // pushed.
-            opening.is_some_and(|opening| c_strcmp(
-                unsafe { slice_from_ptr(xc.tok(), xc.tok_len()) },
-                opening
-            ) == 0),
+            opening.is_some_and(|opening| c_strcmp(xc.token().bytes(), opening) == 0),
             "opening && !strcmp(xc->tok, opening)"
         );
         xml_skip_while(xc, XML_CTYPE_WHITESPACE);
@@ -901,7 +786,7 @@ fn xml_parse_tag_rec(
         .result_view()
         .push_pop_run::<XmlAttrib>(xc.tmp_stack_view(), num_attribs);
     ufbxi_check_err!(xc.error_view(), attribs.is_some(), "tag->attribs");
-    tag.set_attribs(attribs.unwrap());
+    tag.attribs_view().set_run(attribs.unwrap());
 
     if has_children {
         let children_begin: usize = xc.tmp_stack_view().num_items();
@@ -920,7 +805,7 @@ fn xml_parse_tag_rec(
             .result_view()
             .push_pop_run::<XmlTag>(xc.tmp_stack_view(), num_children);
         ufbxi_check_err!(xc.error_view(), children.is_some(), "tag->children");
-        tag.set_children(children.unwrap());
+        tag.children_view().set_run(children.unwrap());
     }
 
     Ok(())
@@ -951,7 +836,7 @@ pub(crate) fn xml_parse_root(xc: &XmlContext) -> Result<(), Fail> {
         .result_view()
         .push_pop_run::<XmlTag>(xc.tmp_stack_view(), num_children);
     ufbxi_check_err!(xc.error_view(), children.is_some(), "tag->children");
-    tag.set_children(children.unwrap());
+    tag.children_view().set_run(children.unwrap());
 
     let doc = xc.result_view().push_one::<XmlDocument>();
     ufbxi_check_err!(xc.error_view(), doc.is_some(), "xc->doc");
@@ -1015,7 +900,7 @@ pub(crate) unsafe fn load_xml(opts: *mut XmlLoadOpts, error: *mut Error) -> *mut
     if opts.prefix_length > 0 {
         // SAFETY: `prefix`/`prefix_length` describe one caller-owned run,
         // non-empty per the check above and live for the parse.
-        unsafe { xc.set_window(opts.prefix, opts.prefix.add(opts.prefix_length)) };
+        xc.set_window(unsafe { Run::from_const_raw_parts(opts.prefix, opts.prefix_length) });
     } else {
         xml_refill(&xc);
     }
@@ -1023,17 +908,7 @@ pub(crate) unsafe fn load_xml(opts: *mut XmlLoadOpts, error: *mut Error) -> *mut
     let ok = xml_parse_root(&xc).is_ok();
 
     buf_free(xc.tmp_stack_view());
-    // SAFETY: `xc.ator()` is the live allocator xc parses through, minted here
-    // as the handle `free` takes; the token run is xc's own state, either grown
-    // from that allocator to exactly `tok_cap` bytes or still `(null, 0)`, which
-    // `free` ignores.
-    unsafe {
-        free::<u8>(
-            AllocatorView::from_ptr_opt(xc.ator()),
-            xc.tok(),
-            xc.tok_cap(),
-        )
-    };
+    xc.tok().free(xc.ator_view());
 
     if ok {
         xc.doc()

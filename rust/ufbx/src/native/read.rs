@@ -130,9 +130,9 @@ use crate::native::parse::{
     TmpMeshTexture, Unchecked, ValueArray, ValueType,
 };
 use crate::native::platform::{
-    f64_to_i64, macro_stable_sort_run, math, max_real, max_sz, min32, min_real, min_sz,
-    pack_version, stable_sort_run, to_size, ufbx_assert, ufbxi_ignore, ufbxi_maybe_null,
-    ufbxi_unreachable, unstable_sort_run, FACE_GROUP_HASH_BITS, NO_INDEX,
+    f64_to_i64, macro_stable_sort, math, max_real, max_sz, min32, min_real, min_sz, pack_version,
+    stable_sort, to_size, ufbx_assert, ufbxi_ignore, ufbxi_maybe_null, ufbxi_unreachable,
+    unstable_sort, FACE_GROUP_HASH_BITS, NO_INDEX,
 };
 use crate::native::string_pool as sp;
 use crate::native::string_pool::{push_string_place_blob, push_string_place_str, push_string_run};
@@ -356,10 +356,10 @@ pub(crate) fn prop_less<M: Mode>(a: &View<Prop, M>, b: &View<Prop, M>) -> bool {
 pub(crate) fn sort_properties(uc: &Context, props: Run<'_, Prop>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(props.len().wrapping_mul(size_of::<Prop>())),
+        uc.tmp_arr().grow(uc.ator_tmp_view(), props.len().wrapping_mul(size_of::<Prop>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_prop)))"
     );
-    macro_stable_sort_run(32, props, uc.tmp_arr_run(), prop_less);
+    macro_stable_sort(32, props, uc.tmp_arr().run(), prop_less);
     Ok(())
 }
 
@@ -2562,10 +2562,10 @@ pub(crate) fn color_set_less(a: &View<ColorSet, Const>, b: &View<ColorSet, Const
 pub(crate) fn sort_uv_sets(uc: &Context, sets: Run<'_, UvSet>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(sets.len() * size_of::<UvSet>()),
+        uc.tmp_arr().grow(uc.ator_tmp_view(), sets.len() * size_of::<UvSet>()),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_uv_set)))"
     );
-    stable_sort_run(32, sets, uc.tmp_arr_run(), uv_set_less);
+    stable_sort(32, sets, uc.tmp_arr().run(), uv_set_less);
     Ok(())
 }
 
@@ -2574,10 +2574,10 @@ pub(crate) fn sort_uv_sets(uc: &Context, sets: Run<'_, UvSet>) -> Result<(), Fai
 pub(crate) fn sort_color_sets(uc: &Context, sets: Run<'_, ColorSet>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(sets.len() * size_of::<ColorSet>()),
+        uc.tmp_arr().grow(uc.ator_tmp_view(), sets.len() * size_of::<ColorSet>()),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_color_set)))"
     );
-    stable_sort_run(32, sets, uc.tmp_arr_run(), color_set_less);
+    stable_sort(32, sets, uc.tmp_arr().run(), color_set_less);
     Ok(())
 }
 
@@ -2611,10 +2611,10 @@ pub(crate) fn blend_offset_less(
 pub(crate) fn sort_blend_offsets(uc: &Context, offsets: Run<'_, BlendOffset>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(offsets.len() * size_of::<BlendOffset>()),
+        uc.tmp_arr().grow(uc.ator_tmp_view(), offsets.len() * size_of::<BlendOffset>()),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_blend_offset)))"
     );
-    stable_sort_run(16, offsets, uc.tmp_arr_run(), blend_offset_less);
+    stable_sort(16, offsets, uc.tmp_arr().run(), blend_offset_less);
     Ok(())
 }
 
@@ -3160,7 +3160,7 @@ pub(crate) fn assign_face_groups(
     }
 
     let sorted_ids = ids.subrun(0, num_ids as usize);
-    unstable_sort_run(sorted_ids, less_int32);
+    unstable_sort(sorted_ids, less_int32);
 
     // The written prefix of `ids`, as per-element scalar handles.
 
@@ -5687,7 +5687,7 @@ pub(crate) fn sort_shader_prop_bindings(
 ) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(bindings
+        uc.tmp_arr().grow(uc.ator_tmp_view(), bindings
                     .len()
                     .wrapping_mul(size_of::<ShaderPropBinding>())),
         // C-parity: `ufbxi_check`'s `cond` is not preceded by `#`/`##` in its own
@@ -5695,7 +5695,7 @@ pub(crate) fn sort_shader_prop_bindings(
         // `ufbxi_cond_str` stringifies it (C11 6.10.3.1). Verbatim post-expansion text.
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_shader_prop_binding)))"
     );
-    macro_stable_sort_run(32, bindings, uc.tmp_arr_run(), |a, b| {
+    macro_stable_sort(32, bindings, uc.tmp_arr().run(), |a, b| {
         sp::str_less(a.shader_prop_view().bytes(), b.shader_prop_view().bytes())
     });
     Ok(())
@@ -6553,50 +6553,24 @@ pub(crate) fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
         if uc.ascii_view().src_buf() == tmp_buf.get() {
             // C: `ufbxi_ascii *ua = &uc->ascii;`
             let ua: &AsciiView = uc.ascii_view();
-            // SAFETY: `src`/`src_end` delimit one source window, so the two are
-            // derived from the same allocation and their difference is well
-            // defined.
-            let size: usize = to_size(unsafe { ua.src_end().offset_from(ua.src()) });
-            if uc.read_buffer_size() < size {
+            let size: usize = ua.window().len();
+            if uc.read_buffer().cap() < size {
                 ufbxi_check!(
                     uc,
-                    uc.grow_read_buffer(size),
+                    uc.read_buffer().grow(uc.ator_tmp_view(), size),
                     // C-parity: verbatim post-expansion `#cond` text (see the C11
                     // 6.10.3.1 note in `sort_shader_prop_bindings`).
                     "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->read_buffer)), (&uc->read_buffer), (&uc->read_buffer_size), (size))"
                 );
             }
-            // SAFETY: `ua.src()` spans the `size` bytes computed from the window
-            // above, `uc.read_buffer()` has room for `size` bytes (grown when it
-            // was short), and the source window lives in `tmp_buf` while the read
-            // buffer is a separate `ator_tmp` allocation, so the two are disjoint.
-            unsafe { core::ptr::copy_nonoverlapping(ua.src(), uc.read_buffer(), size) };
+            let read_buffer = uc.read_buffer().run().subrun(0, size);
+            read_buffer.copy_from(ua.window());
             // C: `uc->data = uc->data_begin = ua->src = uc->read_buffer;`
-            // SAFETY: the scan window becomes the `size` bytes just copied to
-            // the front of `read_buffer` (which holds at least `size`), with
-            // `src_yield` set inside it right below. The parser cursor only
-            // mirrors `src` (sizes left stale; nothing reads through the
-            // parser window in ASCII mode).
-            unsafe {
-                ua.set_src(uc.read_buffer());
-                uc.set_data_begin(ua.src());
-                uc.set_data(uc.data_begin());
-                ua.set_src_end(uc.read_buffer().wrapping_add(size));
-            }
+            ua.set_window(read_buffer);
+            uc.set_window(ua.window());
             ua.set_src_is_retained(false);
             ua.set_src_buf(core::ptr::null_mut());
-            // SAFETY: `src`/`src_end` address the same `read_buffer` allocation,
-            // so their difference is well defined.
-            if to_size(unsafe { ua.src_end().offset_from(ua.src()) }) < uc.progress_interval() {
-                // SAFETY: `src_end` is the window's own end.
-                unsafe { ua.set_src_yield(ua.src_end()) };
-            } else {
-                // SAFETY: this branch has `src_end - src >= progress_interval`,
-                // so the yield cursor lands inside the window.
-                unsafe { ua.set_src_yield(ua.src().wrapping_add(uc.progress_interval())) };
-            }
-            // SAFETY: mirrors the scan cursor, as above.
-            unsafe { uc.set_data(ua.src()) };
+            ua.set_src_yield_after(uc.progress_interval());
         }
 
         buf_clear(tmp_buf);

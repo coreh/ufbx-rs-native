@@ -55,7 +55,7 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
-use core::ffi::c_void;
+use core::ffi::{c_void, CStr};
 use core::mem::{size_of, MaybeUninit};
 
 use crate::generated::RawBakeOpts;
@@ -82,8 +82,6 @@ use crate::generated::{
 };
 #[cfg(feature = "tessellation")]
 use crate::generated::{RawTessellateCurveOpts, RawTessellateSurfaceOpts};
-#[cfg(feature = "baking")]
-use crate::native::allocator::free;
 use crate::native::allocator::{
     align_to_mask, alloc, free_ator, Allocator, AllocatorView, CACHE_IMP_MAGIC, REFCOUNT_IMP_MAGIC,
     SCENE_IMP_MAGIC,
@@ -638,7 +636,7 @@ pub(crate) unsafe fn load_memory(
     // SAFETY: the window is the caller's `size` readable bytes at `data` (this
     // fn's raw-pointer contract), live for the whole load; `yield_size` is
     // zero in the freshly zeroed context.
-    unsafe { uc.set_window(data as *const u8, size) };
+    uc.set_window(unsafe { Run::from_const_raw_parts(data as *const u8, size) });
     uc.set_progress_bytes_total(size as u64);
     // SAFETY: `uc` is the initialized context; `opts` is null-or-live (sentinels
     // validated by the macro when non-null; `evaluate::load` zero-fills on null).
@@ -745,7 +743,7 @@ pub(crate) unsafe fn load_stream_prefix(
     // SAFETY: the window is the stream's `prefix_size` readable prefix bytes
     // (the `ufbx_stream` contract), live for the whole load; `yield_size` is
     // zero in the freshly zeroed context.
-    unsafe { uc.set_window(prefix as *const u8, prefix_size) };
+    uc.set_window(unsafe { Run::from_const_raw_parts(prefix as *const u8, prefix_size) });
     // SAFETY: `stream` points at the caller's live `RawStream`; each read takes
     // one of its own callback/user fields.
     let stream: &View<RawStream, Const> = unsafe { View::<RawStream, Const>::from_ptr(stream) };
@@ -1007,24 +1005,6 @@ pub(crate) fn find_prop_concat<'a, M: Mode>(
     None
 }
 
-// Public-boundary root for the nullable `const ufbx_scene *` the find-by-name
-// surface takes: mint a read-only `Const` view — legal for ANY readable
-// provenance, including a safe wrapper's `&Scene`, unlike the interior-mutable
-// `Mut` view (Miri SB — see the topology finding). One named home for the
-// mint, so each raw-boundary caller states the contract once.
-//
-// # Safety
-// `scene` is null, or points at a live `Scene` that stays alive, unmoved and
-// unwritten through any parent pointer while the returned view is used.
-pub(crate) unsafe fn scene_const_view<'a>(scene: *const Scene) -> Option<&'a View<Scene, Const>> {
-    if scene.is_null() {
-        None
-    } else {
-        // SAFETY: non-null (checked) and live/frozen per this fn's contract.
-        Some(unsafe { View::<Scene, Const>::from_ptr(scene) })
-    }
-}
-
 // ufbx.c:30839-30850 `ufbx_find_element_len`
 // `name: &[u8]` carries C's `(name, name_len)` pair (see `find_prop_len`).
 // `scene: Option<&View<Scene, M>>` carries C's nullable `const ufbx_scene *`
@@ -1053,63 +1033,29 @@ pub(crate) fn find_element_len<M: Mode>(
     }
 }
 
-// ufbx.c:30852-30857 `ufbx_get_prop_element`
-// Safe typed root for Rust callers. The nullable stored name pointer is kept
-// distinct from every non-null empty interned name by `ConnectionPropKey`.
-pub(crate) fn get_prop_element_view<ME: Mode, MP: Mode>(
-    element: &View<Element, ME>,
-    prop: &View<Prop, MP>,
+// Raw adapter retaining the C entry point's pointer validation and C-string
+// measurement semantics; the safe Rust surface uses the typed core above.
+pub(crate) fn get_prop_element(
+    element: Option<&View<Element, Const>>,
+    prop: Option<&View<Prop, Const>>,
     type_: ElementType,
 ) -> *mut Element {
-    // C reads `prop->name` only after both object arguments have passed the raw
-    // adapter's null checks, then searches the element's destination links.
-    let prop_name = prop.name_view();
+    ufbx_assert!(element.is_some() && prop.is_some());
+    let (Some(element), Some(prop)) = (element, prop) else {
+        return core::ptr::null_mut();
+    };
+    // C hands `prop->name.data` straight to `ufbxi_find_dst_connections`, which
+    // probes it by interned-pointer identity (`a->dst_prop.data == prop`), so
+    // the key keeps that exact base address — the zero-length case included,
+    // where the interned name is `ufbxi_empty_char` and C matches every
+    // connection with an empty `dst_prop`. C substitutes `ufbxi_empty_char` for
+    // the null case inside `ufbxi_find_dst_connections`.
     fetch_dst_element_header(
         element,
-        ConnectionPropKey::from_nullable_string(prop_name),
+        ConnectionPropKey::from_nullable_string(prop.name_view()),
         type_,
     )
     .map_or(core::ptr::null_mut(), |elem| elem.ptr())
-}
-
-// Raw adapter retaining the C entry point's pointer validation and C-string
-// measurement semantics; the safe Rust surface uses the typed core above.
-pub(crate) unsafe fn get_prop_element(
-    element: *const Element,
-    prop: *const Prop,
-    type_: ElementType,
-) -> *mut Element {
-    ufbx_assert!(!element.is_null() && !prop.is_null());
-    if element.is_null() || prop.is_null() {
-        return core::ptr::null_mut();
-    }
-    // C hands `prop->name.data` straight to `ufbxi_find_dst_connections`, which
-    // probes it by interned-pointer identity (`a->dst_prop.data == prop`), so
-    // the span minted here keeps that exact base address — the zero-length case
-    // included, where the interned name is `ufbxi_empty_char` and C matches
-    // every connection with an empty `dst_prop`. `slice_from_ptr`'s empty branch
-    // yields a dangling `&[]` instead, so the span is formed directly.
-    // SAFETY: `prop` is non-null (checked) and points at a live `Prop` — the
-    // raw-pointer contract of this `unsafe fn`; `(*prop).name.data` reads the
-    // prop's own name pointer, which is null or a NUL-terminated interned pool
-    // string, so the measure and the measured run are that same string, and a
-    // non-null `u8` pointer is aligned and readable for a zero-length span. C
-    // substitutes `ufbxi_empty_char` for the null case inside
-    // `ufbxi_find_dst_connections`, which `None` reproduces.
-    let prop_name: Option<&[u8]> = unsafe {
-        let name_data: *const u8 = (*prop).name.data;
-        if name_data.is_null() {
-            None
-        } else {
-            Some(core::slice::from_raw_parts(name_data, strlen(name_data)))
-        }
-    };
-    // SAFETY: `element` is non-null (checked) and points at a live `Element` —
-    // the raw-pointer contract of this `unsafe fn`; this lookup reads only the
-    // fixed `Element` header.
-    let element = unsafe { View::<Element, Const>::from_ptr(element) };
-    fetch_dst_element_header(element, ConnectionPropKey::from_option(prop_name), type_)
-        .map_or(core::ptr::null_mut(), |elem| elem.ptr())
 }
 
 // ufbx.c:30859-30867 `ufbx_find_prop_element_len`
@@ -1506,40 +1452,18 @@ impl<'a> EvalPropName<'a> {
 }
 
 #[inline(never)]
-pub(crate) fn evaluate_prop_len_view(
+pub(crate) fn evaluate_prop_len(
     anim: &View<Anim, Const>,
     element: &View<Element, Const>,
     name: EvalPropName<'_>,
     time: f64,
 ) -> Prop {
-    evaluate_prop_flags_len_view(anim, element, name, time, 0)
-}
-
-#[inline(never)]
-pub(crate) unsafe fn evaluate_prop_len(
-    anim: *const Anim,
-    element: *const Element,
-    name: *const u8,
-    name_len: usize,
-    time: f64,
-) -> Prop {
-    // SAFETY: the pointers are this `unsafe fn`'s own params. The views retain
-    // the readable object provenance, while the carrier retains the caller's
-    // original name base even for a zero-length run.
-    unsafe {
-        let bytes = crate::prelude::slice_from_ptr(name, name_len);
-        evaluate_prop_len_view(
-            View::<Anim, Const>::from_ptr(anim),
-            View::<Element, Const>::from_ptr(element),
-            EvalPropName::with_base(name, bytes),
-            time,
-        )
-    }
+    evaluate_prop_flags_len(anim, element, name, time, 0)
 }
 
 // ufbx.c:31065-31098 `ufbx_evaluate_prop_flags_len`
 #[inline(never)]
-pub(crate) fn evaluate_prop_flags_len_view(
+pub(crate) fn evaluate_prop_flags_len(
     anim: &View<Anim, Const>,
     element: &View<Element, Const>,
     name: EvalPropName<'_>,
@@ -1602,30 +1526,6 @@ pub(crate) fn evaluate_prop_flags_len_view(
     );
 
     result
-}
-
-#[inline(never)]
-pub(crate) unsafe fn evaluate_prop_flags_len(
-    anim: *const Anim,
-    element: *const Element,
-    name: *const u8,
-    name_len: usize,
-    time: f64,
-    flags: u32,
-) -> Prop {
-    // SAFETY: the pointers are this `unsafe fn`'s own params. The byte slice is
-    // minted only in this raw adapter and the original base is retained for a
-    // miss result, including either representation of an empty name.
-    unsafe {
-        let bytes = crate::prelude::slice_from_ptr(name, name_len);
-        evaluate_prop_flags_len_view(
-            View::<Anim, Const>::from_ptr(anim),
-            View::<Element, Const>::from_ptr(element),
-            EvalPropName::with_base(name, bytes),
-            time,
-            flags,
-        )
-    }
 }
 
 // ufbx.c:31100-31103 `ufbx_evaluate_props`
@@ -1849,7 +1749,7 @@ pub(crate) fn evaluate_transform_flags(
                     break;
                 };
                 // C: `ufbx_prop scale = ufbx_evaluate_prop(anim, &p->scale_helper->element, ufbxi_Lcl_Scaling, time);`
-                let scale: Prop = evaluate_prop_len_view(
+                let scale: Prop = evaluate_prop_len(
                     anim,
                     helper.element(),
                     EvalPropName::from_slice(&sp::Lcl_Scaling[..sp::Lcl_Scaling.len() - 1]),
@@ -1869,7 +1769,7 @@ pub(crate) fn evaluate_transform_flags(
             .scale_helper_view()
             .filter(|_| (flags & TransformFlags::IGNORE_SCALE_HELPER.raw()) == 0)
         {
-            let mut helper_scale: Prop = evaluate_prop_len_view(
+            let mut helper_scale: Prop = evaluate_prop_len(
                 anim,
                 helper.element(),
                 EvalPropName::from_slice(&sp::Lcl_Scaling[..sp::Lcl_Scaling.len() - 1]),
@@ -2220,13 +2120,9 @@ pub(crate) unsafe fn bake_anim(
     buf_free(bc.tmp_props_view());
     buf_free(bc.tmp_bake_stack_view());
     // C: `ufbxi_free(&bc->ator_tmp, char, bc->tmp_arr, bc->tmp_arr_size);`
-    // SAFETY: `bc.ator_tmp_view()` is the context's own temp allocator and
-    // `bc.tmp_arr()`/`bc.tmp_arr_size()` the block it allocated from it.
-    unsafe {
-        free::<u8>(Some(bc.ator_tmp_view()), bc.tmp_arr(), bc.tmp_arr_size());
-        // The allocator goes last, after everything it allocated.
-        free_ator(bc.ator_tmp_view());
-    }
+    bc.tmp_arr().free(bc.ator_tmp_view());
+    // SAFETY: the allocator goes last, after everything it allocated.
+    unsafe { free_ator(bc.ator_tmp_view()) };
 
     if ok.is_ok() {
         let imp: *mut BakedAnimImp = bc.imp();
@@ -2404,7 +2300,7 @@ pub(crate) fn find_baked_element<'a, M: Mode>(
 // list (`count - 1` wraps), an out-of-bounds read reachable from any caller
 // passing an empty keyframe list. The empty case returns `ZERO_VEC3` here;
 // reconcile once upstream lands the fix.
-pub(crate) fn evaluate_baked_vec3_slice(keyframes: &[BakedVec3], time: f64) -> Vec3 {
+pub(crate) fn evaluate_baked_vec3(keyframes: &[BakedVec3], time: f64) -> Vec3 {
     let mut begin: usize = 0;
     let mut end: usize = keyframes.len();
     while end - begin >= 8 {
@@ -2456,13 +2352,6 @@ pub(crate) fn evaluate_baked_vec3_slice(keyframes: &[BakedVec3], time: f64) -> V
     keyframes[keyframes.len() - 1].value
 }
 
-pub(crate) unsafe fn evaluate_baked_vec3(keyframes: List<BakedVec3>, time: f64) -> Vec3 {
-    // SAFETY: the raw list boundary requires `data`/`count` to describe one live,
-    // initialized keyframe run for this call; null is accepted exactly at zero.
-    let keyframes = unsafe { crate::prelude::slice_from_ptr(keyframes.data, keyframes.count) };
-    evaluate_baked_vec3_slice(keyframes, time)
-}
-
 // ufbx.c:31481-31512 `ufbx_evaluate_baked_quat`
 // NOT a copy of `ufbx_evaluate_baked_vec3` with the type swapped: the first
 // `prev--` test (ufbx.c:31502) has no `UFBX_BAKED_KEY_STEP_RIGHT` condition
@@ -2475,7 +2364,7 @@ pub(crate) unsafe fn evaluate_baked_vec3(keyframes: List<BakedVec3>, time: f64) 
 // the first test to have been false, and both tests read the same `prev[-1]
 // .time == time` (if the first fired, `time == prev->time` returns right
 // after it). Ported verbatim anyway — it is the C source text.
-pub(crate) fn evaluate_baked_quat_slice(keyframes: &[BakedQuat], time: f64) -> Quat {
+pub(crate) fn evaluate_baked_quat(keyframes: &[BakedQuat], time: f64) -> Quat {
     let mut begin: usize = 0;
     let mut end: usize = keyframes.len();
     while end - begin >= 8 {
@@ -2531,17 +2420,10 @@ pub(crate) fn evaluate_baked_quat_slice(keyframes: &[BakedQuat], time: f64) -> Q
     keyframes[keyframes.len() - 1].value
 }
 
-pub(crate) unsafe fn evaluate_baked_quat(keyframes: List<BakedQuat>, time: f64) -> Quat {
-    // SAFETY: the raw list boundary requires `data`/`count` to describe one live,
-    // initialized keyframe run for this call; null is accepted exactly at zero.
-    let keyframes = unsafe { crate::prelude::slice_from_ptr(keyframes.data, keyframes.count) };
-    evaluate_baked_quat_slice(keyframes, time)
-}
-
 // ufbx.c:31514-31521 `ufbx_get_bone_pose`
 // Kept here because `ufbxi_update_pose` (ufbx.c:23354,
 // `native::scene_process`) calls it.
-pub(crate) fn get_bone_pose_entry<'a, PM: Mode, NM: Mode>(
+pub(crate) fn get_bone_pose<'a, PM: Mode, NM: Mode>(
     pose: Option<&'a View<Pose, PM>>,
     node: Option<&View<Node, NM>>,
 ) -> Option<&'a View<BonePose, PM>> {
@@ -2558,28 +2440,9 @@ pub(crate) fn get_bone_pose_entry<'a, PM: Mode, NM: Mode>(
     Some(bone_poses.at(index))
 }
 
-pub(crate) unsafe fn get_bone_pose(pose: *const Pose, node: *const Node) -> *mut BonePose {
-    if pose.is_null() || node.is_null() {
-        return core::ptr::null_mut();
-    }
-
-    // SAFETY: the two pointers are this raw boundary's null-or-live parameters.
-    // Const views freeze them only for the lookup; the returned pointer projects
-    // the matching entry of `pose`'s own stable bone-pose list.
-    unsafe {
-        get_bone_pose_entry(
-            Some(View::<Pose, Const>::from_ptr(pose)),
-            Some(View::<Node, Const>::from_ptr(node)),
-        )
-        .map_or(core::ptr::null_mut(), |bone_pose| {
-            bone_pose.as_ptr().cast_mut()
-        })
-    }
-}
-
 // ufbx.c:31523-31532 `ufbx_find_prop_texture_len`
 // `name: &[u8]` carries C's `(name, name_len)` pair (see `find_prop_len`).
-pub(crate) fn find_prop_texture_entry<'a, M: Mode>(
+pub(crate) fn find_prop_texture_len<'a, M: Mode>(
     material: Option<&'a View<Material, M>>,
     name: &[u8],
 ) -> Option<&'a View<MaterialTexture, M>> {
@@ -2590,20 +2453,6 @@ pub(crate) fn find_prop_texture_entry<'a, M: Mode>(
         |a| str_equal(a.material_prop_view().bytes(), name),
     )?;
     Some(textures.at(index))
-}
-
-pub(crate) unsafe fn find_prop_texture_len(material: *const Material, name: &[u8]) -> *mut Texture {
-    if material.is_null() {
-        return core::ptr::null_mut();
-    }
-
-    // SAFETY: `material` is this raw boundary's null-or-live parameter. The
-    // short-lived Const view roots the exact material-texture search; a hit's
-    // stored `Ref<Texture>` supplies the returned stable texture pointer.
-    unsafe {
-        find_prop_texture_entry(Some(View::<Material, Const>::from_ptr(material)), name)
-            .map_or(core::ptr::null_mut(), |entry| entry.texture().ptr())
-    }
 }
 
 // Shared search core of the two `ufbx_find_shader_prop*` entries below
@@ -3552,7 +3401,7 @@ pub(crate) fn get_blend_shape_offset_index<M: Mode>(
 
 // ufbx.c:32144-32149 `ufbx_get_blend_shape_vertex_offset`
 #[inline(never)]
-pub(crate) fn get_blend_shape_vertex_offset_view<M: Mode>(
+pub(crate) fn get_blend_shape_vertex_offset<M: Mode>(
     shape: Option<&View<BlendShape, M>>,
     vertex: usize,
 ) -> Vec3 {
@@ -3568,25 +3417,9 @@ pub(crate) fn get_blend_shape_vertex_offset_view<M: Mode>(
         .copy_at(index as usize)
 }
 
-// Raw adapter for the C ABI shim.
-#[inline(always)]
-pub(crate) unsafe fn get_blend_shape_vertex_offset(
-    shape: *const BlendShape,
-    vertex: usize,
-) -> Vec3 {
-    // SAFETY: this adapter's raw contract makes `shape` null or a live,
-    // initialized `BlendShape`, readable and frozen for this call.
-    let shape = if shape.is_null() {
-        None
-    } else {
-        Some(unsafe { View::<BlendShape, Const>::from_ptr(shape) })
-    };
-    get_blend_shape_vertex_offset_view(shape, vertex)
-}
-
 // ufbx.c:32151-32169 `ufbx_get_blend_vertex_offset`
 #[inline(never)]
-pub(crate) fn get_blend_vertex_offset_view<M: Mode>(
+pub(crate) fn get_blend_vertex_offset<M: Mode>(
     blend: Option<&View<BlendDeformer, M>>,
     vertex: usize,
 ) -> Vec3 {
@@ -3611,8 +3444,7 @@ pub(crate) fn get_blend_vertex_offset_view<M: Mode>(
                 continue;
             }
 
-            let key_offset: Vec3 =
-                get_blend_shape_vertex_offset_view(Some(key.shape_view()), vertex);
+            let key_offset: Vec3 = get_blend_shape_vertex_offset(Some(key.shape_view()), vertex);
             add_weighted_vec3(
                 View::<Vec3>::from_mut(&mut offset),
                 key_offset,
@@ -3624,25 +3456,21 @@ pub(crate) fn get_blend_vertex_offset_view<M: Mode>(
     offset
 }
 
-// Raw adapter for the C ABI shim.
-#[inline(always)]
-pub(crate) unsafe fn get_blend_vertex_offset(blend: *const BlendDeformer, vertex: usize) -> Vec3 {
-    // SAFETY: this adapter's raw contract makes `blend` null or a live,
-    // initialized `BlendDeformer`, readable and frozen for this call.
-    let blend = if blend.is_null() {
-        None
-    } else {
-        Some(unsafe { View::<BlendDeformer, Const>::from_ptr(blend) })
-    };
-    get_blend_vertex_offset_view(blend, vertex)
-}
-
 // ufbx.c:32171-32190 `ufbx_add_blend_shape_vertex_offsets`
-fn add_blend_shape_vertex_offsets_prepared<M: Mode>(
-    shape: &View<BlendShape, M>,
-    vertices: Run<'_, Vec3>,
+pub(crate) fn add_blend_shape_vertex_offsets<M: Mode>(
+    shape: Option<&View<BlendShape, M>>,
+    vertices: Option<Run<'_, Vec3>>,
     weight: Real,
 ) {
+    if weight == 0.0 {
+        return;
+    }
+    let Some(vertices) = vertices else {
+        return;
+    };
+    // C dereferences `shape` without a check once both guards passed.
+    let shape = shape.unwrap();
+
     let num_offsets = shape.num_offsets();
     let vertex_indices = shape.offset_vertices_view();
     let offsets = shape.position_offsets_view();
@@ -3669,55 +3497,17 @@ fn add_blend_shape_vertex_offsets_prepared<M: Mode>(
     }
 }
 
-pub(crate) fn add_blend_shape_vertex_offsets_run<M: Mode>(
-    shape: &View<BlendShape, M>,
-    vertices: Option<Run<'_, Vec3>>,
-    weight: Real,
-) {
-    if weight == 0.0 {
-        return;
-    }
-    let Some(vertices) = vertices else {
-        return;
-    };
-
-    add_blend_shape_vertex_offsets_prepared(shape, vertices, weight);
-}
-
-// Raw adapter retaining the C entry point's early-return order and overlapping
-// raw-buffer behavior. Safe Rust callers use the bounded core above.
-pub(crate) unsafe fn add_blend_shape_vertex_offsets(
-    shape: *const BlendShape,
-    vertices: *mut Vec3,
-    num_vertices: usize,
-    weight: Real,
-) {
-    if weight == 0.0 {
-        return;
-    }
-    if vertices.is_null() {
-        return;
-    }
-
-    // SAFETY: after the two C-order guards, `shape` is this adapter's live
-    // readable scene object and `vertices` describes its caller's writable
-    // output run. The list data stays raw, preserving C overlap without an
-    // exclusive slice or freezing the separately allocated offset elements.
-    let (shape, vertices) = unsafe {
-        (
-            View::<BlendShape, Const>::from_ptr(shape),
-            Run::from_raw_parts(vertices, num_vertices),
-        )
-    };
-    add_blend_shape_vertex_offsets_prepared(shape, vertices, weight);
-}
-
 // ufbx.c:32192-32204 `ufbx_add_blend_vertex_offsets`
-pub(crate) fn add_blend_vertex_offsets_run<M: Mode>(
-    blend: &View<BlendDeformer, M>,
+pub(crate) fn add_blend_vertex_offsets<M: Mode>(
+    blend: Option<&View<BlendDeformer, M>>,
     vertices: Option<Run<'_, Vec3>>,
     weight: Real,
 ) {
+    ufbx_assert!(blend.is_some());
+    let Some(blend) = blend else {
+        return;
+    };
+
     // C traverses every channel/keyframe even when `vertices` is NULL or the
     // top-level weight is zero. Each nested shape call owns those no-op guards.
     let channels = blend.channels_view();
@@ -3731,43 +3521,13 @@ pub(crate) fn add_blend_vertex_offsets_run<M: Mode>(
             if key.effective_weight() == 0.0 {
                 continue;
             }
-            add_blend_shape_vertex_offsets_run(
-                key.shape_view(),
+            add_blend_shape_vertex_offsets(
+                Some(key.shape_view()),
                 vertices,
                 weight * key.effective_weight(),
             );
         }
     }
-}
-
-// Raw adapter for the C ABI shim. The assertion/null check stays outside the
-// safe core so the raw entry point retains the C boundary behavior.
-pub(crate) unsafe fn add_blend_vertex_offsets(
-    blend: *const BlendDeformer,
-    vertices: *mut Vec3,
-    num_vertices: usize,
-    weight: Real,
-) {
-    ufbx_assert!(!blend.is_null());
-    if blend.is_null() {
-        return;
-    }
-
-    // SAFETY: `blend` is the live readable scene object required by this
-    // adapter. A non-null `vertices` describes the caller's writable output
-    // run; NULL is retained as `None` so traversal still occurs and nested
-    // shape calls no-op.
-    let (blend, vertices) = unsafe {
-        (
-            View::<BlendDeformer, Const>::from_ptr(blend),
-            if vertices.is_null() {
-                None
-            } else {
-                Some(Run::from_raw_parts(vertices, num_vertices))
-            },
-        )
-    };
-    add_blend_vertex_offsets_run(blend, vertices, weight);
 }
 
 fn evaluate_nurbs_basis_run(
@@ -3887,107 +3647,43 @@ fn prepare_nurbs_basis(
     })
 }
 
-// Output half shared by the safe slice entry and raw C adapter. `Run` retains
-// C's non-restrict semantics: raw weights/derivatives may overlap, while the
-// safe slice entry obtains disjoint capabilities from its two `&mut` borrows.
-fn evaluate_nurbs_basis_prepared(
-    prepared: PreparedNurbsBasis<'_>,
-    weights: Run<'_, Real>,
+// Both output runs may overlap, matching C's non-restrict pointers.
+pub(crate) fn evaluate_nurbs_basis(
+    basis: Option<&View<NurbsBasis, Const>>,
+    u: Real,
+    weights: Option<Run<'_, Real>>,
     derivatives: Option<Run<'_, Real>>,
 ) -> usize {
+    ufbx_assert!(basis.is_some());
+    let Some(basis) = basis else {
+        return usize::MAX;
+    };
+    let Some(prepared) = prepare_nurbs_basis(basis, u) else {
+        return usize::MAX;
+    };
+
+    // C: `if (num_derivatives == 0) derivatives = NULL;`
+    let derivatives = derivatives.filter(|derivatives| derivatives.len() > 0);
+    let order = basis.order() as usize;
+    let Some(weights) = weights.filter(|weights| weights.len() >= order) else {
+        return prepared.base();
+    };
+
     evaluate_nurbs_basis_run(
         prepared.knots,
         prepared.knot,
         prepared.degree,
         prepared.u,
-        weights,
-        derivatives,
+        weights.subrun(0, order),
+        derivatives
+            .map(|derivatives| derivatives.subrun(0, core::cmp::min(derivatives.len(), order))),
     );
     prepared.base()
 }
 
-pub(crate) fn evaluate_nurbs_basis_view(
-    basis_view: &View<NurbsBasis, Const>,
-    u: Real,
-    weights: &mut [Real],
-    derivatives: &mut [Real],
-) -> usize {
-    let Some(prepared) = prepare_nurbs_basis(basis_view, u) else {
-        return usize::MAX;
-    };
-
-    let order = basis_view.order() as usize;
-    if weights.len() < order {
-        return prepared.base();
-    }
-
-    let derivative_count = core::cmp::min(derivatives.len(), order);
-    let weights = Run::from_mut_slice(&mut weights[..order]);
-    let derivatives = if derivative_count == 0 {
-        None
-    } else {
-        Some(Run::from_mut_slice(&mut derivatives[..derivative_count]))
-    };
-    evaluate_nurbs_basis_prepared(prepared, weights, derivatives)
-}
-
-// Raw overlapping-output adapter for the C ABI shim.
-pub(crate) unsafe fn evaluate_nurbs_basis(
-    basis: *const NurbsBasis,
-    u: Real,
-    weights: *mut Real,
-    num_weights: usize,
-    mut derivatives: *mut Real,
-    num_derivatives: usize,
-) -> usize {
-    ufbx_assert!(!basis.is_null());
-    if basis.is_null() {
-        return usize::MAX;
-    }
-    // SAFETY: `basis` is non-null here (checked above) and points at a live
-    // `NurbsBasis` per this fn's contract; the function does not mutate it
-    // while the read-only view is live.
-    let basis_view: &View<NurbsBasis, Const> =
-        unsafe { View::<NurbsBasis, Const>::from_ptr(basis) };
-    let Some(prepared) = prepare_nurbs_basis(basis_view, u) else {
-        return usize::MAX;
-    };
-
-    if num_derivatives == 0 {
-        derivatives = core::ptr::null_mut();
-    }
-    let order = basis_view.order() as usize;
-    if num_weights < order {
-        return prepared.base();
-    }
-    if weights.is_null() {
-        return prepared.base();
-    }
-
-    let derivative_count = core::cmp::min(num_derivatives, order);
-    // SAFETY: the weight count/null checks above establish the exact `order`
-    // prefix C writes. A non-null derivative pointer with positive count
-    // supplies the exact prefix C may write; the two output runs may overlap,
-    // matching C's non-restrict pointers and `View`'s interior mutability.
-    let (weights, derivatives) = unsafe {
-        (
-            Run::<Real>::from_raw_parts(weights, order),
-            if derivatives.is_null() {
-                None
-            } else {
-                Some(Run::<Real>::from_raw_parts(derivatives, derivative_count))
-            },
-        )
-    };
-    evaluate_nurbs_basis_prepared(prepared, weights, derivatives)
-}
-
 // ufbx.c:32277-32321 `ufbx_evaluate_nurbs_curve`
 #[inline(never)]
-pub(crate) fn evaluate_nurbs_curve_view(
-    curve: Option<&View<NurbsCurve, Const>>,
-    u: Real,
-) -> CurvePoint {
+pub(crate) fn evaluate_nurbs_curve(curve: Option<&View<NurbsCurve, Const>>, u: Real) -> CurvePoint {
     // C: `ufbx_curve_point result = { false };`
     let mut result = CurvePoint::default();
 
@@ -4000,7 +3696,12 @@ pub(crate) fn evaluate_nurbs_curve_view(
     // `evaluate_nurbs_basis`, so zero initialization has identical live values.
     let mut weights = [0.0f32 as Real; MAX_NURBS_ORDER];
     let mut derivs = [0.0f32 as Real; MAX_NURBS_ORDER];
-    let base: usize = evaluate_nurbs_basis_view(curve_view.basis(), u, &mut weights, &mut derivs);
+    let base: usize = evaluate_nurbs_basis(
+        Some(curve_view.basis()),
+        u,
+        Some(Run::from_mut_slice(&mut weights)),
+        Some(Run::from_mut_slice(&mut derivs)),
+    );
     if base == usize::MAX {
         return result;
     }
@@ -4046,22 +3747,9 @@ pub(crate) fn evaluate_nurbs_curve_view(
     result
 }
 
-// Raw nullable adapter for the C ABI shim.
-#[inline(always)]
-pub(crate) unsafe fn evaluate_nurbs_curve(curve: *const NurbsCurve, u: Real) -> CurvePoint {
-    let curve = if curve.is_null() {
-        None
-    } else {
-        // SAFETY: this adapter's raw contract makes `curve` a live, initialized
-        // `NurbsCurve`, readable and frozen for this call.
-        Some(unsafe { View::<NurbsCurve, Const>::from_ptr(curve) })
-    };
-    evaluate_nurbs_curve_view(curve, u)
-}
-
 // ufbx.c:32323-32389 `ufbx_evaluate_nurbs_surface`
 #[inline(never)]
-pub(crate) fn evaluate_nurbs_surface_view(
+pub(crate) fn evaluate_nurbs_surface(
     surface: Option<&View<NurbsSurface, Const>>,
     u: Real,
     v: Real,
@@ -4080,11 +3768,19 @@ pub(crate) fn evaluate_nurbs_surface_view(
     let mut weights_v = [0.0f32 as Real; MAX_NURBS_ORDER];
     let mut derivs_u = [0.0f32 as Real; MAX_NURBS_ORDER];
     let mut derivs_v = [0.0f32 as Real; MAX_NURBS_ORDER];
-    let base_u: usize =
-        evaluate_nurbs_basis_view(surface_view.basis_u(), u, &mut weights_u, &mut derivs_u);
+    let base_u: usize = evaluate_nurbs_basis(
+        Some(surface_view.basis_u()),
+        u,
+        Some(Run::from_mut_slice(&mut weights_u)),
+        Some(Run::from_mut_slice(&mut derivs_u)),
+    );
     // The V evaluation precedes the combined result check, as in C.
-    let base_v: usize =
-        evaluate_nurbs_basis_view(surface_view.basis_v(), v, &mut weights_v, &mut derivs_v);
+    let base_v: usize = evaluate_nurbs_basis(
+        Some(surface_view.basis_v()),
+        v,
+        Some(Run::from_mut_slice(&mut weights_v)),
+        Some(Run::from_mut_slice(&mut derivs_v)),
+    );
     if base_u == usize::MAX || base_v == usize::MAX {
         return result;
     }
@@ -4151,23 +3847,6 @@ pub(crate) fn evaluate_nurbs_surface_view(
     result.derivative_v.y = (dv.y - dv.w * result.position.y) * rcp_w;
     result.derivative_v.z = (dv.z - dv.w * result.position.z) * rcp_w;
     result
-}
-
-// Raw nullable adapter for the C ABI shim.
-#[inline(always)]
-pub(crate) unsafe fn evaluate_nurbs_surface(
-    surface: *const NurbsSurface,
-    u: Real,
-    v: Real,
-) -> SurfacePoint {
-    let surface = if surface.is_null() {
-        None
-    } else {
-        // SAFETY: this adapter's raw contract makes `surface` a live,
-        // initialized `NurbsSurface`, readable and frozen for this call.
-        Some(unsafe { View::<NurbsSurface, Const>::from_ptr(surface) })
-    };
-    evaluate_nurbs_surface_view(surface, u, v)
 }
 
 // ufbx.c:32391-32427 `ufbx_tessellate_nurbs_curve`
@@ -4383,7 +4062,13 @@ pub(crate) unsafe fn retain_line_curve(line_curve: *mut LineCurve) {
 }
 
 // ufbx.c:32490-32499 `ufbx_find_face_index`
-fn find_face_index_prepared(mesh: &View<Mesh, Const>, ix: u32) -> u32 {
+pub(crate) fn find_face_index(mesh: Option<&View<Mesh, Const>>, index: usize) -> u32 {
+    // C: `!mesh || index > UINT32_MAX` — `index` is `size_t`.
+    let Some(mesh) = mesh.filter(|_| index <= u32::MAX as usize) else {
+        return NO_INDEX;
+    };
+    let ix: u32 = index as u32;
+
     match mesh.faces_view().lower_bound_eq(
         4,
         // C: `a->index_begin + a->num_indices <= ix` — `uint32_t` arithmetic.
@@ -4398,29 +4083,6 @@ fn find_face_index_prepared(mesh: &View<Mesh, Const>, ix: u32) -> u32 {
     }
 }
 
-pub(crate) fn find_face_index_view(mesh: &View<Mesh, Const>, index: usize) -> u32 {
-    if index > u32::MAX as usize {
-        return NO_INDEX;
-    }
-    let ix: u32 = index as u32;
-    find_face_index_prepared(mesh, ix)
-}
-
-pub(crate) unsafe fn find_face_index(mesh: *mut Mesh, index: usize) -> u32 {
-    // C: `!mesh || index > UINT32_MAX` — `index` is `size_t`.
-    if mesh.is_null() || index > u32::MAX as usize {
-        return NO_INDEX;
-    }
-    let ix: u32 = index as u32;
-
-    // SAFETY: `mesh` is non-null here (checked above) and points at a live `Mesh`
-    // per this fn's raw-pointer contract. C only reads the mesh here, so a
-    // read-only `Const` view is minted; nothing writes those bytes while it is
-    // live.
-    let mesh = unsafe { View::<Mesh, Const>::from_ptr(mesh) };
-    find_face_index_prepared(mesh, ix)
-}
-
 // ufbx.c:32501-32584 `ufbx_catch_triangulate_face`
 // C forks on `#if UFBXI_FEATURE_TRIANGULATION`; the enabled arm drives
 // `ufbxi_ngon_context` / `ufbxi_triangulate_ngon` (`native/topology.rs`), the
@@ -4428,13 +4090,13 @@ pub(crate) unsafe fn find_face_index(mesh: *mut Mesh, index: usize) -> u32 {
 // C: `ufbx_abi ufbxi_noinline` (ufbx.c:32501).
 #[cfg(feature = "triangulation")]
 #[inline(never)]
-pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
+pub(crate) fn catch_triangulate_face<M: Mode>(
     mut panic: Option<&mut Panic>,
-    indices: *mut u32,
-    num_indices: usize,
+    indices: Run<'_, u32>,
     mesh: &View<Mesh, M>,
     face: Face,
 ) -> u32 {
+    let num_indices = indices.len();
     if face.num_indices < 3 {
         return 0;
     }
@@ -4468,17 +4130,12 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
     ) {
         return 0;
     }
-    // SAFETY: the raw output contract supplies `num_indices` stable,
-    // write-capable slots. The capacity check above establishes the dense
-    // triangle-output prefix; the ngon path may also use the remainder as
-    // scratch before publishing that prefix.
-    let indices_write = unsafe { Run::<u32>::from_raw_parts(indices, num_indices) };
 
     if face.num_indices == 3 {
         // Fast case: Already a triangle.
-        indices_write.write_at(0, face.index_begin.wrapping_add(0));
-        indices_write.write_at(1, face.index_begin.wrapping_add(1));
-        indices_write.write_at(2, face.index_begin.wrapping_add(2));
+        indices.write_at(0, face.index_begin.wrapping_add(0));
+        indices.write_at(1, face.index_begin.wrapping_add(1));
+        indices.write_at(2, face.index_begin.wrapping_add(2));
         1
     } else if face.num_indices == 4 {
         // Quad: Split along the shortest axis unless a vertex crosses the axis
@@ -4514,19 +4171,19 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
         }
 
         if split_a {
-            indices_write.write_at(0, i0);
-            indices_write.write_at(1, i1);
-            indices_write.write_at(2, i2);
-            indices_write.write_at(3, i2);
-            indices_write.write_at(4, i3);
-            indices_write.write_at(5, i0);
+            indices.write_at(0, i0);
+            indices.write_at(1, i1);
+            indices.write_at(2, i2);
+            indices.write_at(3, i2);
+            indices.write_at(4, i3);
+            indices.write_at(5, i0);
         } else {
-            indices_write.write_at(0, i1);
-            indices_write.write_at(1, i2);
-            indices_write.write_at(2, i3);
-            indices_write.write_at(3, i3);
-            indices_write.write_at(4, i0);
-            indices_write.write_at(5, i1);
+            indices.write_at(0, i1);
+            indices.write_at(1, i2);
+            indices.write_at(2, i3);
+            indices.write_at(3, i3);
+            indices.write_at(4, i0);
+            indices.write_at(5, i1);
         }
 
         2
@@ -4552,14 +4209,14 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
                 crate::native::topology::triangulate_ngon(&nc, local_write)
             };
             let output_count = num_tris.wrapping_mul(3) as usize;
-            indices_write
+            indices
                 .subrun(0, output_count)
                 .copy_from_slice(&local_indices[..output_count]);
             num_tris
         } else {
             crate::native::topology::triangulate_ngon(
                 &nc,
-                indices_write.subrun(0, num_indices_u32 as usize),
+                indices.subrun(0, num_indices_u32 as usize),
             )
         }
     }
@@ -4568,16 +4225,15 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
 // C: `ufbx_abi ufbxi_noinline` (ufbx.c:32501).
 #[cfg(not(feature = "triangulation"))]
 #[inline(never)]
-pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
+pub(crate) fn catch_triangulate_face<M: Mode>(
     mut panic: Option<&mut Panic>,
-    indices: *mut u32,
-    num_indices: usize,
+    indices: Run<'_, u32>,
     mesh: &View<Mesh, M>,
     face: Face,
 ) -> u32 {
     // C: `indices`/`num_indices`/`mesh`/`face` are unreferenced in the `#else`
     // arm.
-    let _ = (indices, num_indices, mesh, face);
+    let _ = (indices, mesh, face);
     crate::native::error::panicf_imp(
         panic.take(),
         crate::native::error::FailStr::new(b"Triangulation disabled\0"),
@@ -4587,32 +4243,28 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
 }
 
 // ufbx.c:32586-32591 `ufbx_catch_compute_topology`
-pub(crate) unsafe fn catch_compute_topology<M: Mode>(
+pub(crate) fn catch_compute_topology<M: Mode>(
     mut panic: Option<&mut Panic>,
     mesh: &View<Mesh, M>,
-    indices: *mut TopoEdge,
-    num_indices: usize,
+    indices: Run<'_, TopoEdge>,
 ) {
     if ufbxi_panicf!(
         panic,
-        num_indices >= mesh.num_indices(),
-        "Required mesh.num_indices (%zu) indices, got %zu",
+        indices.len() >= mesh.num_indices(),
+        "Required mesh.indices.len() (%zu) indices, got %zu",
         mesh.num_indices(),
-        num_indices,
+        indices.len(),
     ) {
         return;
     }
 
-    // SAFETY: `indices` has `num_indices >= mesh.num_indices` write-capable
-    // `TopoEdge` slots (guarded above); the exact prefix may be uninitialized
-    // and remains live for the call. A loaded mesh's face ranges tile its
-    // index run, so `compute_topology` initializes the prefix before sorting.
-    let topo = unsafe { Run::from_raw_parts(indices, mesh.num_indices()) };
+    // The exact prefix may be uninitialized; `compute_topology` initializes it.
+    let topo = indices.subrun(0, mesh.num_indices());
     crate::native::topology::compute_topology(mesh, topo);
 }
 
 // ufbx.c:32593-32601 `ufbx_catch_topo_next_vertex_edge`
-pub(crate) fn catch_topo_next_vertex_edge_run(
+pub(crate) fn catch_topo_next_vertex_edge(
     mut panic: Option<&mut Panic>,
     topo: Run<'_, TopoEdge, Const>,
     index: u32,
@@ -4643,23 +4295,8 @@ pub(crate) fn catch_topo_next_vertex_edge_run(
     topo.at(twin as usize).next()
 }
 
-pub(crate) unsafe fn catch_topo_next_vertex_edge(
-    panic: Option<&mut Panic>,
-    topo: *const TopoEdge,
-    num_topo: usize,
-    index: u32,
-) -> u32 {
-    if index == NO_INDEX {
-        return NO_INDEX;
-    }
-    // SAFETY: `topo`/`num_topo` are the caller's initialized read-only
-    // topology run, live and frozen for this call.
-    let topo = unsafe { Run::<TopoEdge, Const>::from_const_raw_parts(topo, num_topo) };
-    catch_topo_next_vertex_edge_run(panic, topo, index)
-}
-
 // ufbx.c:32603-32608 `ufbx_catch_topo_prev_vertex_edge`
-pub(crate) fn catch_topo_prev_vertex_edge_run(
+pub(crate) fn catch_topo_prev_vertex_edge(
     mut panic: Option<&mut Panic>,
     topo: Run<'_, TopoEdge, Const>,
     index: u32,
@@ -4686,21 +4323,6 @@ pub(crate) fn catch_topo_prev_vertex_edge_run(
         return NO_INDEX;
     }
     topo.at(prev as usize).twin()
-}
-
-pub(crate) unsafe fn catch_topo_prev_vertex_edge(
-    panic: Option<&mut Panic>,
-    topo: *const TopoEdge,
-    num_topo: usize,
-    index: u32,
-) -> u32 {
-    if index == NO_INDEX {
-        return NO_INDEX;
-    }
-    // SAFETY: `topo`/`num_topo` are the caller's initialized read-only
-    // topology run, live and frozen for this call.
-    let topo = unsafe { Run::<TopoEdge, Const>::from_const_raw_parts(topo, num_topo) };
-    catch_topo_prev_vertex_edge_run(panic, topo, index)
 }
 
 // Mode-generic read accessors over the public vertex-attribute structs
@@ -4868,7 +4490,7 @@ pub(crate) fn generate_normal_mapping_run<M: Mode>(
         let mut cur: u32 = start;
 
         loop {
-            let prev = catch_topo_next_vertex_edge_run(None, topo, cur);
+            let prev = catch_topo_next_vertex_edge(None, topo, cur);
             if !is_edge_smooth(mesh, topo, cur, assume_smooth) {
                 start = cur;
             }
@@ -4887,7 +4509,7 @@ pub(crate) fn generate_normal_mapping_run<M: Mode>(
         next_index = next_index.wrapping_add(1);
         let mut next: u32 = start;
         loop {
-            next = catch_topo_prev_vertex_edge_run(None, topo, next);
+            next = catch_topo_prev_vertex_edge(None, topo, next);
             if next == NO_INDEX || next == start {
                 break;
             }
@@ -4911,11 +4533,14 @@ pub(crate) fn generate_normal_mapping_run<M: Mode>(
     next_index as usize
 }
 
-pub(crate) fn catch_generate_normal_mapping_slices<M: Mode>(
+// ufbx.c:32643-32687 `ufbx_catch_generate_normal_mapping`
+// C-parity: this one is declared WITHOUT `ufbx_abi` in ufbx.c (the `ufbx.h`
+// declaration carries it) — no behavioral difference here.
+pub(crate) fn catch_generate_normal_mapping<M: Mode>(
     mut panic: Option<&mut Panic>,
     mesh: &View<Mesh, M>,
-    topo: &[TopoEdge],
-    normal_indices: &mut [u32],
+    topo: Run<'_, TopoEdge, Const>,
+    normal_indices: Run<'_, u32>,
     assume_smooth: bool,
 ) -> usize {
     if ufbxi_panicf!(
@@ -4928,70 +4553,18 @@ pub(crate) fn catch_generate_normal_mapping_slices<M: Mode>(
         return 0;
     }
 
-    // Topology is consumed as the caller's full read-only run. Mapping owns
-    // exactly the mesh-index prefix; any spare output capacity stays untouched.
-    let topo = Run::<TopoEdge, Const>::from_slice(topo);
-    let normal_indices = Run::<u32>::from_mut_slice(&mut normal_indices[..mesh.num_indices()]);
-    generate_normal_mapping_run(mesh, topo, normal_indices, assume_smooth)
-}
-
-// ufbx.c:32643-32687 `ufbx_catch_generate_normal_mapping`
-// C-parity: this one is declared WITHOUT `ufbx_abi` in ufbx.c (the `ufbx.h`
-// declaration carries it) — no behavioral difference here.
-pub(crate) unsafe fn catch_generate_normal_mapping<M: Mode>(
-    mut panic: Option<&mut Panic>,
-    mesh: &View<Mesh, M>,
-    topo: *const TopoEdge,
-    num_topo: usize,
-    normal_indices: *mut u32,
-    num_normal_indices: usize,
-    assume_smooth: bool,
-) -> usize {
-    if ufbxi_panicf!(
-        panic,
-        num_normal_indices >= mesh.num_indices(),
-        "Expected at least mesh.num_indices (%zu), got %zu",
-        mesh.num_indices(),
-        num_normal_indices,
-    ) {
-        return 0;
-    }
-
-    // SAFETY: the caller vouches that `topo` is an initialized frozen input
-    // run and the guarded mesh-index prefix of `normal_indices` is a
-    // write-capable output run.
-    let (topo, normal_indices) = unsafe {
-        (
-            Run::<TopoEdge, Const>::from_const_raw_parts(topo, num_topo),
-            Run::<u32>::from_raw_parts(normal_indices, mesh.num_indices()),
-        )
-    };
+    let normal_indices = normal_indices.subrun(0, mesh.num_indices());
     generate_normal_mapping_run(mesh, topo, normal_indices, assume_smooth)
 }
 
 // ufbx.c:32689-32692 `ufbx_generate_normal_mapping`
-pub(crate) unsafe fn generate_normal_mapping(
-    mesh: *const Mesh,
-    topo: *const TopoEdge,
-    num_topo: usize,
-    normal_indices: *mut u32,
-    num_normal_indices: usize,
+pub(crate) fn generate_normal_mapping(
+    mesh: &View<Mesh, Const>,
+    topo: Run<'_, TopoEdge, Const>,
+    normal_indices: Run<'_, u32>,
     assume_smooth: bool,
 ) -> usize {
-    // SAFETY: `mesh` is this fn's raw-pointer param; `from_ptr` mints a `Const`
-    // view over it, and `topo`/`normal_indices` are forwarded under the same
-    // raw-pointer contract to `catch_generate_normal_mapping`.
-    unsafe {
-        catch_generate_normal_mapping(
-            None,
-            View::<Mesh, Const>::from_ptr(mesh),
-            topo,
-            num_topo,
-            normal_indices,
-            num_normal_indices,
-            assume_smooth,
-        )
-    }
+    catch_generate_normal_mapping(None, mesh, topo, normal_indices, assume_smooth)
 }
 
 pub(crate) fn compute_normals_run<M: Mode>(
@@ -5075,12 +4648,13 @@ pub(crate) fn compute_normals_run<M: Mode>(
     }
 }
 
-pub(crate) fn catch_compute_normals_slices<M: Mode>(
+// ufbx.c:32694-32739 `ufbx_catch_compute_normals`
+pub(crate) fn catch_compute_normals<M: Mode>(
     mut panic: Option<&mut Panic>,
     mesh: &View<Mesh, M>,
     positions: &View<VertexVec3, M>,
-    normal_indices: &[u32],
-    normals: &mut [Vec3],
+    normal_indices: Run<'_, u32, Const>,
+    normals: Run<'_, Vec3>,
     weighting: NormalWeighting,
 ) {
     if ufbxi_panicf!(
@@ -5093,71 +4667,19 @@ pub(crate) fn catch_compute_normals_slices<M: Mode>(
         return;
     }
 
-    // Face traversal consumes exactly the mesh-index input prefix. Every
-    // caller-provided output slot participates in zeroing and normalization.
-    let normal_indices = Run::<u32, Const>::from_slice(&normal_indices[..mesh.num_indices()]);
-    let normals = Run::<Vec3>::from_mut_slice(normals);
-    compute_normals_run(panic, mesh, positions, normal_indices, normals, weighting);
-}
-
-// ufbx.c:32694-32739 `ufbx_catch_compute_normals`
-pub(crate) unsafe fn catch_compute_normals<M: Mode>(
-    mut panic: Option<&mut Panic>,
-    mesh: &View<Mesh, M>,
-    positions: &View<VertexVec3, M>,
-    normal_indices: *const u32,
-    num_normal_indices: usize,
-    normals: *mut Vec3,
-    num_normals: usize,
-    weighting: NormalWeighting,
-) {
-    if ufbxi_panicf!(
-        panic,
-        num_normal_indices >= mesh.num_indices(),
-        "Expected at least mesh.num_indices (%zu), got %zu",
-        mesh.num_indices(),
-        num_normal_indices,
-    ) {
-        return;
-    }
-
-    // SAFETY: the caller vouches that `normal_indices` is an initialized
-    // frozen input run for the guarded mesh-index prefix and `normals` is a
-    // write-capable output run.
-    let (normal_indices, normals) = unsafe {
-        (
-            Run::<u32, Const>::from_const_raw_parts(normal_indices, mesh.num_indices()),
-            Run::<Vec3>::from_raw_parts(normals, num_normals),
-        )
-    };
+    let normal_indices = normal_indices.subrun(0, mesh.num_indices());
     compute_normals_run(panic, mesh, positions, normal_indices, normals, weighting);
 }
 
 // ufbx.c:32741-32744 `ufbx_compute_normals`
-pub(crate) unsafe fn compute_normals(
-    mesh: *const Mesh,
-    positions: *const VertexVec3,
-    normal_indices: *const u32,
-    num_normal_indices: usize,
-    normals: *mut Vec3,
-    num_normals: usize,
+pub(crate) fn compute_normals(
+    mesh: &View<Mesh, Const>,
+    positions: &View<VertexVec3, Const>,
+    normal_indices: Run<'_, u32, Const>,
+    normals: Run<'_, Vec3>,
     weighting: NormalWeighting,
 ) {
-    // SAFETY: `mesh`/`positions` are this fn's raw-pointer params minted into
-    // `Const` views; `normal_indices`/`normals` are forwarded unchanged under
-    // the same raw-pointer contract to `catch_compute_normals`.
-    unsafe {
-        catch_compute_normals(
-            None,
-            View::<Mesh, Const>::from_ptr(mesh),
-            View::<VertexVec3, Const>::from_ptr(positions),
-            normal_indices,
-            num_normal_indices,
-            normals,
-            num_normals,
-            weighting,
-        );
-    }
+    catch_compute_normals(None, mesh, positions, normal_indices, normals, weighting);
 }
 
 // ufbx.c:32746-32752 `ufbx_subdivide_mesh`
@@ -6050,595 +5572,195 @@ pub(crate) fn downcast_element<T>(element: &Element, expected: ElementType) -> O
     Some(unsafe { &*full })
 }
 
+/// C: `element && element->type == TYPE ? (T*)element : NULL`.
+fn as_element<T>(element: Option<&View<Element, Const>>, type_: ElementType) -> *mut T {
+    match element {
+        // Reconstitute a WIDE pointer via the arena allocation's exposed
+        // provenance: `element` may derive from a caller's `&Element`, whose
+        // retag covers only the header — reading the full `T` through it is
+        // out-of-range UB (Miri SB; tests/miri.rs downcast regression).
+        Some(element) if element.type_() == type_ => {
+            core::ptr::with_exposed_provenance_mut(element.as_ptr().expose_provenance())
+        }
+        _ => core::ptr::null_mut(),
+    }
+}
+
 // ufbx.c:33161-33202 `ufbx_as_*` — each returns `element` reinterpreted iff its
 // `type` matches, else NULL. Non-null guard AND type test, in that order.
 // ufbx.c:33161 `ufbx_as_unknown`
-pub(crate) unsafe fn as_unknown(element: *const Element) -> *mut Unknown {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Unknown {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Unknown` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_unknown(element: Option<&View<Element, Const>>) -> *mut Unknown {
+    as_element(element, ElementType::Unknown)
 }
 // ufbx.c:33162 `ufbx_as_node`
-pub(crate) unsafe fn as_node(element: *const Element) -> *mut Node {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Node {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Node` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_node(element: Option<&View<Element, Const>>) -> *mut Node {
+    as_element(element, ElementType::Node)
 }
 // ufbx.c:33163 `ufbx_as_mesh`
-pub(crate) unsafe fn as_mesh(element: *const Element) -> *mut Mesh {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Mesh {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Mesh` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_mesh(element: Option<&View<Element, Const>>) -> *mut Mesh {
+    as_element(element, ElementType::Mesh)
 }
 // ufbx.c:33164 `ufbx_as_light`
-pub(crate) unsafe fn as_light(element: *const Element) -> *mut Light {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Light {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Light` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_light(element: Option<&View<Element, Const>>) -> *mut Light {
+    as_element(element, ElementType::Light)
 }
 // ufbx.c:33165 `ufbx_as_camera`
-pub(crate) unsafe fn as_camera(element: *const Element) -> *mut Camera {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Camera {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Camera` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_camera(element: Option<&View<Element, Const>>) -> *mut Camera {
+    as_element(element, ElementType::Camera)
 }
 // ufbx.c:33166 `ufbx_as_bone`
-pub(crate) unsafe fn as_bone(element: *const Element) -> *mut Bone {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Bone {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Bone` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_bone(element: Option<&View<Element, Const>>) -> *mut Bone {
+    as_element(element, ElementType::Bone)
 }
 // ufbx.c:33167 `ufbx_as_empty`
-pub(crate) unsafe fn as_empty(element: *const Element) -> *mut Empty {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Empty {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Empty` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_empty(element: Option<&View<Element, Const>>) -> *mut Empty {
+    as_element(element, ElementType::Empty)
 }
 // ufbx.c:33168 `ufbx_as_line_curve`
-pub(crate) unsafe fn as_line_curve(element: *const Element) -> *mut LineCurve {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::LineCurve {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `LineCurve` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_line_curve(element: Option<&View<Element, Const>>) -> *mut LineCurve {
+    as_element(element, ElementType::LineCurve)
 }
 // ufbx.c:33169 `ufbx_as_nurbs_curve`
-pub(crate) unsafe fn as_nurbs_curve(element: *const Element) -> *mut NurbsCurve {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::NurbsCurve {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `NurbsCurve` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_nurbs_curve(element: Option<&View<Element, Const>>) -> *mut NurbsCurve {
+    as_element(element, ElementType::NurbsCurve)
 }
 // ufbx.c:33170 `ufbx_as_nurbs_surface`
-pub(crate) unsafe fn as_nurbs_surface(element: *const Element) -> *mut NurbsSurface {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::NurbsSurface {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `NurbsSurface` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_nurbs_surface(element: Option<&View<Element, Const>>) -> *mut NurbsSurface {
+    as_element(element, ElementType::NurbsSurface)
 }
 // ufbx.c:33171 `ufbx_as_nurbs_trim_surface`
-pub(crate) unsafe fn as_nurbs_trim_surface(element: *const Element) -> *mut NurbsTrimSurface {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::NurbsTrimSurface {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `NurbsTrimSurface` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_nurbs_trim_surface(
+    element: Option<&View<Element, Const>>,
+) -> *mut NurbsTrimSurface {
+    as_element(element, ElementType::NurbsTrimSurface)
 }
 // ufbx.c:33172 `ufbx_as_nurbs_trim_boundary`
-pub(crate) unsafe fn as_nurbs_trim_boundary(element: *const Element) -> *mut NurbsTrimBoundary {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::NurbsTrimBoundary {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `NurbsTrimBoundary` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_nurbs_trim_boundary(
+    element: Option<&View<Element, Const>>,
+) -> *mut NurbsTrimBoundary {
+    as_element(element, ElementType::NurbsTrimBoundary)
 }
 // ufbx.c:33173 `ufbx_as_procedural_geometry`
-pub(crate) unsafe fn as_procedural_geometry(element: *const Element) -> *mut ProceduralGeometry {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::ProceduralGeometry {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `ProceduralGeometry` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_procedural_geometry(
+    element: Option<&View<Element, Const>>,
+) -> *mut ProceduralGeometry {
+    as_element(element, ElementType::ProceduralGeometry)
 }
 // ufbx.c:33174 `ufbx_as_stereo_camera`
-pub(crate) unsafe fn as_stereo_camera(element: *const Element) -> *mut StereoCamera {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::StereoCamera {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `StereoCamera` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_stereo_camera(element: Option<&View<Element, Const>>) -> *mut StereoCamera {
+    as_element(element, ElementType::StereoCamera)
 }
 // ufbx.c:33175 `ufbx_as_camera_switcher`
-pub(crate) unsafe fn as_camera_switcher(element: *const Element) -> *mut CameraSwitcher {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::CameraSwitcher {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `CameraSwitcher` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_camera_switcher(element: Option<&View<Element, Const>>) -> *mut CameraSwitcher {
+    as_element(element, ElementType::CameraSwitcher)
 }
 // ufbx.c:33176 `ufbx_as_marker`
-pub(crate) unsafe fn as_marker(element: *const Element) -> *mut Marker {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Marker {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Marker` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_marker(element: Option<&View<Element, Const>>) -> *mut Marker {
+    as_element(element, ElementType::Marker)
 }
 // ufbx.c:33177 `ufbx_as_lod_group`
-pub(crate) unsafe fn as_lod_group(element: *const Element) -> *mut LodGroup {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::LodGroup {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `LodGroup` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_lod_group(element: Option<&View<Element, Const>>) -> *mut LodGroup {
+    as_element(element, ElementType::LodGroup)
 }
 // ufbx.c:33178 `ufbx_as_skin_deformer`
-pub(crate) unsafe fn as_skin_deformer(element: *const Element) -> *mut SkinDeformer {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::SkinDeformer {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `SkinDeformer` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_skin_deformer(element: Option<&View<Element, Const>>) -> *mut SkinDeformer {
+    as_element(element, ElementType::SkinDeformer)
 }
 // ufbx.c:33179 `ufbx_as_skin_cluster`
-pub(crate) unsafe fn as_skin_cluster(element: *const Element) -> *mut SkinCluster {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::SkinCluster {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `SkinCluster` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_skin_cluster(element: Option<&View<Element, Const>>) -> *mut SkinCluster {
+    as_element(element, ElementType::SkinCluster)
 }
 // ufbx.c:33180 `ufbx_as_blend_deformer`
-pub(crate) unsafe fn as_blend_deformer(element: *const Element) -> *mut BlendDeformer {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::BlendDeformer {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `BlendDeformer` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_blend_deformer(element: Option<&View<Element, Const>>) -> *mut BlendDeformer {
+    as_element(element, ElementType::BlendDeformer)
 }
 // ufbx.c:33181 `ufbx_as_blend_channel`
-pub(crate) unsafe fn as_blend_channel(element: *const Element) -> *mut BlendChannel {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::BlendChannel {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `BlendChannel` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_blend_channel(element: Option<&View<Element, Const>>) -> *mut BlendChannel {
+    as_element(element, ElementType::BlendChannel)
 }
 // ufbx.c:33182 `ufbx_as_blend_shape`
-pub(crate) unsafe fn as_blend_shape(element: *const Element) -> *mut BlendShape {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::BlendShape {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `BlendShape` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_blend_shape(element: Option<&View<Element, Const>>) -> *mut BlendShape {
+    as_element(element, ElementType::BlendShape)
 }
 // ufbx.c:33183 `ufbx_as_cache_deformer`
-pub(crate) unsafe fn as_cache_deformer(element: *const Element) -> *mut CacheDeformer {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::CacheDeformer {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `CacheDeformer` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_cache_deformer(element: Option<&View<Element, Const>>) -> *mut CacheDeformer {
+    as_element(element, ElementType::CacheDeformer)
 }
 // ufbx.c:33184 `ufbx_as_cache_file`
-pub(crate) unsafe fn as_cache_file(element: *const Element) -> *mut CacheFile {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::CacheFile {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `CacheFile` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_cache_file(element: Option<&View<Element, Const>>) -> *mut CacheFile {
+    as_element(element, ElementType::CacheFile)
 }
 // ufbx.c:33185 `ufbx_as_material`
-pub(crate) unsafe fn as_material(element: *const Element) -> *mut Material {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Material {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Material` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_material(element: Option<&View<Element, Const>>) -> *mut Material {
+    as_element(element, ElementType::Material)
 }
 // ufbx.c:33186 `ufbx_as_texture`
-pub(crate) unsafe fn as_texture(element: *const Element) -> *mut Texture {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Texture {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Texture` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_texture(element: Option<&View<Element, Const>>) -> *mut Texture {
+    as_element(element, ElementType::Texture)
 }
 // ufbx.c:33187 `ufbx_as_video`
-pub(crate) unsafe fn as_video(element: *const Element) -> *mut Video {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Video {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Video` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_video(element: Option<&View<Element, Const>>) -> *mut Video {
+    as_element(element, ElementType::Video)
 }
 // ufbx.c:33188 `ufbx_as_shader`
-pub(crate) unsafe fn as_shader(element: *const Element) -> *mut Shader {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Shader {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Shader` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_shader(element: Option<&View<Element, Const>>) -> *mut Shader {
+    as_element(element, ElementType::Shader)
 }
 // ufbx.c:33189 `ufbx_as_shader_binding`
-pub(crate) unsafe fn as_shader_binding(element: *const Element) -> *mut ShaderBinding {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::ShaderBinding {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `ShaderBinding` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_shader_binding(element: Option<&View<Element, Const>>) -> *mut ShaderBinding {
+    as_element(element, ElementType::ShaderBinding)
 }
 // ufbx.c:33190 `ufbx_as_anim_stack`
-pub(crate) unsafe fn as_anim_stack(element: *const Element) -> *mut AnimStack {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::AnimStack {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `AnimStack` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_anim_stack(element: Option<&View<Element, Const>>) -> *mut AnimStack {
+    as_element(element, ElementType::AnimStack)
 }
 // ufbx.c:33191 `ufbx_as_anim_layer`
-pub(crate) unsafe fn as_anim_layer(element: *const Element) -> *mut AnimLayer {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::AnimLayer {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `AnimLayer` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_anim_layer(element: Option<&View<Element, Const>>) -> *mut AnimLayer {
+    as_element(element, ElementType::AnimLayer)
 }
 // ufbx.c:33192 `ufbx_as_anim_value`
-pub(crate) unsafe fn as_anim_value(element: *const Element) -> *mut AnimValue {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::AnimValue {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `AnimValue` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_anim_value(element: Option<&View<Element, Const>>) -> *mut AnimValue {
+    as_element(element, ElementType::AnimValue)
 }
 // ufbx.c:33193 `ufbx_as_anim_curve`
-pub(crate) unsafe fn as_anim_curve(element: *const Element) -> *mut AnimCurve {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::AnimCurve {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `AnimCurve` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_anim_curve(element: Option<&View<Element, Const>>) -> *mut AnimCurve {
+    as_element(element, ElementType::AnimCurve)
 }
 // ufbx.c:33194 `ufbx_as_display_layer`
-pub(crate) unsafe fn as_display_layer(element: *const Element) -> *mut DisplayLayer {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::DisplayLayer {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `DisplayLayer` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_display_layer(element: Option<&View<Element, Const>>) -> *mut DisplayLayer {
+    as_element(element, ElementType::DisplayLayer)
 }
 // ufbx.c:33195 `ufbx_as_selection_set`
-pub(crate) unsafe fn as_selection_set(element: *const Element) -> *mut SelectionSet {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::SelectionSet {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `SelectionSet` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_selection_set(element: Option<&View<Element, Const>>) -> *mut SelectionSet {
+    as_element(element, ElementType::SelectionSet)
 }
 // ufbx.c:33196 `ufbx_as_selection_node`
-pub(crate) unsafe fn as_selection_node(element: *const Element) -> *mut SelectionNode {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::SelectionNode {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `SelectionNode` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_selection_node(element: Option<&View<Element, Const>>) -> *mut SelectionNode {
+    as_element(element, ElementType::SelectionNode)
 }
 // ufbx.c:33197 `ufbx_as_character`
-pub(crate) unsafe fn as_character(element: *const Element) -> *mut Character {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Character {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Character` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_character(element: Option<&View<Element, Const>>) -> *mut Character {
+    as_element(element, ElementType::Character)
 }
 // ufbx.c:33198 `ufbx_as_constraint`
-pub(crate) unsafe fn as_constraint(element: *const Element) -> *mut Constraint {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Constraint {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Constraint` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_constraint(element: Option<&View<Element, Const>>) -> *mut Constraint {
+    as_element(element, ElementType::Constraint)
 }
 // ufbx.c:33199 `ufbx_as_audio_layer`
-pub(crate) unsafe fn as_audio_layer(element: *const Element) -> *mut AudioLayer {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::AudioLayer {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `AudioLayer` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_audio_layer(element: Option<&View<Element, Const>>) -> *mut AudioLayer {
+    as_element(element, ElementType::AudioLayer)
 }
 // ufbx.c:33200 `ufbx_as_audio_clip`
-pub(crate) unsafe fn as_audio_clip(element: *const Element) -> *mut AudioClip {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::AudioClip {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `AudioClip` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_audio_clip(element: Option<&View<Element, Const>>) -> *mut AudioClip {
+    as_element(element, ElementType::AudioClip)
 }
 // ufbx.c:33201 `ufbx_as_pose`
-pub(crate) unsafe fn as_pose(element: *const Element) -> *mut Pose {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::Pose {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `Pose` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_pose(element: Option<&View<Element, Const>>) -> *mut Pose {
+    as_element(element, ElementType::Pose)
 }
 // ufbx.c:33202 `ufbx_as_metadata_object`
-pub(crate) unsafe fn as_metadata_object(element: *const Element) -> *mut MetadataObject {
-    // SAFETY: `element` is non-null here (checked left of `&&`) and points at a
-    // live `Element` per this fn's contract; reading its own `type_` discriminant.
-    if !element.is_null() && unsafe { (*element).type_ } == ElementType::MetadataObject {
-        // Reconstitute a WIDE pointer via the arena allocation's exposed
-        // provenance: `element` may derive from a caller's `&Element`, whose
-        // retag covers only the header — reading the full `MetadataObject` through it
-        // is out-of-range UB (Miri SB; tests/miri.rs downcast regression).
-        core::ptr::with_exposed_provenance_mut(element.expose_provenance())
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) fn as_metadata_object(element: Option<&View<Element, Const>>) -> *mut MetadataObject {
+    as_element(element, ElementType::MetadataObject)
 }
 
 // ufbx.c:33204-33208 `ufbx_dom_is_array`
@@ -6778,218 +5900,84 @@ pub(crate) fn dom_as_blob_list<M: Mode>(node: Option<&View<DomNode, M>>) -> List
 }
 
 // ufbx.c:33269 `ufbx_find_prop`
-pub(crate) unsafe fn find_prop<M: Mode>(
-    props: &View<Props, M>,
-    name: *const u8,
-) -> Option<&View<Prop, M>> {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run is exactly the slice minted
-    // for the `_len` impl.
-    unsafe { find_prop_len(props, crate::prelude::slice_from_ptr(name, strlen(name))) }
+pub(crate) fn find_prop<'a, M: Mode>(
+    props: &'a View<Props, M>,
+    name: &CStr,
+) -> Option<&'a View<Prop, M>> {
+    find_prop_len(props, name.to_bytes())
 }
 
 // ufbx.c:33270 `ufbx_find_real`
-pub(crate) unsafe fn find_real<M: Mode>(
-    props: &View<Props, M>,
-    name: *const u8,
-    def: Real,
-) -> Real {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run is exactly the slice minted
-    // for the `_len` impl.
-    unsafe {
-        find_real_len(
-            props,
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-            def,
-        )
-    }
+pub(crate) fn find_real<M: Mode>(props: &View<Props, M>, name: &CStr, def: Real) -> Real {
+    find_real_len(props, name.to_bytes(), def)
 }
 
 // ufbx.c:33271 `ufbx_find_vec3`
-pub(crate) unsafe fn find_vec3<M: Mode>(
-    props: &View<Props, M>,
-    name: *const u8,
-    def: Vec3,
-) -> Vec3 {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run is exactly the slice minted
-    // for the `_len` impl.
-    unsafe {
-        find_vec3_len(
-            props,
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-            def,
-        )
-    }
+pub(crate) fn find_vec3<M: Mode>(props: &View<Props, M>, name: &CStr, def: Vec3) -> Vec3 {
+    find_vec3_len(props, name.to_bytes(), def)
 }
 
 // ufbx.c:33272 `ufbx_find_int`
-pub(crate) unsafe fn find_int<M: Mode>(props: &View<Props, M>, name: *const u8, def: i64) -> i64 {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run is exactly the slice minted
-    // for the `_len` impl.
-    unsafe {
-        find_int_len(
-            props,
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-            def,
-        )
-    }
+pub(crate) fn find_int<M: Mode>(props: &View<Props, M>, name: &CStr, def: i64) -> i64 {
+    find_int_len(props, name.to_bytes(), def)
 }
 
 // ufbx.c:33273 `ufbx_find_bool`
-pub(crate) unsafe fn find_bool<M: Mode>(
-    props: &View<Props, M>,
-    name: *const u8,
-    def: bool,
-) -> bool {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run is exactly the slice minted
-    // for the `_len` impl.
-    unsafe {
-        find_bool_len(
-            props,
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-            def,
-        )
-    }
+pub(crate) fn find_bool<M: Mode>(props: &View<Props, M>, name: &CStr, def: bool) -> bool {
+    find_bool_len(props, name.to_bytes(), def)
 }
 
 // ufbx.c:33274 `ufbx_find_string`
-pub(crate) unsafe fn find_string<M: Mode>(
-    props: &View<Props, M>,
-    name: *const u8,
-    def: String,
-) -> String {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run is exactly the slice minted
-    // for the `_len` impl.
-    unsafe {
-        find_string_len(
-            props,
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-            def,
-        )
-    }
+pub(crate) fn find_string<M: Mode>(props: &View<Props, M>, name: &CStr, def: String) -> String {
+    find_string_len(props, name.to_bytes(), def)
 }
 
 // ufbx.c:33275 `ufbx_find_blob`
-pub(crate) unsafe fn find_blob<M: Mode>(
-    props: &View<Props, M>,
-    name: *const u8,
-    def: Blob,
-) -> Blob {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run is exactly the slice minted
-    // for the `_len` impl.
-    unsafe {
-        find_blob_len(
-            props,
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-            def,
-        )
-    }
+pub(crate) fn find_blob<M: Mode>(props: &View<Props, M>, name: &CStr, def: Blob) -> Blob {
+    find_blob_len(props, name.to_bytes(), def)
 }
 
 // ufbx.c:33276 `ufbx_find_prop_element`
-pub(crate) unsafe fn find_prop_element(
-    element: *const Element,
-    name: *const u8,
+pub(crate) fn find_prop_element(
+    element: &View<Element, Const>,
+    name: &CStr,
     type_: ElementType,
 ) -> *mut Element {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param, so
-    // `strlen` measures it and the measured run is the slice minted for the
-    // `_len` impl; `element` is this fn's live `*const Element` (C dereferences
-    // it unconditionally), minted as the read-only `Const` view.
-    unsafe {
-        find_prop_element_len(
-            View::<Element, Const>::from_ptr(element),
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-            type_,
-        )
-    }
+    find_prop_element_len(element, name.to_bytes(), type_)
 }
 
 // ufbx.c:33277 `ufbx_find_element`
-pub(crate) unsafe fn find_element(
-    scene: *const Scene,
+pub(crate) fn find_element(
+    scene: Option<&View<Scene, Const>>,
     type_: ElementType,
-    name: *const u8,
+    name: &CStr,
 ) -> *mut Element {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run (with `scene`) is exactly the
-    // slice minted for the `_len` impl.
-    unsafe {
-        find_element_len(
-            scene_const_view(scene),
-            type_,
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-        )
-    }
+    find_element_len(scene, type_, name.to_bytes())
 }
 
 // ufbx.c:33278 `ufbx_find_node`
-pub(crate) unsafe fn find_node(scene: *const Scene, name: *const u8) -> *mut Node {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run (with `scene`) is exactly the
-    // slice minted for the `_len` impl.
-    unsafe {
-        find_node_len(
-            scene_const_view(scene),
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-        )
-    }
+pub(crate) fn find_node(scene: Option<&View<Scene, Const>>, name: &CStr) -> *mut Node {
+    find_node_len(scene, name.to_bytes())
 }
 
 // ufbx.c:33279 `ufbx_find_anim_stack`
-pub(crate) unsafe fn find_anim_stack(scene: *const Scene, name: *const u8) -> *mut AnimStack {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run (with `scene`) is exactly the
-    // slice minted for the `_len` impl.
-    unsafe {
-        find_anim_stack_len(
-            scene_const_view(scene),
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-        )
-    }
+pub(crate) fn find_anim_stack(scene: Option<&View<Scene, Const>>, name: &CStr) -> *mut AnimStack {
+    find_anim_stack_len(scene, name.to_bytes())
 }
 
 // ufbx.c:33280 `ufbx_find_material`
 // `scene: Option<&View<Scene, M>>` carries C's nullable `const ufbx_scene *`.
-pub(crate) unsafe fn find_material<M: Mode>(
-    scene: Option<&View<Scene, M>>,
-    name: *const u8,
-) -> *mut Material {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run is exactly the slice minted
-    // for the `_len` impl.
-    find_material_len(scene, unsafe {
-        crate::prelude::slice_from_ptr(name, strlen(name))
-    })
+pub(crate) fn find_material<M: Mode>(scene: Option<&View<Scene, M>>, name: &CStr) -> *mut Material {
+    find_material_len(scene, name.to_bytes())
 }
 
 // ufbx.c:33281 `ufbx_find_anim_prop`
-pub(crate) unsafe fn find_anim_prop(
-    layer: *const AnimLayer,
+pub(crate) fn find_anim_prop(
+    layer: Option<&View<AnimLayer, Const>>,
     element: *const Element,
-    prop: *const u8,
+    prop: &CStr,
 ) -> *mut AnimProp {
-    // SAFETY: the caller's null-or-live `layer` contract becomes the `Const`
-    // view mint; `prop` is this fn's NUL-terminated raw-pointer string param —
-    // `strlen` measures it, and the measured run is the slice minted for the
-    // `_len` impl.
-    match unsafe {
-        find_anim_prop_len(
-            if layer.is_null() {
-                None
-            } else {
-                Some(View::<AnimLayer, Const>::from_ptr(layer))
-            },
-            element,
-            crate::prelude::slice_from_ptr(prop, strlen(prop)),
-        )
-    } {
+    match find_anim_prop_len(layer, element, prop.to_bytes()) {
         Some(found) => found.as_ptr() as *mut AnimProp,
         None => core::ptr::null_mut(),
     }
@@ -6998,118 +5986,77 @@ pub(crate) unsafe fn find_anim_prop(
 // ufbx.c:33282 `ufbx_evaluate_prop`
 // `anim`/`element` carry C's `const ufbx_anim *` / `const ufbx_element *` as
 // read-only views; the `_len` impl re-derives the raw pointers it reads.
-pub(crate) unsafe fn evaluate_prop(
+pub(crate) fn evaluate_prop(
     anim: &View<Anim, Const>,
     element: &View<Element, Const>,
-    name: *const u8,
+    name: &CStr,
     time: f64,
 ) -> Prop {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param. The
-    // raw adapter measures and mints its byte span while retaining its base.
-    unsafe {
-        let bytes = crate::prelude::slice_from_ptr(name, strlen(name));
-        evaluate_prop_len_view(anim, element, EvalPropName::with_base(name, bytes), time)
-    }
+    let bytes = name.to_bytes();
+    evaluate_prop_len(
+        anim,
+        element,
+        EvalPropName::with_base(name.as_ptr() as *const u8, bytes),
+        time,
+    )
 }
 
 // ufbx.c:33283 `ufbx_evaluate_prop_flags`
-pub(crate) unsafe fn evaluate_prop_flags(
-    anim: *const Anim,
-    element: *const Element,
-    name: *const u8,
+pub(crate) fn evaluate_prop_flags(
+    anim: &View<Anim, Const>,
+    element: &View<Element, Const>,
+    name: &CStr,
     time: f64,
     flags: u32,
 ) -> Prop {
-    // SAFETY: all pointers are this fn's raw parameters. The adapter measures
-    // and mints the NUL-form name span, retaining its original base.
-    unsafe {
-        let bytes = crate::prelude::slice_from_ptr(name, strlen(name));
-        evaluate_prop_flags_len_view(
-            View::<Anim, Const>::from_ptr(anim),
-            View::<Element, Const>::from_ptr(element),
-            EvalPropName::with_base(name, bytes),
-            time,
-            flags,
-        )
-    }
+    let bytes = name.to_bytes();
+    evaluate_prop_flags_len(
+        anim,
+        element,
+        EvalPropName::with_base(name.as_ptr() as *const u8, bytes),
+        time,
+        flags,
+    )
 }
 
 // ufbx.c:33284 `ufbx_find_prop_texture`
-pub(crate) unsafe fn find_prop_texture(material: *const Material, name: *const u8) -> *mut Texture {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run (with `material`) is exactly
-    // the slice minted for the `_len` impl.
-    unsafe { find_prop_texture_len(material, crate::prelude::slice_from_ptr(name, strlen(name))) }
+pub(crate) fn find_prop_texture<'a>(
+    material: Option<&'a View<Material, Const>>,
+    name: &CStr,
+) -> Option<&'a View<MaterialTexture, Const>> {
+    find_prop_texture_len(material, name.to_bytes())
 }
 
 // ufbx.c:33285 `ufbx_find_shader_prop`
-pub(crate) unsafe fn find_shader_prop(shader: *const Shader, name: *const u8) -> String {
-    // SAFETY: the caller's null-or-live `shader` contract becomes the `Const`
-    // view mint; `name` is this fn's NUL-terminated raw-pointer string param —
-    // `strlen` measures it, and the measured run is the slice minted for the
-    // `_len` impl.
-    unsafe {
-        find_shader_prop_len(
-            if shader.is_null() {
-                None
-            } else {
-                Some(View::<Shader, Const>::from_ptr(shader))
-            },
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-        )
-    }
+pub(crate) fn find_shader_prop(shader: Option<&View<Shader, Const>>, name: &CStr) -> String {
+    find_shader_prop_len(shader, name.to_bytes())
 }
 
 // ufbx.c:33286 `ufbx_find_shader_prop_bindings`
-pub(crate) unsafe fn find_shader_prop_bindings(
-    shader: *const Shader,
-    name: *const u8,
+pub(crate) fn find_shader_prop_bindings(
+    shader: Option<&View<Shader, Const>>,
+    name: &CStr,
 ) -> List<ShaderPropBinding> {
-    // SAFETY: the caller's null-or-live `shader` contract becomes the `Const`
-    // view mint; `name` is this fn's NUL-terminated raw-pointer string param —
-    // `strlen` measures it, and the measured run is the slice minted for the
-    // `_len` impl.
-    unsafe {
-        find_shader_prop_bindings_len(
-            if shader.is_null() {
-                None
-            } else {
-                Some(View::<Shader, Const>::from_ptr(shader))
-            },
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-        )
-    }
+    find_shader_prop_bindings_len(shader, name.to_bytes())
 }
 
 // ufbx.c:33287 `ufbx_find_shader_texture_input`
-pub(crate) unsafe fn find_shader_texture_input(
-    shader: *const ShaderTexture,
-    name: *const u8,
+pub(crate) fn find_shader_texture_input(
+    shader: &View<ShaderTexture, Const>,
+    name: &CStr,
 ) -> *mut ShaderTextureInput {
-    // SAFETY: the caller's live `shader` contract becomes the `Const` view
-    // mint; `name` is this fn's NUL-terminated raw-pointer string param —
-    // `strlen` measures it, and the measured run is the slice minted for the
-    // `_len` impl.
-    match unsafe {
-        find_shader_texture_input_len(
-            View::<ShaderTexture, Const>::from_ptr(shader),
-            crate::prelude::slice_from_ptr(name, strlen(name)),
-        )
-    } {
+    match find_shader_texture_input_len(shader, name.to_bytes()) {
         Some(input) => input.as_ptr() as *mut ShaderTextureInput,
         None => core::ptr::null_mut(),
     }
 }
 
 // ufbx.c:33288 `ufbx_dom_find`
-pub(crate) unsafe fn dom_find<M: Mode>(
-    parent: &View<DomNode, M>,
-    name: *const u8,
-) -> Option<&View<DomNode, M>> {
-    // SAFETY: `name` is this fn's NUL-terminated raw-pointer string param;
-    // `strlen` measures it, and the measured run is exactly the slice minted
-    // for the `_len` impl.
-    unsafe { dom_find_len(parent, crate::prelude::slice_from_ptr(name, strlen(name))) }
+pub(crate) fn dom_find<'a, M: Mode>(
+    parent: &'a View<DomNode, M>,
+    name: &CStr,
+) -> Option<&'a View<DomNode, M>> {
+    dom_find_len(parent, name.to_bytes())
 }
 
 // -- Catch API (ufbx.c:33290-33306): the non-catch wrappers that call their
@@ -7117,61 +6064,28 @@ pub(crate) unsafe fn dom_find<M: Mode>(
 // as the catch impl it delegates to.
 
 // ufbx.c:33292-33294 `ufbx_triangulate_face`
-pub(crate) unsafe fn triangulate_face(
-    indices: *mut u32,
-    num_indices: usize,
-    mesh: *const Mesh,
-    face: Face,
-) -> u32 {
-    // SAFETY: `indices`/`mesh` are this fn's raw-pointer params; `mesh` is minted
-    // into a `Const` view and `indices` forwarded under the same contract.
-    unsafe {
-        catch_triangulate_face(
-            None,
-            indices,
-            num_indices,
-            View::<Mesh, Const>::from_ptr(mesh),
-            face,
-        )
-    }
+pub(crate) fn triangulate_face(indices: Run<'_, u32>, mesh: &View<Mesh, Const>, face: Face) -> u32 {
+    catch_triangulate_face(None, indices, mesh, face)
 }
 
 // ufbx.c:33295-33297 `ufbx_compute_topology`
-pub(crate) unsafe fn compute_topology(mesh: *const Mesh, topo: *mut TopoEdge, num_topo: usize) {
-    // SAFETY: `mesh`/`topo` are this fn's raw-pointer params; `mesh` is minted
-    // into a `Const` view and `topo` forwarded under the same contract.
-    unsafe { catch_compute_topology(None, View::<Mesh, Const>::from_ptr(mesh), topo, num_topo) }
+pub(crate) fn compute_topology(mesh: &View<Mesh, Const>, topo: Run<'_, TopoEdge>) {
+    catch_compute_topology(None, mesh, topo)
 }
 
 // ufbx.c:33298-33300 `ufbx_topo_next_vertex_edge`
-pub(crate) unsafe fn topo_next_vertex_edge(
-    topo: *const TopoEdge,
-    num_topo: usize,
-    index: u32,
-) -> u32 {
-    // SAFETY: `topo`/`num_topo` are this fn's raw-pointer contract, forwarded
-    // unchanged to the catch impl.
-    unsafe { catch_topo_next_vertex_edge(None, topo, num_topo, index) }
+pub(crate) fn topo_next_vertex_edge(topo: Run<'_, TopoEdge, Const>, index: u32) -> u32 {
+    catch_topo_next_vertex_edge(None, topo, index)
 }
 
 // ufbx.c:33301-33303 `ufbx_topo_prev_vertex_edge`
-pub(crate) unsafe fn topo_prev_vertex_edge(
-    topo: *const TopoEdge,
-    num_topo: usize,
-    index: u32,
-) -> u32 {
-    // SAFETY: `topo`/`num_topo` are this fn's raw-pointer contract, forwarded
-    // unchanged to the catch impl.
-    unsafe { catch_topo_prev_vertex_edge(None, topo, num_topo, index) }
+pub(crate) fn topo_prev_vertex_edge(topo: Run<'_, TopoEdge, Const>, index: u32) -> u32 {
+    catch_topo_prev_vertex_edge(None, topo, index)
 }
 
 // ufbx.c:33304-33306 `ufbx_get_weighted_face_normal`
-pub(crate) unsafe fn get_weighted_face_normal(positions: *const VertexVec3, face: Face) -> Vec3 {
-    // SAFETY: `positions` is this fn's raw-pointer param, minted into a `Const`
-    // view for the catch impl.
-    unsafe {
-        catch_get_weighted_face_normal(None, View::<VertexVec3, Const>::from_ptr(positions), face)
-    }
+pub(crate) fn get_weighted_face_normal(positions: &View<VertexVec3, Const>, face: Face) -> Vec3 {
+    catch_get_weighted_face_normal(None, positions, face)
 }
 
 #[cfg(test)]
@@ -7190,6 +6104,7 @@ mod tests {
     };
     use crate::native::buf::push_size;
     use crate::native::parse::MeshImp;
+    use crate::native::view::{opt_run, opt_view};
     use crate::prelude::Ref;
     use core::ffi::c_void;
     use core::mem::size_of;
@@ -7216,7 +6131,16 @@ mod tests {
         // SAFETY: the initialized leaves above are exactly those reached by an
         // empty property table, and `owned` is the live name run.
         let owned_result = unsafe {
-            evaluate_prop_flags_len(anim_ptr, element_ptr, owned.as_ptr(), owned.len(), 0.0, 0)
+            evaluate_prop_flags_len(
+                View::<Anim, Const>::from_ptr(anim_ptr),
+                View::<Element, Const>::from_ptr(element_ptr),
+                EvalPropName::with_base(
+                    owned.as_ptr(),
+                    crate::prelude::slice_from_ptr(owned.as_ptr(), owned.len()),
+                ),
+                0.0,
+                0,
+            )
         };
         assert_eq!(owned_result.name.data, owned.as_ptr());
         assert_eq!(owned_result.name.length, owned.len());
@@ -7229,22 +6153,50 @@ mod tests {
 
         // SAFETY: zero bytes are read from either empty-name base; the object
         // leaves are the same initialized miss/inert-path fields as above.
-        let null_result =
-            unsafe { evaluate_prop_len(anim_ptr, element_ptr, core::ptr::null(), 0, 0.0) };
+        let null_result = unsafe {
+            evaluate_prop_len(
+                View::<Anim, Const>::from_ptr(anim_ptr),
+                View::<Element, Const>::from_ptr(element_ptr),
+                EvalPropName::with_base(
+                    core::ptr::null(),
+                    crate::prelude::slice_from_ptr(core::ptr::null(), 0),
+                ),
+                0.0,
+            )
+        };
         assert!(null_result.name.data.is_null());
         assert_eq!(null_result.name.length, 0);
-        let null_flags_result =
-            unsafe { evaluate_prop_flags_len(anim_ptr, element_ptr, core::ptr::null(), 0, 0.0, 0) };
+        let null_flags_result = unsafe {
+            evaluate_prop_flags_len(
+                View::<Anim, Const>::from_ptr(anim_ptr),
+                View::<Element, Const>::from_ptr(element_ptr),
+                EvalPropName::with_base(
+                    core::ptr::null(),
+                    crate::prelude::slice_from_ptr(core::ptr::null(), 0),
+                ),
+                0.0,
+                0,
+            )
+        };
         assert!(null_flags_result.name.data.is_null());
         assert_eq!(null_flags_result.name.length, 0);
 
         let nonnull_empty = [0u8; 1];
-        let nonnull_result =
-            unsafe { evaluate_prop_len(anim_ptr, element_ptr, nonnull_empty.as_ptr(), 0, 0.0) };
+        let nonnull_result = unsafe {
+            evaluate_prop_len(
+                View::<Anim, Const>::from_ptr(anim_ptr),
+                View::<Element, Const>::from_ptr(element_ptr),
+                EvalPropName::with_base(
+                    nonnull_empty.as_ptr(),
+                    crate::prelude::slice_from_ptr(nonnull_empty.as_ptr(), 0),
+                ),
+                0.0,
+            )
+        };
         assert_eq!(nonnull_result.name.data, nonnull_empty.as_ptr());
         assert_eq!(nonnull_result.name.length, 0);
 
-        let safe_nonnull_result = evaluate_prop_len_view(
+        let safe_nonnull_result = evaluate_prop_len(
             unsafe { View::<Anim, Const>::from_ptr(anim_ptr) },
             unsafe { View::<Element, Const>::from_ptr(element_ptr) },
             EvalPropName::from_slice(&nonnull_empty[..0]),
@@ -7257,12 +6209,25 @@ mod tests {
         let element_view = unsafe { View::<Element, Const>::from_ptr(element_ptr) };
         // SAFETY: the local byte is a live NUL-terminated name. The NUL-form
         // adapter measures zero bytes and preserves the supplied non-null base.
-        let nul_result =
-            unsafe { evaluate_prop(anim_view, element_view, nonnull_empty.as_ptr(), 0.0) };
+        let nul_result = unsafe {
+            evaluate_prop(
+                anim_view,
+                element_view,
+                CStr::from_ptr(nonnull_empty.as_ptr().cast()),
+                0.0,
+            )
+        };
         assert_eq!(nul_result.name.data, nonnull_empty.as_ptr());
         assert_eq!(nul_result.name.length, 0);
-        let nul_flags_result =
-            unsafe { evaluate_prop_flags(anim_ptr, element_ptr, nonnull_empty.as_ptr(), 0.0, 0) };
+        let nul_flags_result = unsafe {
+            evaluate_prop_flags(
+                anim_view,
+                element_view,
+                CStr::from_ptr(nonnull_empty.as_ptr().cast()),
+                0.0,
+                0,
+            )
+        };
         assert_eq!(nul_flags_result.name.data, nonnull_empty.as_ptr());
         assert_eq!(nul_flags_result.name.length, 0);
     }
@@ -7324,19 +6289,19 @@ mod tests {
         let topo = Run::<TopoEdge, Const>::from_slice(&topo);
 
         let mut panic = Panic::default();
-        let next = catch_topo_next_vertex_edge_run(Some(&mut panic), topo, 0);
+        let next = catch_topo_next_vertex_edge(Some(&mut panic), topo, 0);
         assert_eq!(next, NO_INDEX);
         assert!(panic.did_panic);
         assert_eq!(panic.message(), "Corrupted topology structure");
 
         let mut panic = Panic::default();
-        let prev = catch_topo_prev_vertex_edge_run(Some(&mut panic), topo, 0);
+        let prev = catch_topo_prev_vertex_edge(Some(&mut panic), topo, 0);
         assert_eq!(prev, NO_INDEX);
         assert!(panic.did_panic);
         assert_eq!(panic.message(), "Corrupted topology structure");
 
         let mut panic = Panic::default();
-        let next = catch_topo_next_vertex_edge_run(Some(&mut panic), topo, 2);
+        let next = catch_topo_next_vertex_edge(Some(&mut panic), topo, 2);
         assert_eq!(next, NO_INDEX);
         assert!(panic.did_panic);
         assert_eq!(panic.message(), "index (2) out of bounds (2)");
@@ -7344,14 +6309,14 @@ mod tests {
         let empty = Run::<TopoEdge, Const>::from_slice(&[]);
         let mut panic = Panic::default();
         assert_eq!(
-            catch_topo_next_vertex_edge_run(Some(&mut panic), empty, NO_INDEX),
+            catch_topo_next_vertex_edge(Some(&mut panic), empty, NO_INDEX),
             NO_INDEX
         );
         assert!(!panic.did_panic);
 
         let mut panic = Panic::default();
         assert_eq!(
-            catch_topo_prev_vertex_edge_run(Some(&mut panic), empty, NO_INDEX),
+            catch_topo_prev_vertex_edge(Some(&mut panic), empty, NO_INDEX),
             NO_INDEX
         );
         assert!(!panic.did_panic);
@@ -7591,8 +6556,7 @@ mod tests {
         unsafe {
             // C: `if (!scene) return NULL;`
             assert!(
-                find_element_len(scene_const_view(core::ptr::null()), ElementType::Node, b"a")
-                    .is_null()
+                find_element_len(opt_view(core::ptr::null()), ElementType::Node, b"a").is_null()
             );
 
             let names: [&[u8]; 4] = [b"alpha", b"beta", b"gamma", b"beta"];
@@ -7624,7 +6588,7 @@ mod tests {
             let mut scene: Scene = MaybeUninit::zeroed().assume_init();
             scene.elements_by_name = List::from_slice(&entries);
 
-            let scene_view = scene_const_view(&raw const scene);
+            let scene_view = opt_view(&raw const scene);
             let find = |t, n: &[u8]| find_element_len(scene_view, t, n);
             assert_eq!(find(ElementType::Node, b"alpha"), ptrs[0]);
             // Same name, different type: the type is part of the sort key.
@@ -7648,16 +6612,16 @@ mod tests {
 
             // String API wrappers: same results via `strlen`.
             assert_eq!(
-                find_element(&scene, ElementType::Node, b"alpha\0".as_ptr()),
+                find_element(scene_view, ElementType::Node, c"alpha"),
                 ptrs[0]
             );
-            assert_eq!(find_node(&scene, b"alpha\0".as_ptr()), ptrs[0] as *mut Node);
+            assert_eq!(find_node(scene_view, c"alpha"), ptrs[0] as *mut Node);
             assert_eq!(
-                find_anim_stack(&scene, b"beta\0".as_ptr()),
+                find_anim_stack(scene_view, c"beta"),
                 ptrs[3] as *mut AnimStack
             );
             assert_eq!(
-                find_material(scene_view, b"gamma\0".as_ptr()),
+                find_material(scene_view, c"gamma"),
                 ptrs[2] as *mut Material
             );
         }
@@ -7715,7 +6679,7 @@ mod tests {
             assert!(find(e1, b"Lcl Scaling").is_null());
 
             assert_eq!(
-                find_anim_prop(&layer, e0, b"Lcl Scaling\0".as_ptr()),
+                find_anim_prop(Some(layer_view), e0, c"Lcl Scaling"),
                 base as *mut AnimProp
             );
 
@@ -8131,16 +7095,12 @@ mod tests {
     fn test_evaluate_baked_vec3() {
         let none = BakedKeyFlags::NONE;
 
-        let empty = evaluate_baked_vec3_slice(&[], 0.0);
-        assert_eq!((empty.x, empty.y, empty.z), (0.0, 0.0, 0.0));
-        // The raw C list may spell the same empty run as null+zero.
-        let raw_empty: List<BakedVec3> = unsafe { core::mem::MaybeUninit::zeroed().assume_init() };
-        let empty = unsafe { evaluate_baked_vec3(raw_empty, 0.0) };
+        let empty = evaluate_baked_vec3(&[], 0.0);
         assert_eq!((empty.x, empty.y, empty.z), (0.0, 0.0, 0.0));
 
         // `begin == 0`: the query lands before the first key.
         let keys = [baked_vec3(1.0, 10.0, none), baked_vec3(2.0, 20.0, none)];
-        let eval = |t: f64| evaluate_baked_vec3_slice(&keys, t);
+        let eval = |t: f64| evaluate_baked_vec3(&keys, t);
         assert_eq!(eval(0.0).x, 10.0);
         // Past the last key the loop runs out and C indexes `count - 1`.
         assert_eq!(eval(3.0).x, 20.0);
@@ -8149,17 +7109,17 @@ mod tests {
 
         // Linear interpolation, and the two step overrides.
         let keys = [baked_vec3(0.0, 0.0, none), baked_vec3(1.0, 10.0, none)];
-        assert_eq!(evaluate_baked_vec3_slice(&keys, 0.25).x, 2.5);
+        assert_eq!(evaluate_baked_vec3(&keys, 0.25).x, 2.5);
         let keys = [
             baked_vec3(0.0, 0.0, BakedKeyFlags::STEP_LEFT),
             baked_vec3(1.0, 10.0, none),
         ];
-        assert_eq!(evaluate_baked_vec3_slice(&keys, 0.25).x, 0.0);
+        assert_eq!(evaluate_baked_vec3(&keys, 0.25).x, 0.0);
         let keys = [
             baked_vec3(0.0, 0.0, none),
             baked_vec3(1.0, 10.0, BakedKeyFlags::STEP_RIGHT),
         ];
-        assert_eq!(evaluate_baked_vec3_slice(&keys, 0.25).x, 10.0);
+        assert_eq!(evaluate_baked_vec3(&keys, 0.25).x, 10.0);
 
         // The `end - begin >= 8` binary-search prologue: 10 keys forces it,
         // and the linear scan must resume from the narrowed `begin`.
@@ -8167,7 +7127,7 @@ mod tests {
         for i in 0..10 {
             many.push(baked_vec3(i as f64, (i as Real) * 10.0, none));
         }
-        let eval = |t: f64| evaluate_baked_vec3_slice(&many, t);
+        let eval = |t: f64| evaluate_baked_vec3(&many, t);
         assert_eq!(eval(4.5).x, 45.0);
         assert_eq!(eval(0.5).x, 5.0);
         assert_eq!(eval(8.5).x, 85.0);
@@ -8197,9 +7157,9 @@ mod tests {
             baked_quat(2.0, 30.0, none),
         ];
         // vec3: the flag is missing, so `prev` stays at index 1.
-        assert_eq!(evaluate_baked_vec3_slice(&v, 1.0).x, 20.0);
+        assert_eq!(evaluate_baked_vec3(&v, 1.0).x, 20.0);
         // quat: unconditional `prev--`, so it reads index 0 instead.
-        assert_eq!(evaluate_baked_quat_slice(&q, 1.0).w, 10.0);
+        assert_eq!(evaluate_baked_quat(&q, 1.0).w, 10.0);
 
         // With `UFBX_BAKED_KEY_STEP_RIGHT` on the middle key both agree.
         let v = [
@@ -8212,28 +7172,24 @@ mod tests {
             baked_quat(1.0, 20.0, step_right),
             baked_quat(2.0, 30.0, none),
         ];
-        assert_eq!(evaluate_baked_vec3_slice(&v, 1.0).x, 10.0);
-        assert_eq!(evaluate_baked_quat_slice(&q, 1.0).w, 10.0);
+        assert_eq!(evaluate_baked_vec3(&v, 1.0).x, 10.0);
+        assert_eq!(evaluate_baked_quat(&q, 1.0).w, 10.0);
 
         // `prev > keys` guards both: a duplicate at index 0 with `begin == 1`
         // cannot decrement past the start.
         let q = [baked_quat(1.0, 10.0, none), baked_quat(2.0, 20.0, none)];
-        assert_eq!(evaluate_baked_quat_slice(&q, 1.0).w, 10.0);
+        assert_eq!(evaluate_baked_quat(&q, 1.0).w, 10.0);
     }
 
     #[test]
     fn test_evaluate_baked_quat_paths() {
         let none = BakedKeyFlags::NONE;
 
-        let empty = evaluate_baked_quat_slice(&[], 0.0);
-        assert_eq!((empty.x, empty.y, empty.z, empty.w), (0.0, 0.0, 0.0, 1.0));
-        // The raw C list may spell the same empty run as null+zero.
-        let raw_empty: List<BakedQuat> = unsafe { core::mem::MaybeUninit::zeroed().assume_init() };
-        let empty = unsafe { evaluate_baked_quat(raw_empty, 0.0) };
+        let empty = evaluate_baked_quat(&[], 0.0);
         assert_eq!((empty.x, empty.y, empty.z, empty.w), (0.0, 0.0, 0.0, 1.0));
 
         let keys = [baked_quat(1.0, 1.0, none), baked_quat(2.0, 1.0, none)];
-        let eval = |t: f64| evaluate_baked_quat_slice(&keys, t);
+        let eval = |t: f64| evaluate_baked_quat(&keys, t);
         // `begin == 0` and the past-the-end `count - 1` read.
         assert_eq!(eval(0.0).w, 1.0);
         assert_eq!(eval(3.0).w, 1.0);
@@ -8244,8 +7200,8 @@ mod tests {
         for i in 0..10 {
             many.push(baked_quat(i as f64, (i + 1) as Real, none));
         }
-        assert_eq!(evaluate_baked_quat_slice(&many, 8.0).w, 9.0);
-        assert_eq!(evaluate_baked_quat_slice(&many, 100.0).w, 10.0);
+        assert_eq!(evaluate_baked_quat(&many, 8.0).w, 9.0);
+        assert_eq!(evaluate_baked_quat(&many, 100.0).w, 10.0);
 
         // Interpolating arm: slerp between identity and a 90-degree Z rotation,
         // and `UFBX_BAKED_KEY_STEP_LEFT` / `_RIGHT` pinning `t` to 0 / 1.
@@ -8271,15 +7227,15 @@ mod tests {
 
         let keys = pair(none, none);
         assert!(quat_close(
-            evaluate_baked_quat_slice(&keys, 0.5),
+            evaluate_baked_quat(&keys, 0.5),
             quat_slerp(identity, rot90, 0.5)
         ));
 
         let keys = pair(BakedKeyFlags::STEP_LEFT, none);
-        assert!(quat_close(evaluate_baked_quat_slice(&keys, 0.5), identity));
+        assert!(quat_close(evaluate_baked_quat(&keys, 0.5), identity));
 
         let keys = pair(none, BakedKeyFlags::STEP_RIGHT);
-        assert!(quat_close(evaluate_baked_quat_slice(&keys, 0.5), rot90));
+        assert!(quat_close(evaluate_baked_quat(&keys, 0.5), rot90));
     }
 
     #[test]
@@ -8306,12 +7262,13 @@ mod tests {
             let mut untouched_derivatives = [sentinel; 2];
             assert_eq!(
                 evaluate_nurbs_basis(
-                    basis as *const NurbsBasis,
+                    opt_view(basis as *const NurbsBasis),
                     0.25,
-                    short_weights.as_mut_ptr(),
-                    short_weights.len(),
-                    untouched_derivatives.as_mut_ptr(),
-                    untouched_derivatives.len(),
+                    opt_run(short_weights.as_mut_ptr(), short_weights.len()),
+                    opt_run(
+                        untouched_derivatives.as_mut_ptr(),
+                        untouched_derivatives.len()
+                    ),
                 ),
                 0
             );
@@ -8320,12 +7277,13 @@ mod tests {
 
             assert_eq!(
                 evaluate_nurbs_basis(
-                    basis as *const NurbsBasis,
+                    opt_view(basis as *const NurbsBasis),
                     0.25,
-                    core::ptr::null_mut(),
-                    2,
-                    untouched_derivatives.as_mut_ptr(),
-                    untouched_derivatives.len(),
+                    opt_run(core::ptr::null_mut(), 2),
+                    opt_run(
+                        untouched_derivatives.as_mut_ptr(),
+                        untouched_derivatives.len()
+                    ),
                 ),
                 0
             );
@@ -8336,12 +7294,10 @@ mod tests {
             let mut weights = [sentinel; 3];
             assert_eq!(
                 evaluate_nurbs_basis(
-                    basis as *const NurbsBasis,
+                    opt_view(basis as *const NurbsBasis),
                     0.25,
-                    weights.as_mut_ptr(),
-                    weights.len(),
-                    core::ptr::NonNull::<Real>::dangling().as_ptr(),
-                    0,
+                    opt_run(weights.as_mut_ptr(), weights.len()),
+                    opt_run(core::ptr::NonNull::<Real>::dangling().as_ptr(), 0),
                 ),
                 0
             );
@@ -8353,12 +7309,10 @@ mod tests {
             let shared_ptr = shared.as_mut_ptr();
             assert_eq!(
                 evaluate_nurbs_basis(
-                    basis as *const NurbsBasis,
+                    opt_view(basis as *const NurbsBasis),
                     0.25,
-                    shared_ptr,
-                    shared.len(),
-                    shared_ptr,
-                    shared.len(),
+                    opt_run(shared_ptr, shared.len()),
+                    opt_run(shared_ptr, shared.len()),
                 ),
                 0
             );
@@ -8549,12 +7503,7 @@ mod tests {
         let s = find_shader_prop_len::<Const>(None, b"Diffuse");
         assert_eq!(s.length, 0);
         assert_eq!(s.data, EMPTY_STRING.0.data);
-        // SAFETY: null shader (handled) and a NUL-terminated literal name — the
-        // C-string flavor's contract.
-        assert_eq!(
-            unsafe { find_shader_prop(core::ptr::null(), b"Diffuse\0".as_ptr()) }.length,
-            0
-        );
+        assert_eq!(find_shader_prop(None, c"Diffuse").length, 0);
     }
 
     // The `#else` (feature-disabled) arms are the only bodies these two entry
@@ -8652,8 +7601,8 @@ mod tests {
             assert_eq!(get_blend_shape_offset_index(Some(view), 2), NO_INDEX);
             assert_eq!(get_blend_shape_offset_index(Some(view), 8), NO_INDEX);
 
-            assert_eq!(get_blend_shape_vertex_offset_view(Some(view), 3).y, 2.0);
-            let zero = get_blend_shape_vertex_offset_view(Some(view), 2);
+            assert_eq!(get_blend_shape_vertex_offset(Some(view), 3).y, 2.0);
+            let zero = get_blend_shape_vertex_offset(Some(view), 2);
             assert_eq!((zero.x, zero.y, zero.z), (0.0, 0.0, 0.0));
         }
     }
@@ -8674,25 +7623,45 @@ mod tests {
             let shape = write_blend_shape(&mut storage, &vertex_indices, &offsets, &weights);
 
             let mut verts: [Vec3; 5] = [vec3(0.0, 0.0, 0.0); 5];
-            add_blend_shape_vertex_offsets(shape, verts.as_mut_ptr(), verts.len(), 2.0);
+            add_blend_shape_vertex_offsets(
+                opt_view(shape),
+                opt_run(verts.as_mut_ptr(), verts.len()),
+                2.0,
+            );
             assert_eq!((verts[1].x, verts[1].y, verts[1].z), (1.0, 0.0, 0.0));
             assert_eq!((verts[3].x, verts[3].y, verts[3].z), (0.0, 4.0, 0.0));
             // Vertex 7 is out of the destination range and is dropped.
             assert_eq!((verts[0].x, verts[2].y, verts[4].z), (0.0, 0.0, 0.0));
 
             // `weight == 0.0` and a null destination both return early.
-            add_blend_shape_vertex_offsets(shape, verts.as_mut_ptr(), verts.len(), 0.0);
+            add_blend_shape_vertex_offsets(
+                opt_view(shape),
+                opt_run(verts.as_mut_ptr(), verts.len()),
+                0.0,
+            );
             assert_eq!((verts[1].x, verts[3].y), (1.0, 4.0));
-            add_blend_shape_vertex_offsets(shape, core::ptr::null_mut(), verts.len(), 2.0);
+            add_blend_shape_vertex_offsets(
+                opt_view(shape),
+                opt_run(core::ptr::null_mut(), verts.len()),
+                2.0,
+            );
 
             // Both early-return paths precede every shape read/mint.
-            add_blend_shape_vertex_offsets(core::ptr::null(), verts.as_mut_ptr(), verts.len(), 0.0);
-            add_blend_shape_vertex_offsets(core::ptr::null(), core::ptr::null_mut(), 3, 2.0);
+            add_blend_shape_vertex_offsets(
+                opt_view(core::ptr::null()),
+                opt_run(verts.as_mut_ptr(), verts.len()),
+                0.0,
+            );
+            add_blend_shape_vertex_offsets(
+                opt_view(core::ptr::null()),
+                opt_run(core::ptr::null_mut(), 3),
+                2.0,
+            );
 
             // A non-null zero-length destination is not the C NULL sentinel:
             // the shape is still read, but every sparse index is out of range.
             let mut empty: [Vec3; 0] = [];
-            add_blend_shape_vertex_offsets(shape, empty.as_mut_ptr(), 0, 2.0);
+            add_blend_shape_vertex_offsets(opt_view(shape), opt_run(empty.as_mut_ptr(), 0), 2.0);
 
             // Raw C callers may use the shape's own offset storage as output.
             // Each offset is copied before its destination fields are updated.
@@ -8708,7 +7677,11 @@ mod tests {
             (&raw mut (*overlap_shape).position_offsets.data).write(overlap_ptr);
             (&raw mut (*overlap_shape).position_offsets.count).write(overlap_offsets.len());
             (&raw mut (*overlap_shape).offset_weights).write(List::from_slice(&[]));
-            add_blend_shape_vertex_offsets(overlap_shape, overlap_ptr, overlap_offsets.len(), 1.0);
+            add_blend_shape_vertex_offsets(
+                opt_view(overlap_shape),
+                opt_run(overlap_ptr, overlap_offsets.len()),
+                1.0,
+            );
             assert_eq!(
                 (
                     overlap_offsets[0].x,
@@ -8761,7 +7734,11 @@ mod tests {
             (&raw mut (*blend).channels.count).write(channel_refs.len());
 
             let mut vertices = [vec3(10.0, 20.0, 30.0); 4];
-            add_blend_vertex_offsets(blend, vertices.as_mut_ptr(), vertices.len(), 2.0);
+            add_blend_vertex_offsets(
+                opt_view(blend),
+                opt_run(vertices.as_mut_ptr(), vertices.len()),
+                2.0,
+            );
             assert_eq!(
                 (vertices[0].x, vertices[0].y, vertices[0].z),
                 (10.5, 21.0, 31.5)
@@ -8774,9 +7751,17 @@ mod tests {
 
             // Blend traversal owns no output early return. Nested shape calls
             // receive `None`, or receive zero weight, and perform the no-op.
-            add_blend_vertex_offsets(blend, core::ptr::null_mut(), vertices.len(), 2.0);
+            add_blend_vertex_offsets(
+                opt_view(blend),
+                opt_run(core::ptr::null_mut(), vertices.len()),
+                2.0,
+            );
             let before = vertices;
-            add_blend_vertex_offsets(blend, vertices.as_mut_ptr(), vertices.len(), 0.0);
+            add_blend_vertex_offsets(
+                opt_view(blend),
+                opt_run(vertices.as_mut_ptr(), vertices.len()),
+                0.0,
+            );
             for (actual, expected) in vertices.iter().zip(before) {
                 assert_eq!(
                     (actual.x, actual.y, actual.z),

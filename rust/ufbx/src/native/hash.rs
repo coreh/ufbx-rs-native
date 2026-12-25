@@ -4,7 +4,7 @@
 //! `ufbxi_map_cmp_*` comparators). The hash functions are kept first in this
 //! module; the hash map follows below them.
 #![allow(dead_code, unused_macros, unused_imports)]
-use crate::native::view::View;
+use crate::native::view::{view_project_mut, View};
 use core::ffi::c_void;
 use core::mem::size_of;
 
@@ -479,6 +479,77 @@ impl MapView {
     }
 }
 
+/// The item type of a [`TypedMap`], with the comparator C gives `ufbxi_map_init()`.
+pub(crate) trait MapItem: Copy {
+    /// What `ufbxi_map_find()` takes for this map.
+    type Key;
+    /// C: `cmp_fn(NULL, key, item)`, where C's items start with their key.
+    fn cmp(key: &Self::Key, item: &Self) -> i32;
+}
+
+/// `const char*` items, compared by address: the strings are interned.
+impl MapItem for *const u8 {
+    type Key = *const u8;
+    #[inline(always)]
+    fn cmp(key: &Self::Key, item: &Self) -> i32 {
+        map_cmp_const_char_ptr(*key, *item)
+    }
+}
+
+/// The `ufbxi_cmp_fn` of a [`TypedMap`].
+unsafe extern "C" fn map_cmp_item<T: MapItem>(
+    user: *mut c_void,
+    va: *const c_void,
+    vb: *const c_void,
+) -> i32 {
+    let _ = user; // (void)user
+                  // SAFETY: a `TypedMap` is searched with `T::Key` keys only (`KeyedMap`), and
+                  // its items are written before they are searched.
+    unsafe { T::cmp(&*(va as *const T::Key), &*(vb as *const T)) }
+}
+
+/// A [`Map`] that is only ever initialized for, and only ever holds, `T` items: the
+/// type C names in the comment next to the field.
+#[repr(transparent)]
+pub(crate) struct TypedMap<T> {
+    map: Map,
+    _marker: core::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: MapItem> View<TypedMap<T>> {
+    /// C: `ufbxi_map_init(map, ator, &ufbxi_map_cmp_*, NULL)`
+    ///
+    /// # Safety
+    /// As for [`map_init`], whose comparator needs no user pointer here.
+    #[inline(always)]
+    pub(crate) unsafe fn init(&self, ator: &AllocatorView) {
+        // SAFETY: forwarded from this fn's contract; the comparator ignores `user`.
+        unsafe {
+            map_init(
+                self.map_view(),
+                ator,
+                map_cmp_item::<T>,
+                core::ptr::null_mut(),
+            )
+        }
+    }
+    /// The untyped map, for `map_free()`.
+    #[inline(always)]
+    pub(crate) fn map_view(&self) -> &MapView {
+        view_project_mut!(self, map)
+    }
+    #[inline(always)]
+    pub(crate) fn size(&self) -> u32 {
+        self.map_view().size()
+    }
+    #[inline(always)]
+    pub(crate) fn keyed(&self) -> KeyedMap<'_, T, T::Key> {
+        // SAFETY: `init` is the only way to give the private map a comparator, and
+        // items are only added through the result of this fn.
+        unsafe { KeyedMap::new(self.map_view()) }
+    }
+}
+
 /// A [`MapView`] with its item type and key type attached: C's
 /// `ufbxi_map_find(&uc->some_map, type, hash, &key)` names both at every call.
 /// The owner states the pairing once, next to the field.
@@ -503,7 +574,7 @@ impl<'a, T: Copy, K> KeyedMap<'a, T, K> {
     /// a `String` in it describes. An item that has been written must be a valid
     /// `T`.
     #[inline(always)]
-    pub(crate) unsafe fn new(map: &'a MapView) -> Self {
+    unsafe fn new(map: &'a MapView) -> Self {
         Self {
             map,
             _marker: core::marker::PhantomData,
@@ -1286,15 +1357,7 @@ pub(crate) unsafe fn map_insert<T>(map: &MapView, hash: u32, value: *const c_voi
 }
 
 // ufbx.c:4669-4676 `ufbxi_map_cmp_uint64`
-pub(crate) unsafe extern "C" fn map_cmp_uint64(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> i32 {
-    let _ = user; // (void)user
-                  // SAFETY: C-callback contract — the map compares `u64` keys, so `va`/`vb`
-                  // each address a live `u64`.
-    let (a, b) = unsafe { (*(va as *const u64), *(vb as *const u64)) };
+pub(crate) fn map_cmp_uint64(a: u64, b: u64) -> i32 {
     if a < b {
         return -1;
     }
@@ -1305,15 +1368,7 @@ pub(crate) unsafe extern "C" fn map_cmp_uint64(
 }
 
 // ufbx.c:4678-4685 `ufbxi_map_cmp_const_char_ptr`
-pub(crate) unsafe extern "C" fn map_cmp_const_char_ptr(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> i32 {
-    let _ = user; // (void)user
-                  // SAFETY: C-callback contract — the map compares `const char *` keys, so
-                  // `va`/`vb` each address a live `*const u8`.
-    let (a, b) = unsafe { (*(va as *const *const u8), *(vb as *const *const u8)) };
+pub(crate) fn map_cmp_const_char_ptr(a: *const u8, b: *const u8) -> i32 {
     if a < b {
         return -1;
     }
@@ -1324,15 +1379,7 @@ pub(crate) unsafe extern "C" fn map_cmp_const_char_ptr(
 }
 
 // ufbx.c:4687-4694 `ufbxi_map_cmp_uintptr`
-pub(crate) unsafe extern "C" fn map_cmp_uintptr(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> i32 {
-    let _ = user; // (void)user
-                  // SAFETY: C-callback contract — the map compares `uintptr_t` keys, so
-                  // `va`/`vb` each address a live `usize`.
-    let (a, b) = unsafe { (*(va as *const usize), *(vb as *const usize)) };
+pub(crate) fn map_cmp_uintptr(a: usize, b: usize) -> i32 {
     if a < b {
         return -1;
     }
@@ -1346,15 +1393,7 @@ pub(crate) unsafe extern "C" fn map_cmp_uintptr(
 // to `ufbxi_hash_ptr_id` — see the note there.)
 
 // ufbx.c:4701-4708 `ufbxi_map_cmp_ptr_id`
-pub(crate) unsafe extern "C" fn map_cmp_ptr_id(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> i32 {
-    let _ = user; // (void)user
-                  // SAFETY: C-callback contract — the map compares `ufbxi_ptr_id` keys, so
-                  // `va`/`vb` each address a live `PtrId`.
-    let (a, b) = unsafe { (*(va as *const PtrId), *(vb as *const PtrId)) };
+pub(crate) fn map_cmp_ptr_id(a: PtrId, b: PtrId) -> i32 {
     if a.id != b.id {
         return if a.id < b.id { -1 } else { 1 };
     }
@@ -1502,6 +1541,13 @@ mod tests {
         map
     }
 
+    impl MapItem for u64 {
+        type Key = u64;
+        fn cmp(key: &u64, item: &u64) -> i32 {
+            map_cmp_uint64(*key, *item)
+        }
+    }
+
     fn make_test_ator(err: &ErrorView) -> Allocator {
         let mut ator = MaybeUninit::<Allocator>::zeroed();
         unsafe {
@@ -1534,7 +1580,7 @@ mod tests {
             // `make_test_ator`, owned exclusively through `map_free()` below;
             // this satisfies both the view mint and `make_map` contracts.
             let ator_view = AllocatorView::from_ptr(&raw mut ator);
-            let mut map = make_map(ator_view, map_cmp_uint64);
+            let mut map = make_map(ator_view, map_cmp_item::<u64>);
             let map = MapView::from_mut(&mut map);
 
             for i in 0..1000u64 {
@@ -1577,7 +1623,7 @@ mod tests {
             // `make_test_ator`, owned exclusively through `map_free()` below;
             // this satisfies both the view mint and `make_map` contracts.
             let ator_view = AllocatorView::from_ptr(&raw mut ator);
-            let mut map = make_map(ator_view, map_cmp_uint64);
+            let mut map = make_map(ator_view, map_cmp_item::<u64>);
             let map = MapView::from_mut(&mut map);
 
             let v = 1u64;
@@ -1610,7 +1656,7 @@ mod tests {
                 // `make_test_ator`, owned exclusively through `map_free()`;
                 // this satisfies both the view mint and `make_map` contracts.
                 let ator_view = AllocatorView::from_ptr(&raw mut ator);
-                let mut map = make_map(ator_view, map_cmp_uint64);
+                let mut map = make_map(ator_view, map_cmp_item::<u64>);
                 let map = MapView::from_mut(&mut map);
 
                 for step in 0..n {
@@ -1659,7 +1705,7 @@ mod tests {
             // `make_test_ator`, owned exclusively through `map_free()` below;
             // this satisfies both the view mint and `make_map` contracts.
             let ator_view = AllocatorView::from_ptr(&raw mut ator);
-            let mut map = make_map(ator_view, map_cmp_uint64);
+            let mut map = make_map(ator_view, map_cmp_item::<u64>);
             let map = MapView::from_mut(&mut map);
             let v = 42u64;
             assert!(map_find::<u64>(map, hash64(v), &v as *const u64 as *const c_void).is_null());
@@ -1679,7 +1725,7 @@ mod tests {
             // `make_test_ator`, owned exclusively through `map_free()` below;
             // this satisfies both the view mint and `make_map` contracts.
             let ator_view = AllocatorView::from_ptr(&raw mut ator);
-            let mut map = make_map(ator_view, map_cmp_uint64);
+            let mut map = make_map(ator_view, map_cmp_item::<u64>);
             let map = MapView::from_mut(&mut map);
             assert!(map_grow::<u64>(map, 1000));
             assert!(map.capacity() as usize >= 1000);
@@ -1703,45 +1749,29 @@ mod tests {
 
     #[test]
     fn map_cmp_fns() {
-        unsafe {
-            let n = core::ptr::null_mut();
-            let a = 1u64;
-            let b = 2u64;
-            let ap = &a as *const u64 as *const c_void;
-            let bp = &b as *const u64 as *const c_void;
-            assert_eq!(map_cmp_uint64(n, ap, bp), -1);
-            assert_eq!(map_cmp_uint64(n, bp, ap), 1);
-            assert_eq!(map_cmp_uint64(n, ap, ap), 0);
+        assert_eq!(map_cmp_uint64(1, 2), -1);
+        assert_eq!(map_cmp_uint64(2, 1), 1);
+        assert_eq!(map_cmp_uint64(1, 1), 0);
 
-            let arr = [10u8, 20u8];
-            let p0: *const u8 = &arr[0];
-            let p1: *const u8 = &arr[1];
-            let pp0 = &p0 as *const *const u8 as *const c_void;
-            let pp1 = &p1 as *const *const u8 as *const c_void;
-            assert_eq!(map_cmp_const_char_ptr(n, pp0, pp1), -1);
-            assert_eq!(map_cmp_const_char_ptr(n, pp1, pp0), 1);
-            assert_eq!(map_cmp_const_char_ptr(n, pp0, pp0), 0);
+        let arr = [10u8, 20u8];
+        let p0: *const u8 = &raw const arr[0];
+        let p1: *const u8 = &raw const arr[1];
+        assert_eq!(map_cmp_const_char_ptr(p0, p1), -1);
+        assert_eq!(map_cmp_const_char_ptr(p1, p0), 1);
+        assert_eq!(map_cmp_const_char_ptr(p0, p0), 0);
 
-            let ua = 5usize;
-            let ub = 9usize;
-            let uap = &ua as *const usize as *const c_void;
-            let ubp = &ub as *const usize as *const c_void;
-            assert_eq!(map_cmp_uintptr(n, uap, ubp), -1);
-            assert_eq!(map_cmp_uintptr(n, ubp, uap), 1);
-            assert_eq!(map_cmp_uintptr(n, uap, uap), 0);
+        assert_eq!(map_cmp_uintptr(5, 9), -1);
+        assert_eq!(map_cmp_uintptr(9, 5), 1);
+        assert_eq!(map_cmp_uintptr(5, 5), 0);
 
-            // id is the primary key, ptr the secondary.
-            let x = PtrId { ptr: 2, id: 1 };
-            let y = PtrId { ptr: 1, id: 2 };
-            let z = PtrId { ptr: 9, id: 1 };
-            let xp = &x as *const PtrId as *const c_void;
-            let yp = &y as *const PtrId as *const c_void;
-            let zp = &z as *const PtrId as *const c_void;
-            assert_eq!(map_cmp_ptr_id(n, xp, yp), -1);
-            assert_eq!(map_cmp_ptr_id(n, yp, xp), 1);
-            assert_eq!(map_cmp_ptr_id(n, xp, zp), -1);
-            assert_eq!(map_cmp_ptr_id(n, zp, xp), 1);
-            assert_eq!(map_cmp_ptr_id(n, xp, xp), 0);
-        }
+        // id is the primary key, ptr the secondary.
+        let x = PtrId { ptr: 2, id: 1 };
+        let y = PtrId { ptr: 1, id: 2 };
+        let z = PtrId { ptr: 9, id: 1 };
+        assert_eq!(map_cmp_ptr_id(x, y), -1);
+        assert_eq!(map_cmp_ptr_id(y, x), 1);
+        assert_eq!(map_cmp_ptr_id(x, z), -1);
+        assert_eq!(map_cmp_ptr_id(z, x), 1);
+        assert_eq!(map_cmp_ptr_id(x, x), 0);
     }
 }

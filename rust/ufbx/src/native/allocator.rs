@@ -24,7 +24,7 @@ use crate::native::error::{
 use crate::native::platform::{
     is_aligned_mask, max_sz, ufbx_assert, ufbxi_maybe_null, MAXIMUM_ALIGNMENT,
 };
-use crate::native::view::{view_read, view_write, Const, Mode, View};
+use crate::native::view::{view_raw_mut, view_read, view_write, Const, Mode, Run, View};
 
 // -- Default global allocator (ufbx.c:370-386)
 //
@@ -698,6 +698,91 @@ pub(crate) unsafe fn grow_array<T>(
     // SAFETY: the caller's live pointer/capacity slots are exactly the
     // `p_ptr`/`p_cap` contract of `grow_array_size`.
     unsafe { grow_array_size(ator, size_of::<T>(), p_ptr as *mut c_void, p_cap, n) }
+}
+
+/// C's `T *arr; size_t arr_cap;` field pair, the scratch arrays that only
+/// `ufbxi_grow_array()` resizes. The pair, and the allocator it came from, stay
+/// private here, so `ufbxi_grow_array(ator, &arr, &arr_cap, n)` and
+/// `ufbxi_free(ator, T, arr, arr_cap)` need no contract of their own.
+#[repr(C)]
+pub(crate) struct GrowArray<T> {
+    data: *mut T,
+    cap: usize,
+    /// The allocator `data` belongs to, or null while `cap` is zero.
+    ator: *mut Allocator,
+}
+
+// SAFETY: `(null, 0)` is the empty array.
+unsafe impl<T> crate::native::zeroed::Zeroable for GrowArray<T> {}
+
+impl<T: 'static> View<GrowArray<T>> {
+    /// C: `arr_cap`
+    #[inline(always)]
+    pub(crate) fn cap(&self) -> usize {
+        view_read!(self, cap)
+    }
+
+    /// C: `arr`. Stale after a `grow()`, like the C pointer.
+    #[inline(always)]
+    pub(crate) fn as_mut_ptr(&self) -> *mut T {
+        view_read!(self, data)
+    }
+
+    /// C: `arr`, all `arr_cap` slots of it. As for any run, a slot must be written
+    /// before it is read, and the run is stale after a `grow()`.
+    #[inline(always)]
+    pub(crate) fn run(&self) -> Run<'_, T> {
+        if self.cap() == 0 {
+            return Run::empty();
+        }
+        // SAFETY: `grow` keeps `data` pointing at `cap` slots.
+        unsafe { Run::from_raw_parts(self.as_mut_ptr(), self.cap()) }
+    }
+
+    /// C: `ufbxi_grow_array(ator, &arr, &arr_cap, n)`
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow(&self, ator: &AllocatorView, n: usize) -> bool {
+        assert!(self.cap() == 0 || view_read!(self, ator) == ator.get());
+        view_write!(self, ator, ator.get());
+        let (p_ptr, p_cap) = (view_raw_mut!(self, data), view_raw_mut!(self, cap));
+        // SAFETY: the private pair is `(null, 0)` or a block of `ator`, checked above.
+        unsafe { grow_array::<T>(ator, p_ptr, p_cap, n) }
+    }
+
+    /// C: `ufbxi_free(ator, T, arr, arr_cap)`. Leaves the array empty.
+    #[inline(always)]
+    pub(crate) fn free(&self, ator: &AllocatorView) {
+        assert!(self.cap() == 0 || view_read!(self, ator) == ator.get());
+        let (data, cap) = (self.as_mut_ptr(), self.cap());
+        view_write!(self, data, core::ptr::null_mut());
+        view_write!(self, cap, 0usize);
+        // SAFETY: the pair was a block of `ator`, checked above, and is forgotten now.
+        unsafe { free::<T>(Some(ator), data, cap) };
+    }
+
+    /// C: `new_arr = ufbxi_alloc(ator, T, n)`, with the old block moved into the empty
+    /// `old` for a deferred `ufbxi_free()`. False if the allocation failed.
+    #[must_use]
+    pub(crate) fn alloc_new(&self, ator: &AllocatorView, n: usize, old: &Self) -> bool {
+        assert!(old.cap() == 0);
+        let data: *mut T = alloc::<T>(ator, n);
+        if data.is_null() {
+            return false;
+        }
+        self.swap(old);
+        view_write!(self, data, data);
+        view_write!(self, cap, n);
+        view_write!(self, ator, ator.get());
+        true
+    }
+
+    /// Exchange two arrays, like C's copies through a `swap_data`/`swap_cap` pair.
+    #[inline(always)]
+    pub(crate) fn swap(&self, other: &Self) {
+        // SAFETY: both views address live arrays, or the same one.
+        unsafe { core::ptr::swap(self.get(), other.get()) };
+    }
 }
 
 // ufbx.c:3813-3820 implementation-header magic values

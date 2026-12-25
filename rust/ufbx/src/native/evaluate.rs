@@ -54,26 +54,26 @@ use crate::generated::{
 use crate::generated::{BlendDeformer, CacheDeformer, Mesh, SkinDeformer};
 #[cfg(feature = "skinning-eval")]
 use crate::generated::{CacheChannel, CacheInterpretation, Matrix, TopoEdge};
-use crate::native::allocator::{
-    free, free_ator, init_ator, Allocator, AllocatorView, SCENE_IMP_MAGIC, ZERO_SIZE_BUFFER,
-};
 #[cfg(feature = "baking")]
-use crate::native::allocator::{grow_array, BAKED_ANIM_IMP_MAGIC};
+use crate::native::allocator::BAKED_ANIM_IMP_MAGIC;
+use crate::native::allocator::{
+    free_ator, init_ator, Allocator, AllocatorView, SCENE_IMP_MAGIC, ZERO_SIZE_BUFFER,
+};
 #[cfg(feature = "scene-eval")]
 use crate::native::api::ELEMENT_TYPE_SIZE;
 #[cfg(feature = "skinning-eval")]
 use crate::native::api::{
-    add_blend_vertex_offsets_run, catch_get_skin_vertex_matrix, compute_normals_run,
+    add_blend_vertex_offsets, catch_get_skin_vertex_matrix, compute_normals_run,
     generate_normal_mapping_run, sample_geometry_cache_vec3, transform_position, ZERO_VEC3,
 };
 use crate::native::api::{coordinate_axes_valid, default_open_file, open_file_ctx, EMPTY_STRING};
 use crate::native::api::{
     euler_to_quat, evaluate_anim_value_real_flags, evaluate_anim_value_vec3_flags,
-    evaluate_curve_flags, evaluate_prop_flags_len_view, evaluate_prop_len_view, init_ref,
-    quat_slerp, quat_to_euler, EvalPropName, IDENTITY_QUAT,
+    evaluate_curve_flags, evaluate_prop_flags_len, evaluate_prop_len, init_ref, quat_slerp,
+    quat_to_euler, EvalPropName, IDENTITY_QUAT,
 };
 #[cfg(feature = "baking")]
-use crate::native::api::{evaluate_baked_vec3_slice, evaluate_transform_flags, quat_fix_antipodal};
+use crate::native::api::{evaluate_baked_vec3, evaluate_transform_flags, quat_fix_antipodal};
 #[cfg(feature = "baking")]
 use crate::native::buf::buf_clear;
 use crate::native::buf::{buf_free, Buf, BufView};
@@ -86,13 +86,11 @@ use crate::native::error::{
     utf8_valid_length, Fail, EMPTY_CHAR,
 };
 use crate::native::float_parse::parse_double_init_flags;
-use crate::native::hash::{
-    map_cmp_const_char_ptr, map_cmp_ptr_id, map_cmp_uint64, map_cmp_uintptr, map_free, map_init,
-};
+use crate::native::hash::map_free;
 use crate::native::obj::{mtl_load, obj_free, obj_load};
 use crate::native::parse::{
     begin_parse, determine_format, finish_imp, get_name_key, get_name_key_c, load_maps,
-    load_strings, Context, FinishedImp, ImpHandle, Node, Refcount, SceneImp, SceneMetadataView,
+    load_strings, Context, FinishedImp, ImpHandle, Refcount, SceneImp, SceneMetadataView,
     SceneView, ELEMENT_TYPE_COUNT, MIN_FILE_FORMAT_LOOKAHEAD,
 };
 #[cfg(feature = "baking")]
@@ -100,10 +98,10 @@ use crate::native::parse::{find_prop, is_vec3_zero};
 #[cfg(feature = "skinning-eval")]
 use crate::native::platform::max_sz;
 use crate::native::platform::{
-    f64_to_i64, math, ufbx_assert, ufbxi_dev_assert, unstable_sort_run, PATH_SEPARATOR,
+    f64_to_i64, math, ufbx_assert, ufbxi_dev_assert, unstable_sort, PATH_SEPARATOR,
 };
 #[cfg(feature = "baking")]
-use crate::native::platform::{macro_stable_sort_run, ufbxi_unreachable};
+use crate::native::platform::{macro_stable_sort, ufbxi_unreachable};
 use crate::native::read::{
     init_file_paths, open_file, read_legacy_root, read_root, ref_ptr, supports_version,
     SYNTHETIC_ID_START,
@@ -118,7 +116,7 @@ use crate::native::string_pool as sp;
 #[cfg(feature = "baking")]
 use crate::native::string_pool::lerp3;
 use crate::native::string_pool::{
-    map_cmp_string, push_string_place_str, str_equal, str_less, string_pool_temp_free, STRINGS,
+    push_string_place_str, str_equal, str_less, string_pool_temp_free, STRINGS,
 };
 use crate::native::thread::{thread_pool_free, thread_pool_init, THREAD_GROUP_COUNT};
 use crate::native::view::Run;
@@ -336,7 +334,7 @@ pub(crate) fn evaluate_skinning(
             let blend_deformers = mesh.blend_deformers_view();
             for i_blend in 0..blend_deformers.count() {
                 let p_blend = blend_deformers.at(i_blend);
-                add_blend_vertex_offsets_run(p_blend, Some(result_vertices), 1.0);
+                add_blend_vertex_offsets(Some(p_blend), Some(result_vertices), 1.0);
             }
 
             // TODO: What should we do about multiple skins??
@@ -1062,19 +1060,19 @@ pub(crate) fn free_temp(uc: &Context) {
     // this teardown is its last use (mirrors C `ufbxi_free_temp`).
     unsafe {
         thread_pool_free(uc.thread_pool_view());
-        string_pool_temp_free(uc.string_pool_view());
     }
+    string_pool_temp_free(uc.string_pool_view());
 
     buf_free(uc.warnings_view().tmp_stack_view());
 
-    map_free(uc.prop_type_map_view());
-    map_free(uc.fbx_id_map_view());
-    map_free(uc.ptr_fbx_id_map_view());
-    map_free(uc.texture_file_map_view());
-    map_free(uc.anim_stack_map_view());
-    map_free(uc.fbx_attr_map_view());
-    map_free(uc.node_prop_set_view());
-    map_free(uc.dom_node_map_view());
+    map_free(uc.prop_type_map_view().map_view());
+    map_free(uc.fbx_id_map_view().map_view());
+    map_free(uc.ptr_fbx_id_map_view().map_view());
+    map_free(uc.texture_file_map_view().map_view());
+    map_free(uc.anim_stack_map_view().map_view());
+    map_free(uc.fbx_attr_map_view().map_view());
+    map_free(uc.node_prop_set_view().map_view());
+    map_free(uc.dom_node_map_view().map_view());
 
     buf_free(uc.tmp_view());
     buf_free(uc.tmp_parse_view());
@@ -1097,39 +1095,23 @@ pub(crate) fn free_temp(uc: &Context) {
     buf_free(uc.tmp_element_id_view());
     buf_free(uc.tmp_ascii_spans_view());
 
-    // SAFETY: each pointer/capacity pair is one array of this context, only ever grown
-    // through its temp allocator and unused from here on; that allocator goes last,
-    // after everything that was allocated from it.
-    unsafe {
-        free::<Node>(Some(uc.ator_tmp_view()), uc.top_nodes(), uc.top_nodes_cap());
-        free::<*mut c_void>(
-            Some(uc.ator_tmp_view()),
-            uc.element_extra_arr(),
-            uc.element_extra_cap(),
-        );
+    uc.top_nodes().free(uc.ator_tmp_view());
+    uc.element_extra_arr().free(uc.ator_tmp_view());
 
-        free::<u8>(
-            Some(uc.ator_tmp_view()),
-            uc.ascii_view().token_view().str_data(),
-            uc.ascii_view().token_view().str_cap(),
-        );
-        free::<u8>(
-            Some(uc.ator_tmp_view()),
-            uc.ascii_view().prev_token_view().str_data(),
-            uc.ascii_view().prev_token_view().str_cap(),
-        );
+    uc.ascii_view().token_view().str_().free(uc.ator_tmp_view());
+    uc.ascii_view()
+        .prev_token_view()
+        .str_()
+        .free(uc.ator_tmp_view());
 
-        free::<u8>(
-            Some(uc.ator_tmp_view()),
-            uc.read_buffer(),
-            uc.read_buffer_size(),
-        );
-        free::<u8>(Some(uc.ator_tmp_view()), uc.tmp_arr(), uc.tmp_arr_size());
-        free::<u8>(Some(uc.ator_tmp_view()), uc.swap_arr(), uc.swap_arr_size());
+    uc.read_buffer().free(uc.ator_tmp_view());
+    uc.tmp_arr().free(uc.ator_tmp_view());
+    uc.swap_arr().free(uc.ator_tmp_view());
 
-        obj_free(uc);
-        free_ator(uc.ator_tmp_view());
-    }
+    obj_free(uc);
+
+    // SAFETY: the allocator goes last, after everything it allocated.
+    unsafe { free_ator(uc.ator_tmp_view()) };
 }
 
 // ufbx.c:25552-25558 `ufbxi_free_result`
@@ -1251,12 +1233,7 @@ pub(crate) unsafe fn load(
     // it, its comparator reads no user data, and the empty buffer uses `ator_result`.
     unsafe {
         uc.string_pool_view().set_error(uc.error_mut_ptr());
-        map_init(
-            uc.string_pool_view().map_view(),
-            uc.ator_tmp_view(),
-            map_cmp_string,
-            ptr::null_mut(),
-        );
+        uc.string_pool_view().map_view().init(uc.ator_tmp_view());
         uc.string_pool_view()
             .buf_view()
             .set_ator(uc.ator_result_mut_ptr());
@@ -1270,54 +1247,14 @@ pub(crate) unsafe fn load(
     // and use its two initialized allocators, which are torn down only after them
     // (`free_temp`, `free_result`). The comparators read no user data.
     unsafe {
-        map_init(
-            uc.prop_type_map_view(),
-            uc.ator_tmp_view(),
-            map_cmp_const_char_ptr,
-            ptr::null_mut(),
-        );
-        map_init(
-            uc.fbx_id_map_view(),
-            uc.ator_tmp_view(),
-            map_cmp_uint64,
-            ptr::null_mut(),
-        );
-        map_init(
-            uc.ptr_fbx_id_map_view(),
-            uc.ator_tmp_view(),
-            map_cmp_ptr_id,
-            ptr::null_mut(),
-        );
-        map_init(
-            uc.texture_file_map_view(),
-            uc.ator_tmp_view(),
-            map_cmp_const_char_ptr,
-            ptr::null_mut(),
-        );
-        map_init(
-            uc.anim_stack_map_view(),
-            uc.ator_tmp_view(),
-            map_cmp_const_char_ptr,
-            ptr::null_mut(),
-        );
-        map_init(
-            uc.fbx_attr_map_view(),
-            uc.ator_tmp_view(),
-            map_cmp_uint64,
-            ptr::null_mut(),
-        );
-        map_init(
-            uc.node_prop_set_view(),
-            uc.ator_tmp_view(),
-            map_cmp_const_char_ptr,
-            ptr::null_mut(),
-        );
-        map_init(
-            uc.dom_node_map_view(),
-            uc.ator_tmp_view(),
-            map_cmp_uintptr,
-            ptr::null_mut(),
-        );
+        uc.prop_type_map_view().init(uc.ator_tmp_view());
+        uc.fbx_id_map_view().init(uc.ator_tmp_view());
+        uc.ptr_fbx_id_map_view().init(uc.ator_tmp_view());
+        uc.texture_file_map_view().init(uc.ator_tmp_view());
+        uc.anim_stack_map_view().init(uc.ator_tmp_view());
+        uc.fbx_attr_map_view().init(uc.ator_tmp_view());
+        uc.node_prop_set_view().init(uc.ator_tmp_view());
+        uc.dom_node_map_view().init(uc.ator_tmp_view());
 
         uc.tmp_view().set_ator(uc.ator_tmp_mut_ptr());
         uc.tmp_parse_view().set_ator(uc.ator_tmp_mut_ptr());
@@ -1364,12 +1301,6 @@ pub(crate) unsafe fn load(
             .set_ator(uc.ator_tmp_mut_ptr());
         uc.string_pool_view().set_warnings(uc.warnings_mut_ptr());
     }
-
-    // Set zero size `swap_arr` to a non-NULL buffer so we can tell the difference between empty
-    // array and an allocation failure.
-    // C: `uc->swap_arr = (char*)ufbxi_zero_size_buffer;` — the const cast is
-    // C-parity: the buffer is replaced by `ufbxi_grow_array` before any write.
-    uc.set_swap_arr(ZERO_SIZE_BUFFER.as_ptr() as *mut u8);
 
     // NOTE: Though `inflate_retain` leaks out of the scope we don't use it outside this function.
     // cppcheck-suppress autoVariables
@@ -1666,7 +1597,7 @@ fn combine_anim_layer_rec(
         && prop_name == sp::Lcl_Rotation.as_ptr()
         && !ctx.has_rotation_order
     {
-        let rp: Prop = evaluate_prop_len_view(
+        let rp: Prop = evaluate_prop_len(
             ctx.anim,
             ctx.element,
             EvalPropName::from_slice(&sp::RotationOrder[..sp::RotationOrder.len() - 1]),
@@ -1978,7 +1909,7 @@ fn evaluate_connected_prop_rec(
     };
     if terminal {
         let conn = conn.expect("terminal connection checked above");
-        let ep: Prop = evaluate_prop_flags_len_view(
+        let ep: Prop = evaluate_prop_flags_len(
             anim,
             conn.src_view(),
             EvalPropName::from_string(conn.src_prop_view()),
@@ -3830,7 +3761,7 @@ pub(crate) unsafe fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedI
             dst.set_internal_key(get_name_key(dst.prop_name_view().bytes()));
         }
 
-        unstable_sort_run(
+        unstable_sort(
             Run::from_list(anim.prop_overrides_view()),
             prop_override_prop_name_less,
         );
@@ -3878,7 +3809,7 @@ pub(crate) unsafe fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedI
             prev_name = over.prop_name();
         }
 
-        unstable_sort_run(
+        unstable_sort(
             Run::from_list(anim.prop_overrides_view()),
             prop_override_less,
         );
@@ -3909,7 +3840,7 @@ pub(crate) unsafe fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedI
             "anim->transform_overrides.data"
         );
         anim.transform_overrides_view().set_run(data.unwrap());
-        unstable_sort_run(
+        unstable_sort(
             Run::from_list(anim.transform_overrides_view()),
             transform_override_less,
         );
@@ -4064,8 +3995,7 @@ pub(crate) struct InnerBakeContext<'a> {
     pub nodes_to_bake: List<bool>,
 
     // C: `char *tmp_arr;` — the `ufbxi_macro_stable_sort` scratch.
-    pub tmp_arr: *mut u8,
-    pub tmp_arr_size: usize,
+    pub tmp_arr: crate::native::allocator::GrowArray<u8>,
 
     pub scene: Option<&'a View<Scene, Const>>,
     pub anim: Option<&'a View<Anim, Const>>,
@@ -4387,44 +4317,6 @@ impl<'a> BakeContext<'a> {
         view_project_mut!(self, opts)
     }
 
-    // `tmp_arr_size` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn tmp_arr_size_mut_ptr(&self) -> *mut usize {
-        view_raw_mut!(self, tmp_arr_size)
-    }
-
-    // `tmp_arr` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn tmp_arr_mut_ptr(&self) -> *mut *mut u8 {
-        view_raw_mut!(self, tmp_arr)
-    }
-
-    /// `tmp_arr` with its capacity, as scratch for the sorts.
-    #[inline(always)]
-    pub(crate) fn tmp_arr_run(&self) -> Run<'_, u8> {
-        // SAFETY: `grow_tmp_arr` keeps `tmp_arr` pointing at `tmp_arr_size`
-        // writable bytes, starting from `(null, 0)`. It is only regrown between
-        // uses of the scratch.
-        unsafe { Run::from_raw_parts(self.tmp_arr(), self.tmp_arr_size()) }
-    }
-
-    /// C: `ufbxi_grow_array(ator, &tmp_arr, &tmp_arr_size, n)` on this context's own slots.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn grow_tmp_arr(&self, n: usize) -> bool {
-        // SAFETY: `tmp_arr`/`tmp_arr_size` are the paired buffer/capacity slots of this
-        // context, only ever grown here through the one allocator named below
-        // (and freed through it), starting from `(null, 0)`.
-        unsafe {
-            grow_array::<u8>(
-                self.ator_tmp_view(),
-                self.tmp_arr_mut_ptr(),
-                self.tmp_arr_size_mut_ptr(),
-                n,
-            )
-        }
-    }
-
     // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn opts_mut_ptr(&self) -> *mut RawBakeOpts {
@@ -4556,16 +4448,10 @@ impl<'a> BakeContext<'a> {
         view_write!(self, ktime_offset, ktime_offset)
     }
 
-    // `tmp_arr_size` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn tmp_arr_size(&self) -> usize {
-        view_read!(self, tmp_arr_size)
-    }
-
     // `tmp_arr` — scalar value accessor.
     #[inline(always)]
-    pub(crate) fn tmp_arr(&self) -> *mut u8 {
-        view_read!(self, tmp_arr)
+    pub(crate) fn tmp_arr(&self) -> &View<crate::native::allocator::GrowArray<u8>> {
+        view_project_mut!(self, tmp_arr)
     }
 
     #[inline(always)]
@@ -4837,10 +4723,10 @@ pub(crate) fn sort_bake_times(bc: &BakeContext, times: Run<'_, BakeTime>) -> Res
     // allocation-parity invariant).
     ufbxi_check_err!(
         bc.error_view(),
-        bc.grow_tmp_arr(times.len().wrapping_mul(size_of::<BakeTime>())),
+        bc.tmp_arr().grow(bc.ator_tmp_view(), times.len().wrapping_mul(size_of::<BakeTime>())),
         "ufbxi_grow_array_size((&bc->ator_tmp), sizeof(**(&bc->tmp_arr)), (&bc->tmp_arr), (&bc->tmp_arr_size), (count * sizeof(ufbxi_bake_time)))"
     );
-    macro_stable_sort_run(32, times, bc.tmp_arr_run(), |a, b| {
+    macro_stable_sort(32, times, bc.tmp_arr().run(), |a, b| {
         cmp_bake_time(a.copied(), b.copied()) < 0
     });
     Ok(())
@@ -5814,7 +5700,7 @@ pub(crate) fn bake_node_imp(
         if (flags & TransformFlags::INCLUDE_TRANSLATION.raw()) != 0 {
             if let Some(scale_helper_t) = scale_helper_t {
                 let scale: Vec3 =
-                    evaluate_baked_vec3_slice(scale_helper_t.scale_keys().as_ref(), eval_time);
+                    evaluate_baked_vec3(scale_helper_t.scale_keys().as_ref(), eval_time);
                 transform.translation.x *= scale.x;
                 transform.translation.y *= scale.y;
                 transform.translation.z *= scale.z;
@@ -5844,7 +5730,7 @@ pub(crate) fn bake_node_imp(
         if (flags & TransformFlags::INCLUDE_SCALE.raw()) != 0 {
             if let Some(scale_helper_s) = scale_helper_s {
                 let scale: Vec3 =
-                    evaluate_baked_vec3_slice(scale_helper_s.scale_keys().as_ref(), eval_time);
+                    evaluate_baked_vec3(scale_helper_s.scale_keys().as_ref(), eval_time);
                 transform.scale.x *= scale.x;
                 transform.scale.y *= scale.y;
                 transform.scale.z *= scale.z;
@@ -6042,7 +5928,7 @@ pub(crate) fn bake_anim_prop(
     for i in 0..times.len() {
         let bake_time: BakeTime = times.at(i).value();
         let eval_time: f64 = bake_time_sample_time(bake_time);
-        let prop: Prop = evaluate_prop_flags_len_view(
+        let prop: Prop = evaluate_prop_flags_len(
             bc.anim_view(),
             element,
             EvalPropName::from_string(name),
@@ -6225,7 +6111,7 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
     ufbxi_check_err!(bc.error_view(), props.is_some(), "props");
     let props = props.unwrap();
 
-    unstable_sort_run(props, bake_prop_less);
+    unstable_sort(props, bake_prop_less);
 
     // Pre-bake layer weight times
     if !bc.opts_view().ignore_layer_weight_animation() {
@@ -6296,8 +6182,8 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
         "bc->bake.elements.data"
     );
 
-    unstable_sort_run(Run::from_list(bc.bake_view().nodes_view()), baked_node_less);
-    unstable_sort_run(
+    unstable_sort(Run::from_list(bc.bake_view().nodes_view()), baked_node_less);
+    unstable_sort(
         Run::from_list(bc.bake_view().elements_view()),
         baked_element_less,
     );

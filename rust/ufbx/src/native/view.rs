@@ -574,6 +574,17 @@ impl<'a, T, M: Mode> Run<'a, T, M> {
     }
 }
 
+impl<'a, M: Mode> Run<'a, u8, M> {
+    /// C: passing the run on as `const char*` and a length. As for a `ufbx_string`
+    /// made from it, the bytes are written and stay unchanged while the slice is used.
+    #[inline(always)]
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        // SAFETY: the run vouches for `count` readable slots, written before they are
+        // read.
+        unsafe { crate::prelude::slice_from_ptr(self.as_ptr(), self.count) }
+    }
+}
+
 #[cfg_attr(not(feature = "baking"), allow(dead_code))]
 impl<'a, T> Run<'a, T, Mut> {
     /// The slots of an uninitialized local array (C: `T arr[N];`), which are
@@ -775,4 +786,24 @@ impl<T, const N: usize> View<[T; N]> {
         // SAFETY: the view vouches for all `N` contiguous elements.
         unsafe { Run::from_raw_parts(self.get() as *mut T, N) }
     }
+}
+/// C's nullable `const T *` argument: NULL becomes `None`.
+///
+/// # Safety
+/// `ptr` is null, or satisfies [`View::<T, Const>::from_ptr`] for `'a`.
+#[inline(always)]
+pub(crate) unsafe fn opt_view<'a, T>(ptr: *const T) -> Option<&'a View<T, Const>> {
+    // SAFETY: non-null (checked), otherwise this fn's own contract.
+    (!ptr.is_null()).then(|| unsafe { View::<T, Const>::from_ptr(ptr) })
+}
+
+/// C's nullable `T *ptr, size_t count` output argument: NULL becomes `None`,
+/// distinct from a non-null empty run.
+///
+/// # Safety
+/// `ptr` is null, or satisfies [`Run::from_raw_parts`] for `'a`.
+#[inline(always)]
+pub(crate) unsafe fn opt_run<'a, T>(ptr: *mut T, count: usize) -> Option<Run<'a, T>> {
+    // SAFETY: non-null (checked), otherwise this fn's own contract.
+    (!ptr.is_null()).then(|| unsafe { Run::from_raw_parts(ptr, count) })
 }

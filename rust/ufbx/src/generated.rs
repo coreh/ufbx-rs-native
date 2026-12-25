@@ -4770,9 +4770,12 @@ pub fn get_prop_element<'a>(
     prop: &Prop,
     type_: ElementType,
 ) -> Option<&'a Element> {
-    let result = crate::native::api::get_prop_element_view(
-        crate::native::view::View::<Element, crate::native::view::Const>::from_ref(element),
-        crate::native::view::View::<Prop, crate::native::view::Const>::from_ref(prop),
+    let result = crate::native::api::get_prop_element(
+        Some(crate::native::view::View::<
+            Element,
+            crate::native::view::Const,
+        >::from_ref(element)),
+        Some(crate::native::view::View::<Prop, crate::native::view::Const>::from_ref(prop)),
         type_,
     );
     if result.is_null() {
@@ -5061,7 +5064,7 @@ pub fn evaluate_prop<'a, 'b>(
 where
     'a: 'b,
 {
-    let result = crate::native::api::evaluate_prop_len_view(
+    let result = crate::native::api::evaluate_prop_len(
         crate::native::view::View::<Anim, crate::native::view::Const>::from_ref(anim),
         crate::native::view::View::<Element, crate::native::view::Const>::from_ref(element),
         crate::native::api::EvalPropName::from_slice(name.as_bytes()),
@@ -5080,7 +5083,7 @@ pub fn evaluate_prop_flags<'a, 'b>(
 where
     'a: 'b,
 {
-    let result = crate::native::api::evaluate_prop_flags_len_view(
+    let result = crate::native::api::evaluate_prop_flags_len(
         crate::native::view::View::<Anim, crate::native::view::Const>::from_ref(anim),
         crate::native::view::View::<Element, crate::native::view::Const>::from_ref(element),
         crate::native::api::EvalPropName::from_slice(name.as_bytes()),
@@ -5286,16 +5289,16 @@ pub fn find_baked_element<'a>(bake: &'a BakedAnim, element: &Element) -> Option<
 }
 
 pub fn evaluate_baked_vec3(keyframes: &[BakedVec3], time: f64) -> Vec3 {
-    crate::native::api::evaluate_baked_vec3_slice(keyframes, time)
+    crate::native::api::evaluate_baked_vec3(keyframes, time)
 }
 
 pub fn evaluate_baked_quat(keyframes: &[BakedQuat], time: f64) -> Quat {
-    crate::native::api::evaluate_baked_quat_slice(keyframes, time)
+    crate::native::api::evaluate_baked_quat(keyframes, time)
 }
 
 #[allow(clippy::needless_lifetimes)]
 pub fn get_bone_pose<'a>(pose: &'a Pose, node: &Node) -> Option<&'a BonePose> {
-    let result = crate::native::api::get_bone_pose_entry(
+    let result = crate::native::api::get_bone_pose(
         Some(crate::native::view::View::<Pose, crate::native::view::Const>::from_ref(pose)),
         Some(crate::native::view::View::<Node, crate::native::view::Const>::from_ref(node)),
     );
@@ -5306,7 +5309,7 @@ pub fn get_bone_pose<'a>(pose: &'a Pose, node: &Node) -> Option<&'a BonePose> {
 pub fn find_prop_texture<'a>(material: &'a Material, name: &str) -> Option<&'a Texture> {
     let material =
         crate::native::view::View::<Material, crate::native::view::Const>::from_ref(material);
-    let result = crate::native::api::find_prop_texture_entry(Some(material), name.as_bytes());
+    let result = crate::native::api::find_prop_texture_len(Some(material), name.as_bytes());
     result.map(|entry| unsafe { &*entry.texture_view().as_ptr() })
 }
 
@@ -5492,26 +5495,32 @@ pub fn get_blend_shape_offset_index(shape: &BlendShape, vertex: usize) -> u32 {
 pub fn get_blend_shape_vertex_offset(shape: &BlendShape, vertex: usize) -> Vec3 {
     let shape =
         crate::native::view::View::<BlendShape, crate::native::view::Const>::from_ref(shape);
-    crate::native::api::get_blend_shape_vertex_offset_view(Some(shape), vertex)
+    crate::native::api::get_blend_shape_vertex_offset(Some(shape), vertex)
 }
 
 pub fn get_blend_vertex_offset(blend: &BlendDeformer, vertex: usize) -> Vec3 {
     let blend =
         crate::native::view::View::<BlendDeformer, crate::native::view::Const>::from_ref(blend);
-    crate::native::api::get_blend_vertex_offset_view(Some(blend), vertex)
+    crate::native::api::get_blend_vertex_offset(Some(blend), vertex)
 }
 
 pub fn add_blend_shape_vertex_offsets(shape: &BlendShape, vertices: &mut [Vec3], weight: Real) {
-    crate::native::api::add_blend_shape_vertex_offsets_run(
-        crate::native::view::View::<BlendShape, crate::native::view::Const>::from_ref(shape),
+    crate::native::api::add_blend_shape_vertex_offsets(
+        Some(crate::native::view::View::<
+            BlendShape,
+            crate::native::view::Const,
+        >::from_ref(shape)),
         Some(crate::native::view::Run::from_mut_slice(vertices)),
         weight,
     )
 }
 
 pub fn add_blend_vertex_offsets(blend: &BlendDeformer, vertices: &mut [Vec3], weight: Real) {
-    crate::native::api::add_blend_vertex_offsets_run(
-        crate::native::view::View::<BlendDeformer, crate::native::view::Const>::from_ref(blend),
+    crate::native::api::add_blend_vertex_offsets(
+        Some(crate::native::view::View::<
+            BlendDeformer,
+            crate::native::view::Const,
+        >::from_ref(blend)),
         Some(crate::native::view::Run::from_mut_slice(vertices)),
         weight,
     )
@@ -5523,16 +5532,19 @@ pub fn evaluate_nurbs_basis(
     weights: &mut [Real],
     derivatives: &mut [Real],
 ) -> usize {
-    crate::native::api::evaluate_nurbs_basis_view(
-        crate::native::view::View::<NurbsBasis, crate::native::view::Const>::from_ref(basis),
+    crate::native::api::evaluate_nurbs_basis(
+        Some(crate::native::view::View::<
+            NurbsBasis,
+            crate::native::view::Const,
+        >::from_ref(basis)),
         u,
-        weights,
-        derivatives,
+        Some(crate::native::view::Run::from_mut_slice(weights)),
+        Some(crate::native::view::Run::from_mut_slice(derivatives)),
     )
 }
 
 pub fn evaluate_nurbs_curve(curve: &NurbsCurve, u: Real) -> CurvePoint {
-    crate::native::api::evaluate_nurbs_curve_view(
+    crate::native::api::evaluate_nurbs_curve(
         Some(crate::native::view::View::<
             NurbsCurve,
             crate::native::view::Const,
@@ -5542,7 +5554,7 @@ pub fn evaluate_nurbs_curve(curve: &NurbsCurve, u: Real) -> CurvePoint {
 }
 
 pub fn evaluate_nurbs_surface(surface: &NurbsSurface, u: Real, v: Real) -> SurfacePoint {
-    crate::native::api::evaluate_nurbs_surface_view(
+    crate::native::api::evaluate_nurbs_surface(
         Some(crate::native::view::View::<
             NurbsSurface,
             crate::native::view::Const,
@@ -5599,23 +5611,20 @@ pub fn tessellate_nurbs_surface(
 }
 
 pub fn find_face_index(mesh: &mut Mesh, index: usize) -> u32 {
-    crate::native::api::find_face_index_view(
-        crate::native::view::View::<Mesh, crate::native::view::Const>::from_ref(mesh),
+    crate::native::api::find_face_index(
+        Some(crate::native::view::View::<Mesh, crate::native::view::Const>::from_ref(mesh)),
         index,
     )
 }
 
 pub fn triangulate_face(indices: &mut [u32], mesh: &Mesh, face: Face) -> u32 {
     let mut panic: Panic = Default::default();
-    let result = unsafe {
-        crate::native::api::catch_triangulate_face(
-            Some(&mut panic),
-            indices.as_mut_ptr(),
-            indices.len(),
-            crate::native::view::View::<Mesh, crate::native::view::Const>::from_ref(mesh),
-            face,
-        )
-    };
+    let result = crate::native::api::catch_triangulate_face(
+        Some(&mut panic),
+        crate::native::view::Run::from_mut_slice(indices),
+        crate::native::view::View::<Mesh, crate::native::view::Const>::from_ref(mesh),
+        face,
+    );
     if panic.did_panic {
         panic!("ufbx::triangulate_face() {}", panic.message());
     }
@@ -5624,14 +5633,11 @@ pub fn triangulate_face(indices: &mut [u32], mesh: &Mesh, face: Face) -> u32 {
 
 pub fn compute_topology(mesh: &Mesh, topo: &mut [TopoEdge]) {
     let mut panic: Panic = Default::default();
-    unsafe {
-        crate::native::api::catch_compute_topology(
-            Some(&mut panic),
-            crate::native::view::View::<Mesh, crate::native::view::Const>::from_ref(mesh),
-            topo.as_mut_ptr(),
-            topo.len(),
-        )
-    };
+    crate::native::api::catch_compute_topology(
+        Some(&mut panic),
+        crate::native::view::View::<Mesh, crate::native::view::Const>::from_ref(mesh),
+        crate::native::view::Run::from_mut_slice(topo),
+    );
     if panic.did_panic {
         panic!("ufbx::compute_topology() {}", panic.message());
     }
@@ -5639,7 +5645,7 @@ pub fn compute_topology(mesh: &Mesh, topo: &mut [TopoEdge]) {
 
 pub fn topo_next_vertex_edge(topo: &[TopoEdge], index: u32) -> u32 {
     let mut panic: Panic = Default::default();
-    let result = crate::native::api::catch_topo_next_vertex_edge_run(
+    let result = crate::native::api::catch_topo_next_vertex_edge(
         Some(&mut panic),
         crate::native::view::Run::<TopoEdge, crate::native::view::Const>::from_slice(topo),
         index,
@@ -5652,7 +5658,7 @@ pub fn topo_next_vertex_edge(topo: &[TopoEdge], index: u32) -> u32 {
 
 pub fn topo_prev_vertex_edge(topo: &[TopoEdge], index: u32) -> u32 {
     let mut panic: Panic = Default::default();
-    let result = crate::native::api::catch_topo_prev_vertex_edge_run(
+    let result = crate::native::api::catch_topo_prev_vertex_edge(
         Some(&mut panic),
         crate::native::view::Run::<TopoEdge, crate::native::view::Const>::from_slice(topo),
         index,
@@ -5683,11 +5689,11 @@ pub fn generate_normal_mapping(
     assume_smooth: bool,
 ) -> usize {
     let mut panic: Panic = Default::default();
-    let result = crate::native::api::catch_generate_normal_mapping_slices(
+    let result = crate::native::api::catch_generate_normal_mapping(
         Some(&mut panic),
         crate::native::view::View::<Mesh, crate::native::view::Const>::from_ref(mesh),
-        topo,
-        normal_indices,
+        crate::native::view::Run::<TopoEdge, crate::native::view::Const>::from_slice(topo),
+        crate::native::view::Run::from_mut_slice(normal_indices),
         assume_smooth,
     );
     if panic.did_panic {
@@ -5704,12 +5710,12 @@ pub fn compute_normals(
     weighting: NormalWeighting,
 ) {
     let mut panic: Panic = Default::default();
-    crate::native::api::catch_compute_normals_slices(
+    crate::native::api::catch_compute_normals(
         Some(&mut panic),
         crate::native::view::View::<Mesh, crate::native::view::Const>::from_ref(mesh),
         crate::native::view::View::<VertexVec3, crate::native::view::Const>::from_ref(positions),
-        normal_indices,
-        normals,
+        crate::native::view::Run::<u32, crate::native::view::Const>::from_slice(normal_indices),
+        crate::native::view::Run::from_mut_slice(normals),
         weighting,
     );
     if panic.did_panic {

@@ -23,7 +23,9 @@ use core::ffi::c_void;
 use core::mem::{size_of, MaybeUninit};
 
 use crate::generated::{Error, RawAllocatorOpts, RawCloseMemoryCb, RawStream};
-use crate::native::allocator::{alloc, free, free_ator, init_ator, Allocator, AllocatorView};
+use crate::native::allocator::{
+    alloc, free, free_ator, init_ator, Allocator, AllocatorView, GrowArray,
+};
 use crate::native::error::{
     fix_error_type, set_err_info, ufbxi_check, ufbxi_check_msg, ufbxi_check_return,
     ufbxi_check_return_msg, ufbxi_report_err_msg, Fail,
@@ -62,49 +64,43 @@ pub(crate) fn refill(uc: &Context, size: usize, require_size: bool) -> *const u8
         return uc.data();
     }
 
-    let mut data_to_free: *mut u8 = core::ptr::null_mut();
-    let mut size_to_free: usize = 0;
+    // C: `data_to_free`/`size_to_free`
+    let mut data_to_free: GrowArray<u8> = crate::native::zeroed::zeroed();
 
     // Grow the read buffer if necessary, data is copied over below with the
     // usual path so the free is deferred (`size_to_free`, `data_to_free`)
-    if size > uc.read_buffer_size() {
+    if size > uc.read_buffer().cap() {
         let mut new_size = max_sz(size, uc.opts_view().read_buffer_size());
         // C-parity: `uc->read_buffer_size * 2` is a size_t multiply that wraps.
-        new_size = max_sz(new_size, uc.read_buffer_size().wrapping_mul(2));
-        size_to_free = uc.read_buffer_size();
-        data_to_free = uc.read_buffer();
-        let new_buffer: *mut u8 = alloc::<u8>(uc.ator_tmp_view(), new_size);
-        ufbxi_check_return!(uc, !new_buffer.is_null(), core::ptr::null(), "new_buffer");
-        // SAFETY: `new_buffer` is the fresh non-null `new_size`-byte tmp
-        // allocation checked above.
-        unsafe { uc.set_read_buffer(new_buffer, new_size) };
+        new_size = max_sz(new_size, uc.read_buffer().cap().wrapping_mul(2));
+        let new_buffer = uc.read_buffer().alloc_new(
+            uc.ator_tmp_view(),
+            new_size,
+            View::from_mut(&mut data_to_free),
+        );
+        ufbxi_check_return!(uc, new_buffer, core::ptr::null(), "new_buffer");
     }
 
     // Copy the remains of the previous buffer to the beginning of the new one
     let mut data_size: usize = uc.data_size();
     if data_size > 0 {
-        ufbx_assert!(!uc.read_buffer().is_null() && !uc.data().is_null());
+        ufbx_assert!(!uc.read_buffer().as_mut_ptr().is_null() && !uc.data().is_null());
         // C: `memmove(uc->read_buffer, uc->data, data_size)` — the ranges may
         // overlap when the buffer did not grow.
         // SAFETY: `uc->data` has `data_size` readable bytes left (the buffered
         // window invariant), and `read_buffer` is at least `read_buffer_size >=
         // data_size` bytes — either the pre-existing buffer `data` points into,
         // or the larger one just allocated.
-        unsafe { core::ptr::copy(uc.data(), uc.read_buffer(), data_size) };
+        unsafe { core::ptr::copy(uc.data(), uc.read_buffer().as_mut_ptr(), data_size) };
     }
 
-    if size_to_free != 0 {
-        // SAFETY: `data_to_free`/`size_to_free` are the previous
-        // `read_buffer`/`read_buffer_size` pair, allocated from this same
-        // allocator and already copied out of above.
-        unsafe { free::<u8>(Some(uc.ator_tmp_view()), data_to_free, size_to_free) };
-    }
+    View::from_mut(&mut data_to_free).free(uc.ator_tmp_view());
 
     // Fill the rest of the buffer with user data
-    let data_capacity: usize = uc.read_buffer_size();
+    let data_capacity: usize = uc.read_buffer().cap();
     while data_size < data_capacity {
         let to_read: usize = data_capacity - data_size;
-        let read_result: usize = uc.read_stream(uc.read_buffer_run().subrun(data_size, to_read));
+        let read_result: usize = uc.read_stream(uc.read_buffer().run().subrun(data_size, to_read));
         ufbxi_check_return_msg!(
             uc,
             read_result != usize::MAX,
@@ -151,16 +147,9 @@ pub(crate) fn refill(uc: &Context, size: usize, require_size: bool) -> *const u8
         uc.data_offset()
             .wrapping_add(to_size(uc.data() as isize - uc.data_begin() as isize) as u64),
     );
-    // SAFETY: the first `data_size` bytes of the read buffer, filled above, which
-    // stays unwritten until the next refill republishes the window.
-    unsafe {
-        uc.set_window(
-            uc.read_buffer_run().subrun(0, data_size).as_ptr(),
-            data_size,
-        )
-    };
+    uc.set_window(uc.read_buffer().run().subrun(0, data_size));
 
-    uc.read_buffer()
+    uc.read_buffer().as_mut_ptr()
 }
 
 // ufbx.c:6770-6774 `ufbxi_pause_progress`
@@ -211,30 +200,25 @@ pub(crate) fn yield_(uc: &Context, size: usize) -> *const u8 {
 
 // ufbx.c:6804-6811 `ufbxi_peek_bytes`
 #[inline(always)]
-pub(crate) fn peek_bytes(uc: &Context, size: usize) -> *const u8 {
-    if uc.yield_size() >= size {
-        uc.data()
-    } else {
-        yield_(uc, size)
+pub(crate) fn peek_bytes(uc: &Context, size: usize) -> Option<&[u8]> {
+    if uc.yield_size() < size {
+        if yield_(uc, size).is_null() {
+            return None;
+        }
+    } else if uc.data().is_null() {
+        return None;
     }
+    Some(&uc.yield_bytes()[..size])
 }
 
 // ufbx.c:6813-6828 `ufbxi_read_bytes`
 #[inline(always)]
-pub(crate) fn read_bytes(uc: &Context, size: usize) -> *const u8 {
+pub(crate) fn read_bytes(uc: &Context, size: usize) -> Option<&[u8]> {
     // Refill the current buffer if necessary
-    let ret: *const u8;
-    if uc.yield_size() >= size {
-        ret = uc.data();
-    } else {
-        ret = yield_(uc, size);
-        if ret.is_null() {
-            return core::ptr::null();
-        }
-    }
+    let ret = peek_bytes(uc, size)?;
 
     uc.take_yield(size);
-    ret
+    Some(ret)
 }
 
 // ufbx.c:6830-6836 `ufbxi_consume_bytes`
@@ -296,14 +280,14 @@ pub(crate) fn skip_bytes(uc: &Context, mut size: u64) -> Result<(), Fail> {
     } else {
         // Read and discard bytes in reasonable chunks
         let skip_size: u64 = max64(
-            uc.read_buffer_size() as u64,
+            uc.read_buffer().cap() as u64,
             uc.opts_view().read_buffer_size() as u64,
         );
         while size > 0 {
             let to_skip: u64 = min64(size, skip_size);
             ufbxi_check!(
                 uc,
-                !read_bytes(uc, to_skip as usize).is_null(),
+                read_bytes(uc, to_skip as usize).is_some(),
                 "ufbxi_read_bytes(uc, (size_t)to_skip)"
             );
             size -= to_skip;
@@ -1092,21 +1076,21 @@ mod tests {
             // `ufbxi_read_bytes` refills through `ufbxi_yield` and returns the
             // first 8 bytes.
             let p = read_bytes(Context::from_ptr(&raw mut *uc), 8);
-            assert!(!p.is_null());
-            assert_eq!(core::slice::from_raw_parts(p, 8), &DATA[..8]);
+            assert!(p.is_some());
+            assert_eq!(p.unwrap(), &DATA[..8]);
 
             // Skipping without `skip_fn` reads-and-discards in chunks.
             assert!(skip_bytes(Context::from_ptr(&raw mut *uc), 40).is_ok());
             let p = read_bytes(Context::from_ptr(&raw mut *uc), 8);
-            assert!(!p.is_null());
-            assert_eq!(core::slice::from_raw_parts(p, 8), &DATA[48..56]);
+            assert!(p.is_some());
+            assert_eq!(p.unwrap(), &DATA[48..56]);
 
             // Read offset accounting covers everything consumed so far.
             assert_eq!(get_read_offset(Context::from_ptr(&raw mut *uc)), 56);
 
             // Reading past EOF fails with "Truncated file".
             let p = read_bytes(Context::from_ptr(&raw mut *uc), 64);
-            assert!(p.is_null());
+            assert!(p.is_none());
             let desc =
                 core::slice::from_raw_parts(uc.error.description.data, uc.error.description.length);
             assert_eq!(desc, b"Truncated file");
@@ -1114,12 +1098,8 @@ mod tests {
             // SAFETY: `&raw mut` (not `&mut`) — `uc.ator_tmp` is a context FIELD
             // whose address C stores into sibling structs, so the mint must not
             // retag Unique. It is live and unmoved, and
-            // `read_buffer`/`read_buffer_size` are the block it handed out.
-            free(
-                Some(AllocatorView::from_ptr(&raw mut uc.ator_tmp)),
-                uc.read_buffer,
-                uc.read_buffer_size,
-            );
+            // `read_buffer` is the block it handed out.
+            View::from_mut(&mut uc.read_buffer).free(AllocatorView::from_ptr(&raw mut uc.ator_tmp));
             // SAFETY: same `&raw mut` field mint; single teardown — the test's
             // own temp allocator, torn down once here.
             free_ator(AllocatorView::from_ptr(&raw mut uc.ator_tmp));
@@ -1154,7 +1134,7 @@ mod tests {
             // Buffer the first 8 bytes, then `read_to` a 24-byte destination:
             // part from the buffer, the rest straight from the reader.
             let p = peek_bytes(Context::from_ptr(&raw mut *uc), 8);
-            assert!(!p.is_null());
+            assert!(p.is_some());
             let mut dst = [0u8; 24];
             assert!(read_to(
                 Context::from_ptr(&raw mut *uc),
@@ -1167,12 +1147,8 @@ mod tests {
             // SAFETY: `&raw mut` (not `&mut`) — `uc.ator_tmp` is a context FIELD
             // whose address C stores into sibling structs, so the mint must not
             // retag Unique. It is live and unmoved, and
-            // `read_buffer`/`read_buffer_size` are the block it handed out.
-            free(
-                Some(AllocatorView::from_ptr(&raw mut uc.ator_tmp)),
-                uc.read_buffer,
-                uc.read_buffer_size,
-            );
+            // `read_buffer` is the block it handed out.
+            View::from_mut(&mut uc.read_buffer).free(AllocatorView::from_ptr(&raw mut uc.ator_tmp));
             // SAFETY: same `&raw mut` field mint; single teardown — the test's
             // own temp allocator, torn down once here.
             free_ator(AllocatorView::from_ptr(&raw mut uc.ator_tmp));
@@ -1206,25 +1182,21 @@ mod tests {
             uc.progress_interval = 0x4000;
 
             let context = Context::from_ptr(&raw mut *uc);
-            assert!(!peek_bytes(context, 8).is_null());
+            assert!(peek_bytes(context, 8).is_some());
 
             // Exercise direct consumption and a skip wholly inside the
             // buffered window, then make a second skip drain the window and
             // invoke `skip_fn` for the remaining distance.
             consume_bytes(context, 2);
             let p = read_bytes(context, 3);
-            assert_eq!(core::slice::from_raw_parts(p, 3), &DATA[2..5]);
+            assert_eq!(p.unwrap(), &DATA[2..5]);
             assert!(skip_bytes(context, 3).is_ok());
             assert!(skip_bytes(context, 30).is_ok());
             let p = read_bytes(context, 4);
-            assert_eq!(core::slice::from_raw_parts(p, 4), &DATA[38..42]);
+            assert_eq!(p.unwrap(), &DATA[38..42]);
             assert_eq!(get_read_offset(context), 42);
 
-            free(
-                Some(AllocatorView::from_ptr(&raw mut uc.ator_tmp)),
-                uc.read_buffer,
-                uc.read_buffer_size,
-            );
+            View::from_mut(&mut uc.read_buffer).free(AllocatorView::from_ptr(&raw mut uc.ator_tmp));
             free_ator(AllocatorView::from_ptr(&raw mut uc.ator_tmp));
         }
     }
@@ -1237,7 +1209,7 @@ mod tests {
         // Zero-byte cursor operations preserve the empty context's exact NULL
         // base rather than attempting pointer arithmetic on it.
         let context = unsafe { Context::from_ptr(&raw mut *uc) };
-        assert!(read_bytes(context, 0).is_null());
+        assert!(read_bytes(context, 0).is_none());
         consume_bytes(context, 0);
         assert!(uc.data.is_null());
 

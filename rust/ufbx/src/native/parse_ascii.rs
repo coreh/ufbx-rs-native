@@ -42,7 +42,7 @@ use core::ffi::c_void;
 
 use crate::generated::{Exporter, WarningType};
 use crate::native::allocator::ZERO_SIZE_BUFFER;
-use crate::native::buf::{pop_size, push, push_pop_size, push_size, push_size_zero, BufView};
+use crate::native::buf::{pop_size, push_pop_size, push_size, push_size_zero, BufView};
 use crate::native::error::{
     memchr, memcmp, ufbxi_check, ufbxi_check_msg, ufbxi_check_return, ufbxi_check_return_msg,
     ufbxi_fail, ufbxi_fail_msg, Fail, EMPTY_CHAR,
@@ -86,9 +86,6 @@ pub(crate) const ASCII_STRING: u8 = b'S';
 static ASCII_EMPTY_STRING: [u8; 1] = [0];
 
 // ufbx.c:9410-9453 `ufbxi_ascii_refill`
-// `allow(unused_assignments)`: C's `char *dst_buffer = NULL; size_t dst_size = 0;`
-// initializers are kept verbatim even though both branches overwrite them.
-#[allow(unused_assignments)]
 #[inline(never)]
 pub(crate) fn ascii_refill(uc: &Context) -> u8 {
     let ua: &AsciiView = uc.ascii_view();
@@ -97,47 +94,33 @@ pub(crate) fn ascii_refill(uc: &Context) -> u8 {
             .wrapping_add(to_size(ua.src() as isize - uc.data_begin() as isize) as u64),
     );
     if uc.read_fn().is_some() {
-        let mut dst_buffer: *mut u8 = core::ptr::null_mut();
-        let mut dst_size: usize = 0;
+        let dst: Run<'_, u8>;
 
-        if !ua.retain_buf().is_null() {
-            dst_size = uc.opts_view().read_buffer_size();
-            // SAFETY: `retain_buf` is a non-null buf owned by `uc` (the array
-            // reader parks its retention target there before refilling), so it
-            // satisfies the `BufView::from_ptr` mint invariant.
-            dst_buffer = push::<u8>(unsafe { BufView::from_ptr(ua.retain_buf()) }, dst_size);
-            ufbxi_check_return!(uc, !dst_buffer.is_null(), b'\0', "dst_buffer");
+        if let Some(retain_buf) = ua.retain_buf_view() {
+            let dst_buffer = retain_buf.push_run::<u8>(uc.opts_view().read_buffer_size());
+            ufbxi_check_return!(uc, dst_buffer.is_some(), b'\0', "dst_buffer");
+            dst = dst_buffer.unwrap();
             ua.set_src_is_retained(true);
             ua.set_src_buf(ua.retain_buf());
         } else {
             // Grow the read buffer if necessary
-            if uc.read_buffer_size() < uc.opts_view().read_buffer_size() {
+            if uc.read_buffer().cap() < uc.opts_view().read_buffer_size() {
                 let new_size: usize = uc.opts_view().read_buffer_size();
                 ufbxi_check_return!(
                     uc,
- uc.grow_read_buffer(new_size),
+                    uc.read_buffer().grow(uc.ator_tmp_view(), new_size),
                     b'\0',
                     "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->read_buffer)), (&uc->read_buffer), (&uc->read_buffer_size), (new_size))"
                 );
             }
-            dst_buffer = uc.read_buffer();
-            dst_size = uc.read_buffer_size();
+            dst = uc.read_buffer().run();
             ua.set_src_is_retained(false);
             ua.set_src_buf(core::ptr::null_mut());
         }
 
         // Read user data, return '\0' on EOF
         // TODO: Very unoptimal for non-full-size reads in some cases
-        // SAFETY: `read_fn` is `Some` (enclosing branch) and is called with its
-        // paired `read_user`; `dst_buffer` is the freshly pushed retain-buf run
-        // or `uc`'s read buffer, in both cases `dst_size` writable bytes.
-        let num_read: usize = unsafe {
-            (uc.read_fn().expect("stream read_fn"))(
-                uc.read_user(),
-                dst_buffer as *mut core::ffi::c_void,
-                dst_size,
-            )
-        };
+        let num_read: usize = uc.read_stream(dst);
         ufbxi_check_return_msg!(
             uc,
             num_read != usize::MAX,
@@ -145,43 +128,21 @@ pub(crate) fn ascii_refill(uc: &Context) -> u8 {
             "IO error",
             "num_read != SIZE_MAX"
         );
-        ufbxi_check_return!(uc, num_read <= dst_size, b'\0', "num_read <= dst_size");
+        ufbxi_check_return!(uc, num_read <= dst.len(), b'\0', "num_read <= dst_size");
         if num_read == 0 {
             return b'\0';
         }
 
-        // SAFETY: the scan window becomes the `num_read` bytes just read into
-        // `dst_buffer`: `0 < num_read <= dst_size` (checked above), so the
-        // end cursor is at most one past the end of the buffer and the first
-        // byte is readable. `src_yield` is rewritten by the caller before the
-        // scanner resumes. The parser cursor only mirrors
-        // `src` (C: "TODO: Unify these properly"): its sizes are left stale,
-        // which relies on nothing reading through the parser window while the
-        // ASCII scanner owns the input — the mirror feeds the `data -
-        // data_begin` progress offset only.
-        unsafe {
-            ua.set_src(dst_buffer);
-            uc.set_data_begin(dst_buffer);
-            uc.set_data(dst_buffer);
-            ua.set_src_end(dst_buffer.add(num_read));
-            *ua.src()
-        }
+        // C: `uc->data = uc->data_begin = ua->src = dst_buffer;`, `ua->src_end = ...`
+        // TODO: Unify these properly
+        ua.set_window(dst.subrun(0, num_read));
+        uc.set_window(ua.window());
+        ua.cur()
     } else {
         // If the user didn't specify a `read_fn()` treat anything
         // past the initial data buffer as EOF.
-        // SAFETY: the scan window becomes the one-byte `ASCII_EMPTY_STRING`
-        // static (`+ 1` is its one-past-the-end); `src_yield` is rewritten by
-        // the caller before the scanner resumes. The parser cursor only mirrors
-        // `src` (C: "TODO: Unify these properly"): its sizes are left stale,
-        // which relies on nothing reading through the parser window while the
-        // ASCII scanner owns the input — the mirror feeds the `data -
-        // data_begin` progress offset only.
-        unsafe {
-            ua.set_src(ASCII_EMPTY_STRING.as_ptr());
-            uc.set_data_begin(ASCII_EMPTY_STRING.as_ptr());
-            uc.set_data(ASCII_EMPTY_STRING.as_ptr());
-            ua.set_src_end(ua.src().add(1));
-        }
+        ua.set_window(Run::from_slice(&ASCII_EMPTY_STRING));
+        uc.set_window(ua.window());
         b'\0'
     }
 }
@@ -195,21 +156,11 @@ pub(crate) fn ascii_yield(uc: &Context) -> u8 {
     if ua.src() == ua.src_end() {
         ret = ascii_refill(uc);
     } else {
-        // SAFETY: `src != src_end`, so the cursor is inside the `src..src_end`
-        // source window and one byte is readable there.
-        ret = unsafe { *ua.src() };
+        ret = ua.cur();
     }
 
-    // SAFETY: `src..src_end` is the published window, and the comparison keeps
-    // `src + progress_interval` inside it; the parser cursor follows `src`.
-    unsafe {
-        if to_size(ua.src_end() as isize - ua.src() as isize) < uc.progress_interval() {
-            ua.set_src_yield(ua.src_end());
-        } else {
-            ua.set_src_yield(ua.src().add(uc.progress_interval()));
-        }
-        uc.set_data(ua.src());
-    }
+    ua.set_src_yield_after(uc.progress_interval());
+    uc.set_window_rest(ua.window());
     ufbxi_check_return!(
         uc,
         report_progress(uc).is_ok(),
@@ -226,9 +177,7 @@ pub(crate) fn ascii_peek(uc: &Context) -> u8 {
     if ua.src() == ua.src_yield() {
         return ascii_yield(uc);
     }
-    // SAFETY: `src != src_yield` and `src <= src_yield <= src_end` (the source
-    // window invariant), so one byte is readable at the cursor.
-    unsafe { *ua.src() }
+    ua.cur()
 }
 
 // ufbx.c:9485-9492 `ufbxi_ascii_next`
@@ -238,15 +187,11 @@ pub(crate) fn ascii_next(uc: &Context) -> u8 {
     if ua.src() == ua.src_yield() {
         return ascii_yield(uc);
     }
-    // SAFETY: `src != src_yield` and `src <= src_yield <= src_end` (the source
-    // window invariant), so the one-step advance stays within that window.
-    unsafe { ua.set_src(ua.src().add(1)) };
+    ua.advance(1);
     if ua.src() == ua.src_yield() {
         return ascii_yield(uc);
     }
-    // SAFETY: `src != src_yield` after the advance, so the cursor is strictly
-    // before the window end and one byte is readable there.
-    unsafe { *ua.src() }
+    ua.cur()
 }
 
 // ufbx.c:9494-9531 `ufbxi_ascii_parse_version`
@@ -378,42 +323,13 @@ pub(crate) fn ascii_skip_whitespace(uc: &Context) -> u8 {
     c
 }
 
-/// C: `ufbxi_grow_array(&uc->ator_tmp, &token->str_data, &token->str_cap, len)`
-#[inline(always)]
-fn ascii_grow_token(uc: &Context, token: &AsciiTokenView, len: usize) -> bool {
-    // SAFETY: `str_data`/`str_cap` are the paired buffer/capacity slots of the
-    // token, only ever grown here through `uc`'s own temp allocator.
-    unsafe {
-        crate::native::allocator::grow_array::<u8>(
-            uc.ator_tmp_view(),
-            token.str_data_mut_ptr(),
-            token.str_cap_mut_ptr(),
-            len,
-        )
-    }
-}
-
 impl AsciiView {
-    /// Number of bytes in `src..src_yield`.
-    #[inline(always)]
-    fn buffered(&self) -> usize {
-        to_size(self.src_yield() as isize - self.src() as isize)
-    }
     /// C: `memchr(ua->src, c, ua->src_yield - ua->src)`, as an offset from `src`.
     #[inline(always)]
     fn find_buffered(&self, c: u8) -> Option<usize> {
-        // SAFETY: `src..src_yield` is one readable run (`set_src`), which
-        // nothing refills during this call.
-        let bytes = unsafe { slice_from_ptr(self.src(), self.buffered()) };
+        let bytes = self.buffered_bytes();
         let match_: *const u8 = memchr(bytes, c);
         (!match_.is_null()).then(|| to_size(match_ as isize - self.src() as isize))
-    }
-    /// C: `ua->src += n;` within the buffered bytes.
-    #[inline(always)]
-    fn advance(&self, n: usize) {
-        assert!(n <= self.buffered());
-        // SAFETY: the checked advance keeps `src` in the published window.
-        unsafe { self.set_src(self.src().add(n)) }
     }
 }
 
@@ -425,21 +341,16 @@ pub(crate) fn ascii_push_token_char(
     c: u8,
 ) -> Result<(), Fail> {
     // Grow the string data buffer if necessary
-    if token.str_len() == token.str_cap() {
+    if token.str_len() == token.str_().cap() {
         let len: usize = max_sz(token.str_len() + 1, 256);
         ufbxi_check!(
             uc,
-            ascii_grow_token(uc, token, len),
+            token.str_().grow(uc.ator_tmp_view(), len),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&token->str_data)), (&token->str_data), (&token->str_cap), (len))"
         );
     }
 
-    // SAFETY: the guard/grow above leaves `str_len < str_cap` (the grow runs
-    // only when the two are equal, and requests at least `str_len + 1`), so
-    // `str_data + str_len` is a writable slot inside `token`'s string buffer.
-    unsafe {
-        *token.str_data().add(token.str_len()) = c;
-    }
+    token.str_().run().write_at(token.str_len(), c);
     // The increment stays within capacity by the same argument.
     token.set_str_len(token.str_len() + 1);
 
@@ -455,26 +366,20 @@ pub(crate) fn ascii_push_token_string(
 ) -> Result<(), Fail> {
     let length = data.len();
     // Grow the string data buffer if necessary
-    if token.str_len() + length >= token.str_cap() {
+    if token.str_len() + length >= token.str_().cap() {
         let len: usize = max_sz(token.str_len() + length, 256);
         ufbxi_check!(
             uc,
-            ascii_grow_token(uc, token, len),
+            token.str_().grow(uc.ator_tmp_view(), len),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&token->str_data)), (&token->str_data), (&token->str_cap), (len))"
         );
     }
 
-    // SAFETY: the guard/grow above guarantees `str_len + length <= str_cap`
-    // (the grow requests exactly that many bytes, so the capacity can land on
-    // it), so the `length`-byte copy lands inside `token`'s string buffer
-    // starting at `str_data + str_len`.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            data.as_ptr(),
-            token.str_data().add(token.str_len()),
-            length,
-        );
-    }
+    token
+        .str_()
+        .run()
+        .subrun(token.str_len(), length)
+        .copy_from_slice(data);
     // The advance stays within capacity by the same argument.
     token.set_str_len(token.str_len() + length);
 
@@ -580,11 +485,7 @@ pub(crate) fn ascii_try_ignore_string(uc: &Context, token: &AsciiTokenView) -> b
     if c == b'"' {
         // Replace `prev_token` with `token` but swap the buffers so `token` uses
         // the now-unused string buffer of the old `prev_token`.
-        let swap_data: *mut u8 = ua.prev_token_view().str_data();
-        let swap_cap: usize = ua.prev_token_view().str_cap();
-        ua.prev_token_view().write_value(ua.token());
-        ua.token_view().set_str_data(swap_data);
-        ua.token_view().set_str_cap(swap_cap);
+        ua.token_view().copy_to_prev(ua.prev_token_view());
 
         token.set_type_(ASCII_STRING);
         // Skip opening quote
@@ -610,11 +511,7 @@ pub(crate) fn ascii_next_token(uc: &Context, token: &AsciiTokenView) -> Result<(
 
     // Replace `prev_token` with `token` but swap the buffers so `token` uses
     // the now-unused string buffer of the old `prev_token`.
-    let swap_data: *mut u8 = ua.prev_token_view().str_data();
-    let swap_cap: usize = ua.prev_token_view().str_cap();
-    ua.prev_token_view().write_value(ua.token());
-    ua.token_view().set_str_data(swap_data);
-    ua.token_view().set_str_cap(swap_cap);
+    ua.token_view().copy_to_prev(ua.prev_token_view());
 
     let mut c: u8 = ascii_skip_whitespace(uc);
     token.set_str_len(0);
@@ -676,9 +573,7 @@ pub(crate) fn ascii_next_token(uc: &Context, token: &AsciiTokenView) -> Result<(
         }
 
         let mut end: *const u8 = core::ptr::null();
-        // SAFETY: the token buffer contains `str_len` bytes, including the NUL
-        // appended above.
-        let input = unsafe { crate::prelude::slice_from_ptr(token.str_data(), token.str_len()) };
+        let input = token.str_run().bytes();
         if token.type_() == ASCII_INT {
             token.set_value_i64(parse_int64(input, &mut end));
             ufbxi_check!(
@@ -704,9 +599,7 @@ pub(crate) fn ascii_next_token(uc: &Context, token: &AsciiTokenView) -> Result<(
         while c != b'"' {
             if ua.buffered() > 1 {
                 let mut end: usize = ua.buffered();
-                // SAFETY: `src..src_yield` is one readable run (`set_src`), which
-                // nothing refills while `bytes` is used.
-                let bytes = unsafe { slice_from_ptr(ua.src(), end) };
+                let bytes = ua.buffered_bytes();
                 let quot: *const u8 = memchr(bytes, b'"');
                 if !quot.is_null() {
                     end = to_size(quot as isize - bytes.as_ptr() as isize);
@@ -855,12 +748,7 @@ pub(crate) fn ascii_read_int_array(
     // C's `src`/`src_scan` cursors, carried as offsets from `base` so the scan
     // below is bounds-checked against the window run.
     let window_len: usize = to_size(end as isize - base as isize);
-    // SAFETY: `[src, src_yield)` is the ascii reader's readable source window
-    // (`src <= src_yield <= src_end`), so `base` addresses `window_len`
-    // initialized bytes. The window stays live, unmoved and unwritten for the
-    // scan: the loop only pushes values onto `uc`'s temp stack and never
-    // refills or retokenizes the source.
-    let window: &[u8] = unsafe { slice_from_ptr(base, window_len) };
+    let window: &[u8] = ua.buffered_bytes();
     let mut src: usize = 0;
     let mut src_scan: usize = 0;
 
@@ -1338,12 +1226,7 @@ pub(crate) fn ascii_read_float_array(
     // C's `src`/`src_scan` cursors, carried as offsets from `base` so the scan
     // below is bounds-checked against the window run.
     let window_len: usize = to_size(end as isize - base as isize);
-    // SAFETY: `[src, src_yield)` is the ascii reader's readable source window
-    // (`src <= src_yield <= src_end`), so `base` addresses `window_len`
-    // initialized bytes. The window stays live, unmoved and unwritten for the
-    // scan: the loop only pushes values onto `uc`'s temp stack and never
-    // refills or retokenizes the source.
-    let window: &[u8] = unsafe { slice_from_ptr(base, window_len) };
+    let window: &[u8] = ua.buffered_bytes();
 
     let parse_flags: u32 = uc.double_parse_flags();
 
@@ -1414,31 +1297,32 @@ pub(crate) fn ascii_read_float_array(
 // port as plain `while`s.
 #[inline(never)]
 pub(crate) fn setup_base64(uc: &Context) -> Result<(), Fail> {
-    let table_ptr: *mut u8 = uc.tmp_view().push::<u8>(256);
-    ufbxi_check!(uc, !table_ptr.is_null(), "table");
-    uc.set_base64_table(table_ptr);
+    let table = uc.tmp_view().push_run::<u8>(256);
+    ufbxi_check!(uc, table.is_some(), "table");
+    let table = table.unwrap();
+    uc.base64_table_view().set_run(table);
 
-    // SAFETY: `table_ptr` is the freshly pushed 256-byte run checked non-null.
-    let table = unsafe { core::slice::from_raw_parts_mut(table_ptr, 256) };
-    table.fill(0x80);
+    for i in 0..256 {
+        table.write_at(i, 0x80);
+    }
     let mut c: u8 = b'A';
     while c <= b'Z' {
-        table[c as usize] = (c as i32 - b'A' as i32) as u8;
+        table.write_at(c as usize, (c as i32 - b'A' as i32) as u8);
         c += 1;
     }
     let mut c: u8 = b'a';
     while c <= b'z' {
-        table[c as usize] = (26 + (c as i32 - b'a' as i32)) as u8;
+        table.write_at(c as usize, (26 + (c as i32 - b'a' as i32)) as u8);
         c += 1;
     }
     let mut c: u8 = b'0';
     while c <= b'9' {
-        table[c as usize] = (52 + (c as i32 - b'0' as i32)) as u8;
+        table.write_at(c as usize, (52 + (c as i32 - b'0' as i32)) as u8);
         c += 1;
     }
-    table[b'+' as usize] = 62;
-    table[b'/' as usize] = 63;
-    table[b'=' as usize] = 0x40;
+    table.write_at(b'+' as usize, 62);
+    table.write_at(b'/' as usize, 63);
+    table.write_at(b'=' as usize, 0x40);
 
     Ok(())
 }
@@ -1453,13 +1337,11 @@ pub(crate) fn decode_base64(
     src: &[u8],
     p_failed: &mut bool,
 ) -> Result<usize, Fail> {
-    if uc.base64_table().is_null() {
+    if uc.base64_table_view().count() == 0 {
         setup_base64(uc)?;
     }
 
-    // SAFETY: `setup_base64` initializes the context's persistent 256-byte
-    // lookup table before this point.
-    let table = unsafe { slice_from_ptr(uc.base64_table(), 256) };
+    let table = Run::from_list(uc.base64_table_view()).bytes();
     let mut error_mask: u32 = 0;
     let mut pad_error: u32 = 0;
 
@@ -1589,16 +1471,9 @@ fn ascii_parse_node_rec(
     // union member is live.
     let name_len: usize = ua.prev_token_view().value_name_len();
     ufbxi_check!(uc, name_len <= 0xff, "name_len <= 0xff");
-    // SAFETY: the token's text is `str_len` bytes of its own string buffer,
-    // which no token is written to during this call.
     let name = push_string(
         uc.string_pool_view(),
-        unsafe {
-            slice_from_ptr(
-                ua.prev_token_view().str_data(),
-                ua.prev_token_view().str_len(),
-            )
-        },
+        ua.prev_token_view().str_run().bytes(),
         true,
     );
     ufbxi_check!(uc, name.is_some(), "name");
@@ -1707,9 +1582,7 @@ fn ascii_parse_node_rec(
         }
 
         if ascii_accept(uc, ASCII_STRING) {
-            // SAFETY: the token's text is `str_len` bytes of its own string
-            // buffer, which is not written until the next token is read.
-            let str_: String = unsafe { String::new_c(tok.str_data(), tok.str_len()) };
+            let str_: String = String::from_run(tok.str_run(), tok.str_len());
             let str_view = View::from_ref(&str_);
             if arr_type != 0 {
                 if arr_type == b's' || arr_type == b'S' || arr_type == b'C' {
@@ -1729,9 +1602,7 @@ fn ascii_parse_node_rec(
                         ufbxi_check!(uc, data.is_some(), "v->data");
                         let data = data.unwrap();
                         let length = decode_base64(uc, data, src, &mut arr_error)?;
-                        // SAFETY: `decode_base64` wrote the leading `length`
-                        // bytes of the arena run.
-                        v.set(unsafe { String::new_c(data.as_ptr(), length) });
+                        v.set(String::from_run(data, length));
                         ufbx_assert!(length <= capacity);
                     } else {
                         v.set(str_);
@@ -1898,9 +1769,7 @@ fn ascii_parse_node_rec(
             let mut val: i64 = 0;
             let mut val_f: f64 = 0.0;
             if tok.str_len() >= 1 {
-                // SAFETY: the token's text is `str_len` bytes of its own string
-                // buffer, which is not written until the next token is read.
-                let str_: &[u8] = unsafe { slice_from_ptr(tok.str_data(), tok.str_len()) };
+                let str_: &[u8] = tok.str_run().bytes();
                 val = str_[0] as i8 as i64;
                 val_f = val as f64;
                 if tok.str_len() > 1 && tok.str_len() < 64 {

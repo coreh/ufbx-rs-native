@@ -20,16 +20,15 @@
 #![allow(dead_code, non_upper_case_globals)]
 use crate::native::view::view_project_mut;
 use crate::native::view::Run;
-use core::ffi::{c_void, CStr};
+use core::ffi::CStr;
 use core::ptr;
 
 use crate::generated::{Error, UnicodeErrorHandling, Vec2, Vec3, WarningType};
-use crate::native::allocator::{free, grow_array, AllocatorView};
 use crate::native::buf::Buf;
 use crate::native::error::{
     strlen, ufbxi_check_err, ufbxi_check_err_msg, utf8_valid_length, Fail, EMPTY_CHAR,
 };
-use crate::native::hash::{hash_string, hash_string_check_ascii, map_free, Map};
+use crate::native::hash::{hash_string, hash_string_check_ascii, map_free, MapItem, TypedMap};
 use crate::native::platform::{math, min_real, min_sz, ufbx_assert, ufbxi_regression_assert};
 use crate::native::view::{view_raw_mut, view_read, view_write, Mode, View};
 use crate::native::warnings::{ufbxi_warnf_imp, Warnings};
@@ -49,11 +48,10 @@ use crate::prelude::{Blob, BlobView, Real, String, StringView};
 #[repr(C)]
 pub(crate) struct StringPool {
     pub error: *mut Error,
-    pub buf: Buf,            // < Buffer for the actual string data
-    pub map: Map,            // < Map of `ufbxi_string`
-    pub initial_size: usize, // < Number of initial entries
-    pub temp_str: *mut u8,   // < Temporary string buffer of `temp_cap`
-    pub temp_cap: usize,     // < Capacity of the temporary buffer
+    pub buf: Buf,              // < Buffer for the actual string data
+    pub map: TypedMap<String>, // < Map of `ufbxi_string`
+    pub initial_size: usize,   // < Number of initial entries
+    pub temp_str: crate::native::allocator::GrowArray<u8>, // < Temporary string buffer of `temp_cap`
     pub error_handling: UnicodeErrorHandling,
     pub warnings: *mut Warnings,
 }
@@ -106,20 +104,18 @@ impl StringPoolView {
         unsafe { crate::native::warnings::opt_warnings_view(warnings) }
     }
     #[inline(always)]
-    pub(crate) fn map_mut_ptr(&self) -> *mut Map {
+    pub(crate) fn map_mut_ptr(&self) -> *mut TypedMap<String> {
         view_raw_mut!(self, map)
     }
     // `map` (Map) — typed VIEW handle (reinterpret-in-place); accessors on MapView.
     #[inline(always)]
-    pub(crate) fn map_view(&self) -> &crate::native::hash::MapView {
+    pub(crate) fn map_view(&self) -> &View<TypedMap<String>> {
         view_project_mut!(self, map)
     }
     /// `map` with its item and key types: the interned strings, keyed by content.
     #[inline(always)]
     pub(crate) fn string_map(&self) -> crate::native::hash::KeyedMap<'_, String, String> {
-        // SAFETY: the pool map only ever stores `String` items, and `map_init`
-        // gives it `map_cmp_string`, which compares the bytes two `String`s name.
-        unsafe { crate::native::hash::KeyedMap::new(self.map_view()) }
+        self.map_view().keyed()
     }
     #[inline(always)]
     pub(crate) fn initial_size(&self) -> usize {
@@ -148,48 +144,8 @@ impl StringPoolView {
         view_write!(self, warnings, warnings)
     }
     #[inline(always)]
-    pub(crate) fn temp_str(&self) -> *mut u8 {
-        view_read!(self, temp_str)
-    }
-    #[inline(always)]
-    pub(crate) fn temp_cap(&self) -> usize {
-        view_read!(self, temp_cap)
-    }
-    #[inline(always)]
-    pub(crate) fn temp_str_mut_ptr(&self) -> *mut *mut u8 {
-        view_raw_mut!(self, temp_str)
-    }
-
-    /// The sanitizer's scratch buffer, as the run of its `temp_cap` slots.
-    #[inline(always)]
-    pub(crate) fn temp_run(&self) -> Run<'_, u8> {
-        let (temp_str, temp_cap) = (self.temp_str(), self.temp_cap());
-        if temp_cap == 0 {
-            return Run::empty();
-        }
-        // SAFETY: `temp_str`/`temp_cap` are the pair only `grow_temp_str` updates.
-        unsafe { Run::from_raw_parts(temp_str, temp_cap) }
-    }
-
-    /// C: `ufbxi_grow_array(ator, &temp_str, &temp_cap, n)` on this context's own slots.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn grow_temp_str(&self, n: usize) -> bool {
-        // SAFETY: `temp_str`/`temp_cap` are the paired buffer/capacity slots of this
-        // context, only ever grown here through the one allocator named below
-        // (and freed through it), starting from `(null, 0)`.
-        unsafe {
-            grow_array::<u8>(
-                AllocatorView::from_ptr(self.map_view().ator()),
-                self.temp_str_mut_ptr(),
-                self.temp_cap_mut_ptr(),
-                n,
-            )
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn temp_cap_mut_ptr(&self) -> *mut usize {
-        view_raw_mut!(self, temp_cap)
+    pub(crate) fn temp_str(&self) -> &View<crate::native::allocator::GrowArray<u8>> {
+        view_project_mut!(self, temp_str)
     }
 }
 
@@ -466,17 +422,16 @@ pub(crate) fn remove_suffix_c(str_: &StringView, suffix: &[u8]) -> bool {
 }
 
 // ufbx.c:5024-5029 `ufbxi_map_cmp_string`
-pub(crate) unsafe extern "C" fn map_cmp_string(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> i32 {
-    let _ = user; // (void)user
-    let a = va as *const String;
-    let b = vb as *const String;
-    // SAFETY: the map comparator contract gives `va`/`vb` as pointers to the
-    // live `String` keys being compared, so `*a`/`*b` read valid `String` runs.
-    unsafe { str_cmp((*a).as_bytes(), (*b).as_bytes()) }
+pub(crate) fn map_cmp_string(a: &String, b: &String) -> i32 {
+    str_cmp(View::from_ref(a).bytes(), View::from_ref(b).bytes())
+}
+
+impl MapItem for String {
+    type Key = String;
+    #[inline(always)]
+    fn cmp(key: &String, item: &String) -> i32 {
+        map_cmp_string(key, item)
+    }
 }
 
 // ufbx.c:5031-5035 `ufbxi_safe_string`
@@ -501,30 +456,12 @@ pub(crate) unsafe fn safe_string(data: *const u8, length: usize) -> String {
 }
 
 // ufbx.c:5037-5041 `ufbxi_string_pool_temp_free`
-/// # Safety
-/// Single teardown — must be called at most once per pool, after its last use
-/// of `temp_str`; `temp_str`/`temp_cap` are not reset (C parity), so a second
-/// call double-frees.
-pub(crate) unsafe fn string_pool_temp_free(pool: &StringPoolView) {
-    // SAFETY: `map` is an initialized embedded `Map`, and its own `ator` field
-    // is the initialized allocator the pool's temp buffer was grown through —
-    // live and unmoved for this teardown, minted as the handle `free` takes
-    // (null only for a never-initialized pool, whose `temp_cap` is 0).
-    let ator = unsafe { AllocatorView::from_ptr_opt(pool.map_view().ator()) };
-    // SAFETY: `temp_str` is initialized — the null of a never-grown pool or the
-    // buffer `grow_array_size` allocated through `ator`.
-    let temp_str = pool.temp_str();
-    // SAFETY: `temp_cap` is initialized — 0 alongside a null `temp_str`, else
-    // the capacity that buffer was allocated with.
-    let temp_cap = pool.temp_cap();
-    // SAFETY: the pair is exactly what `ator` handed out (`free` no-ops on
-    // count 0), and the caller's single-teardown obligation makes this its only
-    // release.
-    unsafe { free::<u8>(ator, temp_str, temp_cap) };
-    // `map` is the pool's own map, used here for the last time before the pool
-    // is discarded; the view's field projection preserves provenance.
-    // `map_free` is idempotent, so it stands on its own lane.
-    map_free(pool.map_view());
+#[inline(never)]
+pub(crate) fn string_pool_temp_free(pool: &StringPoolView) {
+    if pool.temp_str().cap() > 0 {
+        pool.temp_str().free(pool.map_view().map_view().ator_view());
+    }
+    map_free(pool.map_view().map_view());
 }
 
 // ufbx.c:5043-5069 `ufbxi_push_string_entry`
@@ -575,9 +512,7 @@ pub(crate) unsafe fn push_string_entry(
         dst.write_at(length, b'\0');
         // SAFETY: `dst` is the fresh pool-arena copy of `length` bytes plus a
         // NUL; pool memory outlives every string interned in it.
-        Ok(entry
-            .set(unsafe { String::new_c(dst.as_ptr(), length) })
-            .get())
+        Ok(entry.set(String::from_run(dst, length)).get())
     } else {
         // On this no-copy path the caller keeps the run alive for the pool's
         // lifetime (fn contract).
@@ -663,26 +598,27 @@ pub(crate) fn push_sanitized_string_entry(
     );
     ufbxi_check_err!(
         pool.error_view(),
-        pool.grow_temp_str(length + 64),
+        pool.temp_str().grow(pool.map_view().map_view().ator_view(), length + 64),
         "ufbxi_grow_array_size((pool->map.ator), sizeof(**(&pool->temp_str)), (&pool->temp_str), (&pool->temp_cap), (length + 64))"
     );
-    pool.temp_run()
+    pool.temp_str()
+        .run()
         .subrun(0, index)
         .copy_from_slice(&str_[..index]);
 
-    let mut dst = pool.temp_run();
+    let mut dst = pool.temp_str().run();
     while index < length {
         let c = str_[index];
         let left = length - index;
 
         // Not optimal but not the worst thing ever
-        if pool.temp_cap() - dst_len < 16 {
+        if pool.temp_str().cap() - dst_len < 16 {
             ufbxi_check_err!(
                 pool.error_view(),
-                pool.grow_temp_str(dst_len + 16),
+                pool.temp_str().grow(pool.map_view().map_view().ator_view(), dst_len + 16),
                 "ufbxi_grow_array_size((pool->map.ator), sizeof(**(&pool->temp_str)), (&pool->temp_str), (&pool->temp_cap), (dst_len + 16))"
             );
-            dst = pool.temp_run();
+            dst = pool.temp_str().run();
         }
 
         if (c & 0x80) == 0 {
@@ -745,7 +681,7 @@ pub(crate) fn push_sanitized_string_entry(
     // temp buffer, which nothing else touches before the entry is copied into
     // the pool (`copy == true`).
     unsafe {
-        let sanitized = String::new_c(pool.temp_str(), dst_len);
+        let sanitized = String::from_run(pool.temp_str().run(), dst_len);
         let hash = hash_string(sanitized.as_bytes());
         push_string_entry(pool, sanitized, hash, true)
     }
@@ -876,14 +812,14 @@ pub(crate) fn push_string(pool: &StringPoolView, str_: &[u8], raw: bool) -> Opti
 /// `ufbxi_push_string_place_str()` for a scratch run that is not a `ufbx_string` yet;
 /// an empty run becomes the canonical empty string.
 #[inline(always)]
-pub(crate) fn push_string_run(
+pub(crate) fn push_string_run<M: Mode>(
     pool: &StringPoolView,
-    bytes: crate::native::view::Run<'_, u8>,
+    bytes: Run<'_, u8, M>,
     raw: bool,
 ) -> Result<String, Fail> {
     // SAFETY: the unpooled descriptor addresses the run for this call only; the push
     // below replaces it with the pooled copy, and an error discards it.
-    let mut str_: String = unsafe { String::new_c(bytes.as_ptr(), bytes.len()) };
+    let mut str_: String = String::from_run(bytes, bytes.len());
     push_string_place_str(pool, StringView::from_mut(&mut str_), raw)?;
     Ok(str_)
 }
@@ -891,13 +827,13 @@ pub(crate) fn push_string_run(
 /// `ufbxi_push_string(pool, str, length, NULL, raw)` for a scratch run; `None` is C's
 /// null result.
 #[inline(always)]
-pub(crate) fn push_string_checked(
+pub(crate) fn push_string_checked<M: Mode>(
     pool: &StringPoolView,
-    bytes: crate::native::view::Run<'_, u8>,
+    bytes: Run<'_, u8, M>,
     raw: bool,
 ) -> Option<String> {
     // SAFETY: the run covers `len` readable bytes, which are copied into the pool.
-    unsafe { push_string_imp(pool, String::new_c(bytes.as_ptr(), bytes.len()), true, raw) }
+    unsafe { push_string_imp(pool, String::from_run(bytes, bytes.len()), true, raw) }
 }
 
 // ufbx.c:5258-5262 `ufbxi_push_string_place_str`
@@ -1760,7 +1696,7 @@ mod tests {
     use crate::generated::UnicodeErrorHandling;
     use crate::native::allocator::{init_ator, Allocator, AllocatorView, NO_ATOR_OPTS};
     use crate::native::buf::{buf_free, BufView};
-    use crate::native::hash::{map_init, MapView};
+
     use crate::prelude::Blob;
     use core::mem::MaybeUninit;
 
@@ -1805,12 +1741,7 @@ mod tests {
         // releases the map through it; `map_cmp_string` takes no user data, so
         // the null `user` is what it expects.
         unsafe {
-            map_init(
-                MapView::from_mut(&mut fx.pool.map),
-                AllocatorView::from_ptr(ator),
-                map_cmp_string,
-                core::ptr::null_mut(),
-            );
+            View::from_mut(&mut fx.pool.map).init(AllocatorView::from_ptr(ator));
         }
         fx.pool.initial_size = 64; // ufbx.c:7187 `string_pool.initial_size = 1024` (smaller for tests)
         fx.pool.error_handling = handling;
@@ -1820,12 +1751,7 @@ mod tests {
 
     fn free_fixture(fx: &mut Fixture) {
         buf_free(BufView::from_mut(&mut fx.pool.buf));
-        // SAFETY: single teardown — each test builds its own fixture and calls
-        // `free_fixture` once at its end, so this is the only release of that
-        // pool's `temp_str`.
-        unsafe {
-            string_pool_temp_free(StringPoolView::from_mut(&mut fx.pool));
-        }
+        string_pool_temp_free(StringPoolView::from_mut(&mut fx.pool));
         assert_eq!(fx.ator.current_size, 0);
     }
 
@@ -2222,15 +2148,11 @@ mod tests {
 
     #[test]
     fn test_map_cmp_string() {
-        unsafe {
-            let a = s(b"abc");
-            let b = s(b"abd");
-            let pa = &a as *const String as *const c_void;
-            let pb = &b as *const String as *const c_void;
-            assert!(map_cmp_string(core::ptr::null_mut(), pa, pb) < 0);
-            assert!(map_cmp_string(core::ptr::null_mut(), pb, pa) > 0);
-            assert_eq!(map_cmp_string(core::ptr::null_mut(), pa, pa), 0);
-        }
+        let a = s(b"abc");
+        let b = s(b"abd");
+        assert!(map_cmp_string(&a, &b) < 0);
+        assert!(map_cmp_string(&b, &a) > 0);
+        assert_eq!(map_cmp_string(&a, &a), 0);
     }
 
     #[test]

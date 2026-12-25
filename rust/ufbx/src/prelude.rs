@@ -1017,7 +1017,10 @@ impl String {
         allow(dead_code)
     )]
     #[inline(always)]
-    pub(crate) fn from_run(run: crate::native::view::Run<'_, u8>, length: usize) -> String {
+    pub(crate) fn from_run<M: crate::native::view::Mode>(
+        run: crate::native::view::Run<'_, u8, M>,
+        length: usize,
+    ) -> String {
         assert!(length <= run.len());
         // SAFETY: the first `length` bytes of the run, checked above.
         unsafe { String::new_c(run.as_ptr(), length) }

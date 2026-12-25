@@ -215,9 +215,9 @@ use crate::generated::{
 use crate::native::api::{
     compute_normals_run, coordinate_axes_valid, euler_to_quat, find_blob_len,
     find_bool_len as api_find_bool_len, find_int_len as api_find_int_len, find_prop_concat,
-    find_prop_len, find_prop_texture_entry, find_real_len as api_find_real_len,
+    find_prop_len, find_prop_texture_len, find_real_len as api_find_real_len,
     find_shader_prop_bindings_len, find_shader_texture_input_len, find_string_len,
-    find_vec3_len as api_find_vec3_len, generate_normal_mapping_run, get_bone_pose_entry,
+    find_vec3_len as api_find_vec3_len, generate_normal_mapping_run, get_bone_pose,
     matrix_for_normals, matrix_invert, matrix_mul, matrix_to_transform, quat_rotate_vec3,
     transform_direction, transform_position, transform_to_matrix, EMPTY_BLOB, EMPTY_STRING,
     IDENTITY_MATRIX, IDENTITY_QUAT, IDENTITY_TRANSFORM, ZERO_VEC3,
@@ -241,9 +241,9 @@ use crate::native::parse::{
 #[cfg(feature = "regression")]
 use crate::native::parse::{is_quat_equal, is_vec3_equal};
 use crate::native::platform::{
-    f64_to_i64, macro_lower_bound_eq, macro_stable_sort_run, math, max32, max_sz, min32, min_sz,
-    pack_version, stable_sort_run, ufbx_assert, ufbxi_dev_assert, ufbxi_ignore,
-    ufbxi_regression_assert, ufbxi_string_literal, ufbxi_unreachable, unstable_sort_run, NO_INDEX,
+    f64_to_i64, macro_lower_bound_eq, macro_stable_sort, math, max32, max_sz, min32, min_sz,
+    pack_version, stable_sort, ufbx_assert, ufbxi_dev_assert, ufbxi_ignore,
+    ufbxi_regression_assert, ufbxi_string_literal, ufbxi_unreachable, unstable_sort, NO_INDEX,
 };
 use crate::native::read::{
     deduplicate_properties, find_fbx_id, fix_index, init_synthetic_vec3_prop, mesh_part_add_face,
@@ -1330,10 +1330,10 @@ pub(crate) fn sort_name_elements(
 ) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(name_elems.len().wrapping_mul(size_of::<NameElement>())),
+        uc.tmp_arr().grow(uc.ator_tmp_view(), name_elems.len().wrapping_mul(size_of::<NameElement>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_name_element)))"
     );
-    macro_stable_sort_run(32, name_elems, uc.tmp_arr_run(), cmp_name_element_less);
+    macro_stable_sort(32, name_elems, uc.tmp_arr().run(), cmp_name_element_less);
     Ok(())
 }
 
@@ -1377,10 +1377,10 @@ pub(crate) fn cmp_node_less<M: crate::native::view::Mode>(
 pub(crate) fn sort_node_ptrs(uc: &Context, nodes: Run<'_, Ref<Node>>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(nodes.len().wrapping_mul(size_of::<*mut Node>())),
+        uc.tmp_arr().grow(uc.ator_tmp_view(), nodes.len().wrapping_mul(size_of::<*mut Node>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_node*)))"
     );
-    macro_stable_sort_run(32, nodes, uc.tmp_arr_run(), |a, b| {
+    macro_stable_sort(32, nodes, uc.tmp_arr().run(), |a, b| {
         cmp_node_less(a.copied().view::<Const>(), b.copied().view::<Const>())
     });
     Ok(())
@@ -1415,15 +1415,15 @@ pub(crate) fn sort_tmp_material_textures(
 ) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(mat_texs
+        uc.tmp_arr().grow(uc.ator_tmp_view(), mat_texs
                     .len()
                     .wrapping_mul(size_of::<TmpMaterialTexture>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_tmp_material_texture)))"
     );
-    macro_stable_sort_run(
+    macro_stable_sort(
         32,
         mat_texs,
-        uc.tmp_arr_run(),
+        uc.tmp_arr().run(),
         cmp_tmp_material_texture_less,
     );
     Ok(())
@@ -1475,12 +1475,12 @@ pub(crate) fn sort_connections(
     ufbx_assert!(index < 2);
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(connections
+        uc.tmp_arr().grow(uc.ator_tmp_view(), connections
                     .len()
                     .wrapping_mul(size_of::<Connection>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_connection)))"
     );
-    macro_stable_sort_run(32, connections, uc.tmp_arr_run(), |a, b| {
+    macro_stable_sort(32, connections, uc.tmp_arr().run(), |a, b| {
         cmp_connection_less(a, b, index)
     });
     Ok(())
@@ -2925,10 +2925,10 @@ pub(crate) fn cmp_anim_prop_less<M: crate::native::view::Mode>(
 pub(crate) fn sort_anim_props(uc: &Context, aprops: Run<'_, AnimProp>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(aprops.len().wrapping_mul(size_of::<AnimProp>())),
+        uc.tmp_arr().grow(uc.ator_tmp_view(), aprops.len().wrapping_mul(size_of::<AnimProp>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_anim_prop)))"
     );
-    macro_stable_sort_run(32, aprops, uc.tmp_arr_run(), cmp_anim_prop_less);
+    macro_stable_sort(32, aprops, uc.tmp_arr().run(), cmp_anim_prop_less);
     Ok(())
 }
 
@@ -2952,12 +2952,12 @@ pub(crate) fn sort_material_textures(
 ) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(textures
+        uc.tmp_arr().grow(uc.ator_tmp_view(), textures
                     .len()
                     .wrapping_mul(size_of::<MaterialTexture>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_material_texture)))"
     );
-    stable_sort_run(32, textures, uc.tmp_arr_run(), material_texture_less);
+    stable_sort(32, textures, uc.tmp_arr().run(), material_texture_less);
     Ok(())
 }
 
@@ -2995,15 +2995,15 @@ pub(crate) fn find_anim_prop_start<'a, M: Mode>(
 pub(crate) fn sort_bone_poses(uc: &Context, pose: &View<Pose>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(pose.bone_poses_view()
+        uc.tmp_arr().grow(uc.ator_tmp_view(), pose.bone_poses_view()
                     .count()
                     .wrapping_mul(size_of::<BonePose>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (pose->bone_poses.count * sizeof(ufbx_bone_pose)))"
     );
-    stable_sort_run(
+    stable_sort(
         16,
         Run::from_list(pose.bone_poses_view()),
-        uc.tmp_arr_run(),
+        uc.tmp_arr().run(),
         bone_pose_less,
     );
     Ok(())
@@ -3022,7 +3022,7 @@ pub(crate) fn sort_bone_poses(uc: &Context, pose: &View<Pose>) -> Result<(), Fai
 pub(crate) fn sort_skin_weights(uc: &Context, skin: &View<SkinDeformer>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(skin.max_weights_per_vertex()
+        uc.tmp_arr().grow(uc.ator_tmp_view(), skin.max_weights_per_vertex()
                     .wrapping_mul(size_of::<SkinWeight>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (skin->max_weights_per_vertex * sizeof(ufbx_skin_weight)))"
     );
@@ -3032,7 +3032,7 @@ pub(crate) fn sort_skin_weights(uc: &Context, skin: &View<SkinDeformer>) -> Resu
         let v: &View<SkinVertex> = skin.vertices_view().at(i);
         let weights = Run::from_list(skin.weights_view())
             .subrun(v.weight_begin() as usize, v.num_weights() as usize);
-        macro_stable_sort_run(32, weights, uc.tmp_arr_run(), |a, b| {
+        macro_stable_sort(32, weights, uc.tmp_arr().run(), |a, b| {
             a.weight() > b.weight()
         });
     }
@@ -3057,12 +3057,12 @@ pub(crate) fn sort_blend_keyframes(
 ) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(keyframes
+        uc.tmp_arr().grow(uc.ator_tmp_view(), keyframes
                     .len()
                     .wrapping_mul(size_of::<BlendKeyframe>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_blend_keyframe)))"
     );
-    stable_sort_run(32, keyframes, uc.tmp_arr_run(), blend_keyframe_less);
+    stable_sort(32, keyframes, uc.tmp_arr().run(), blend_keyframe_less);
     Ok(())
 }
 
@@ -3934,7 +3934,7 @@ pub(crate) fn fetch_mapping_maps(
                     }
                 }
                 if (mapping_flags & SHADER_FEATURE_IF_TEXTURE as u32) != 0 {
-                    if find_prop_texture_entry(Some(material), name_bytes).is_some() {
+                    if find_prop_texture_len(Some(material), name_bytes).is_some() {
                         feature.set_enabled(true);
                     }
                 }
@@ -4000,7 +4000,7 @@ pub(crate) fn fetch_mapping_maps(
             }
 
             if (flags & MAPPING_FETCH_TEXTURE) != 0 {
-                if let Some(entry) = find_prop_texture_entry(Some(material), name_bytes) {
+                if let Some(entry) = find_prop_texture_len(Some(material), name_bytes) {
                     map.set_texture(Some(entry.texture()));
                     map.set_texture_enabled(true);
                 }
@@ -5114,7 +5114,7 @@ pub(crate) fn finalize_shader_texture<'a>(
         // Use `uc->tmp_arr` to store the texture inputs so we can search them while we insert new ones.
         ufbxi_check!(
                 uc,
-                uc.grow_tmp_arr(
+                uc.tmp_arr().grow(uc.ator_tmp_view(),
                     num_inputs.wrapping_add(1)
                         .wrapping_mul(size_of::<ShaderTextureInput>()),
                 ),
@@ -5461,11 +5461,16 @@ fn deduplicate_textures<'a>(
 
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(count.wrapping_mul(size_of::<OrderedTexture>())),
+        uc.tmp_arr().grow(uc.ator_tmp_view(), count.wrapping_mul(size_of::<OrderedTexture>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_ordered_texture)))"
     );
 
-    stable_sort_run(16, textures, uc.tmp_arr_run(), ordered_texture_less_texture);
+    stable_sort(
+        16,
+        textures,
+        uc.tmp_arr().run(),
+        ordered_texture_less_texture,
+    );
 
     // Remove adjacent duplicates
     let mut dst_ix: usize = 0;
@@ -5484,7 +5489,7 @@ fn deduplicate_textures<'a>(
     }
 
     let textures = textures.subrun(0, dst_ix);
-    stable_sort_run(16, textures, uc.tmp_arr_run(), ordered_texture_less_order);
+    stable_sort(16, textures, uc.tmp_arr().run(), ordered_texture_less_order);
 
     Ok(textures)
 }
@@ -5896,7 +5901,7 @@ pub(crate) fn flip_winding(uc: &Context, mesh: &View<Mesh>) -> Result<(), Fail> 
     if mesh.edges().count > 0 {
         ufbxi_check!(
             uc,
-            uc.grow_tmp_arr(mesh.num_indices().wrapping_add(1).wrapping_mul(size_of::<u32>())),
+            uc.tmp_arr().grow(uc.ator_tmp_view(), mesh.num_indices().wrapping_add(1).wrapping_mul(size_of::<u32>())),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), ((mesh->num_indices + 1) * sizeof(uint32_t)))"
         );
         // C: `uint32_t *index_mapping = (uint32_t*)uc->tmp_arr + 1;` — the
@@ -6245,10 +6250,10 @@ pub(crate) fn absolute_to_relative_path(
 
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(max_length),
+        uc.tmp_arr().grow(uc.ator_tmp_view(), max_length),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (max_length))"
     );
-    let tmp: Run<'_, u8> = uc.tmp_arr_run().subrun(0, max_length);
+    let tmp: Run<'_, u8> = uc.tmp_arr().run().subrun(0, max_length);
     let mut tmp_length: usize = 0;
 
     let mut rel_begin: usize = 0;
@@ -6377,10 +6382,10 @@ pub(crate) fn file_content_less(
 pub(crate) fn sort_file_contents(uc: &Context, content: Run<'_, FileContent>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.grow_tmp_arr(content.len().wrapping_mul(size_of::<FileContent>())),
+        uc.tmp_arr().grow(uc.ator_tmp_view(), content.len().wrapping_mul(size_of::<FileContent>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_file_content)))"
     );
-    stable_sort_run(32, content, uc.tmp_arr_run(), file_content_less);
+    stable_sort(32, content, uc.tmp_arr().run(), file_content_less);
     Ok(())
 }
 
@@ -6679,7 +6684,7 @@ pub(crate) fn finalize_mesh_material(
         for i in 0..num_parts {
             usage_order.at(i).write_value(i as u32);
         }
-        unstable_sort_run(Run::from_list(usage_order), |a, b| {
+        unstable_sort(Run::from_list(usage_order), |a, b| {
             material_part_usage_less(Run::from_list(mesh.material_parts_view()), a, b)
         });
     }
@@ -9654,7 +9659,7 @@ pub(crate) fn update_pose(pose_view: &PoseView) {
         let node: &NodeView = bone.bone_node_view();
 
         let mut parent_to_world: Matrix = IDENTITY_MATRIX;
-        if let Some(bone_pose) = get_bone_pose_entry(Some(pose_view), node.parent_view()) {
+        if let Some(bone_pose) = get_bone_pose(Some(pose_view), node.parent_view()) {
             parent_to_world = bone_pose.bone_to_world();
         } else if let Some(parent) = node.parent_view() {
             // The parent view projects a live scene node's own matrix, which

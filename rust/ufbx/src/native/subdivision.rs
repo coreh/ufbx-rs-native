@@ -19,10 +19,10 @@ use crate::generated::{Error, Mesh, RawSubdivideOpts};
 #[cfg(feature = "subdivision")]
 use crate::generated::{Vec2, Vec3, Vec4};
 #[cfg(feature = "subdivision")]
-use crate::native::allocator::{does_overflow, free, free_ator, grow_array, init_ator, Allocator};
+use crate::native::allocator::{does_overflow, free_ator, init_ator, Allocator};
 #[cfg(feature = "subdivision")]
 use crate::native::api::{
-    catch_topo_next_vertex_edge_run, catch_topo_prev_vertex_edge_run, compute_normals_run,
+    catch_topo_next_vertex_edge, catch_topo_prev_vertex_edge, compute_normals_run,
     generate_normal_mapping_run, get_vertex_real, ZERO_VEC3,
 };
 #[cfg(feature = "subdivision")]
@@ -35,7 +35,7 @@ use crate::native::error::{ufbxi_fmt_err_info, ufbxi_report_err_msg};
 use crate::native::parse::{finish_imp, FinishedImp, ImpHandle, MeshImp, Refcount, SceneImp};
 #[cfg(feature = "subdivision")]
 use crate::native::platform::{
-    max_sz, min_sz, ufbx_assert, ufbxi_dev_assert, ufbxi_unreachable, unstable_sort_run, NO_INDEX,
+    max_sz, min_sz, ufbx_assert, ufbxi_dev_assert, ufbxi_unreachable, unstable_sort, NO_INDEX,
 };
 #[cfg(feature = "subdivision")]
 use crate::native::read::{finalize_mesh, patch_mesh_reals, ref_ptr, update_face_groups};
@@ -242,8 +242,7 @@ pub(crate) struct InnerSubdivideContext {
     pub tmp: Buf,
     pub source: Buf,
 
-    pub inputs: *mut SubdivideInput,
-    pub inputs_cap: usize,
+    pub inputs: crate::native::allocator::GrowArray<SubdivideInput>,
 
     pub tmp_vertex_weights: List<Real>,
     pub tmp_weights: List<SubdivisionWeight>,
@@ -443,35 +442,6 @@ impl SubdivideContext {
         view_raw_mut!(self, opts)
     }
 
-    // `inputs_cap` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn inputs_cap_mut_ptr(&self) -> *mut usize {
-        view_raw_mut!(self, inputs_cap)
-    }
-
-    // `inputs` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn inputs_mut_ptr(&self) -> *mut *mut SubdivideInput {
-        view_raw_mut!(self, inputs)
-    }
-
-    /// C: `ufbxi_grow_array(ator, &inputs, &inputs_cap, n)` on this context's own slots.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn grow_inputs(&self, n: usize) -> bool {
-        // SAFETY: `inputs`/`inputs_cap` are the paired buffer/capacity slots of this
-        // context, only ever grown here through the one allocator named below
-        // (and freed through it), starting from `(null, 0)`.
-        unsafe {
-            grow_array::<SubdivideInput>(
-                self.ator_tmp_view(),
-                self.inputs_mut_ptr(),
-                self.inputs_cap_mut_ptr(),
-                n,
-            )
-        }
-    }
-
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn error_mut_ptr(&self) -> *mut Error {
@@ -543,16 +513,10 @@ impl SubdivideContext {
         view_project_mut!(self, tmp_vertex_weights)
     }
 
-    // `inputs_cap` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn inputs_cap(&self) -> usize {
-        view_read!(self, inputs_cap)
-    }
-
     // `inputs` — scalar value accessor.
     #[inline(always)]
-    pub(crate) fn inputs(&self) -> *mut SubdivideInput {
-        view_read!(self, inputs)
+    pub(crate) fn inputs(&self) -> &View<crate::native::allocator::GrowArray<SubdivideInput>> {
+        view_project_mut!(self, inputs)
     }
 
     // `topo` — typed VIEW handle over the list slot.
@@ -797,7 +761,7 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
         i += 1;
     }
 
-    unstable_sort_run(tmp_weights.subrun(0, num_weights), subdivision_weight_less);
+    unstable_sort(tmp_weights.subrun(0, num_weights), subdivision_weight_less);
 
     if sc.max_vertex_weights() != usize::MAX {
         num_weights = min_sz(sc.max_vertex_weights(), num_weights);
@@ -995,19 +959,12 @@ pub(crate) fn subdivide_layer<'a>(
     let min_inputs: usize = max_sz(32, mesh.max_face_triangles().wrapping_add(2));
     ufbxi_check_err!(
         sc.error_view(),
-        sc.grow_inputs(min_inputs),
+        sc.inputs().grow(sc.ator_tmp_view(), min_inputs),
         "ufbxi_grow_array_size((&sc->ator_tmp), sizeof(**(&sc->inputs)), (&sc->inputs), (&sc->inputs_cap), (min_inputs))"
     );
-    let mut inputs: *mut SubdivideInput = sc.inputs();
-    // C indexes `inputs[]`, the local copy of `sc->inputs`, in place.
-    // SAFETY (every use below): `ptr` is the local `inputs`, last read from
-    // `sc.inputs()` after a grow to at least `num` slots, and nothing else touches the
-    // scratch array while the run is used. The one exception is the C-parity write
-    // after the unrefreshed grow, described there.
-    let slots = |ptr: *mut SubdivideInput, num: usize| unsafe {
-        Run::<SubdivideInput>::from_raw_parts(ptr, num)
-    };
-    let inputs_write = slots(inputs, min_inputs);
+    // C-parity: the local copy of `sc->inputs`, only refreshed where C does it.
+    let mut inputs: Run<'_, SubdivideInput> = sc.inputs().run();
+    let inputs_write = inputs.subrun(0, min_inputs);
 
     // Assume initially unique per vertex, remove if not the case
     let mut unique_per_vertex = true;
@@ -1222,7 +1179,7 @@ pub(crate) fn subdivide_layer<'a>(
         // C: `for (uint32_t cur = start;;)`
         let mut cur: u32 = start;
         loop {
-            let prev = catch_topo_prev_vertex_edge_run(None, topo_view, cur);
+            let prev = catch_topo_prev_vertex_edge(None, topo_view, cur);
             if prev == NO_INDEX {
                 start = cur;
                 break;
@@ -1283,7 +1240,7 @@ pub(crate) fn subdivide_layer<'a>(
                 );
                 let f0 = value_at(face_value_bytes, start_topo.face(), stride).as_ptr();
 
-                let inputs = slots(inputs, 4);
+                let inputs = inputs.subrun(0, 4);
                 inputs.at(0).set_data(v0 as *const c_void);
                 inputs.at(1).set_data(e0 as *const c_void);
                 inputs.at(2).set_data(e1 as *const c_void);
@@ -1327,14 +1284,14 @@ pub(crate) fn subdivide_layer<'a>(
             if start_split {
                 // We need to special case if the first edge is split as we have
                 // handled it already in the code above..
-                start = catch_topo_next_vertex_edge_run(None, topo_view, start);
+                start = catch_topo_next_vertex_edge(None, topo_view, start);
                 num_split += 1;
             } else {
                 // Follow vertex edges until we either hit a topological/split boundary
                 // or loop back to the left edge we accounted for in `start_prev`
                 let mut cur: u32 = start;
                 loop {
-                    cur = catch_topo_next_vertex_edge_run(None, topo_view, cur);
+                    cur = catch_topo_next_vertex_edge(None, topo_view, cur);
 
                     // Topological boundary: Finished
                     if cur == NO_INDEX {
@@ -1358,7 +1315,7 @@ pub(crate) fn subdivide_layer<'a>(
                     if cur == end_edge && !split {
                         ufbxi_check_err!(
                             sc.error_view(),
-                            sc.grow_inputs(num_inputs.wrapping_add(1)),
+                            sc.inputs().grow(sc.ator_tmp_view(), num_inputs.wrapping_add(1)),
                             "ufbxi_grow_array_size((&sc->ator_tmp), sizeof(**(&sc->inputs)), (&sc->inputs), (&sc->inputs_cap), (num_inputs + 1))"
                         );
                         let f0 = value_at(face_value_bytes, cur_topo.face(), stride).as_ptr();
@@ -1366,16 +1323,10 @@ pub(crate) fn subdivide_layer<'a>(
                         // `sc->inputs` after this grow (unlike the paired grow
                         // below) — the stale pointer is written through
                         // verbatim.
-                        // C-parity safety: the grow above sized `sc`'s array to at least
-                        // `num_inputs + 1` slots, but this write goes through
-                        // the pre-grow `inputs` local, so slot `num_inputs` is
-                        // live only when the grow did not reallocate
-                        // (`inputs_cap == num_inputs` on entry is reachable,
-                        // making the pointer stale) — the upstream
-                        // stale-pointer write is mirrored verbatim.
-                        slots(inputs, num_inputs + 1)
-                            .at(num_inputs)
-                            .set_data(f0 as *const c_void);
+                        // Where the grow moved the array, `num_inputs` is
+                        // one past the end of the old run and this panics; C
+                        // writes into the freed block.
+                        inputs.at(num_inputs).set_data(f0 as *const c_void);
                         start = NO_INDEX;
                         num_inputs += 1;
                         break;
@@ -1396,17 +1347,16 @@ pub(crate) fn subdivide_layer<'a>(
                     {
                         ufbxi_check_err!(
                             sc.error_view(),
-                            sc.grow_inputs(num_inputs.wrapping_add(2)),
+                            sc.inputs().grow(sc.ator_tmp_view(), num_inputs.wrapping_add(2)),
                             "ufbxi_grow_array_size((&sc->ator_tmp), sizeof(**(&sc->inputs)), (&sc->inputs), (&sc->inputs_cap), (num_inputs + 2))"
                         );
-                        inputs = sc.inputs();
+                        inputs = sc.inputs().run();
 
                         let e0: *const u8 = input
                             .value(input.indices.copy_at(cur_topo.next() as usize))
                             .as_ptr();
                         let f0 = value_at(face_value_bytes, cur_topo.face(), stride).as_ptr();
 
-                        let inputs = slots(inputs, num_inputs + 2);
                         inputs.at(num_inputs + 0).set_data(e0 as *const c_void);
                         inputs.at(num_inputs + 1).set_data(f0 as *const c_void);
                         num_inputs += 2;
@@ -1416,7 +1366,7 @@ pub(crate) fn subdivide_layer<'a>(
                     // If we landed at a split edge advance to the next one
                     // and continue from there in the outer loop
                     if split {
-                        start = catch_topo_next_vertex_edge_run(None, topo_view, cur);
+                        start = catch_topo_next_vertex_edge(None, topo_view, cur);
                         num_split += 1;
                         break;
                     }
@@ -1427,7 +1377,7 @@ pub(crate) fn subdivide_layer<'a>(
                 start = NO_INDEX;
             }
 
-            let inputs_run = slots(inputs, num_inputs);
+            let inputs_run = inputs.subrun(0, num_inputs);
 
             // Weights for various subdivision masks
             let fe_weight: Real = 1.0 / (valence.wrapping_mul(valence) as Real);
@@ -1530,7 +1480,7 @@ pub(crate) fn subdivide_layer<'a>(
                 sc.error_view(),
                 sum(
                     value_at(vertex_values_write, value_index, stride),
-                    slots(inputs, num_inputs)
+                    inputs.subrun(0, num_inputs)
                 ),
                 "sum_fn(sum_user, dst, inputs, num_inputs)"
             );
@@ -1549,7 +1499,7 @@ pub(crate) fn subdivide_layer<'a>(
             let src: *const u8 = input.value(input.indices.copy_at(old_ix)).as_ptr();
             let dst = value_at(vertex_values_write, ix, stride);
 
-            slots(inputs, 1).write_at(
+            inputs.subrun(0, 1).write_at(
                 0,
                 SubdivideInput {
                     data: src as *const c_void,
@@ -1558,7 +1508,7 @@ pub(crate) fn subdivide_layer<'a>(
             );
             ufbxi_check_err!(
                 sc.error_view(),
-                sum(dst, slots(inputs, 1)),
+                sum(dst, inputs.subrun(0, 1)),
                 "sum_fn(sum_user, dst, inputs, 1)"
             );
         }
@@ -2732,10 +2682,7 @@ pub(crate) unsafe fn subdivide_mesh(
     // return below.
     let result = subdivide_mesh_imp(sc, level);
 
-    // SAFETY: `ator_tmp_view()`/`inputs()`/`inputs_cap()` are `sc`'s own
-    // allocator and the `inputs` array (with its capacity) it allocated, the
-    // free contract.
-    unsafe { free::<SubdivideInput>(Some(sc.ator_tmp_view()), sc.inputs(), sc.inputs_cap()) };
+    sc.inputs().free(sc.ator_tmp_view());
     buf_free(sc.tmp_view());
     buf_free(sc.source_view());
 

@@ -541,15 +541,6 @@ const _: () = {
 
 // -- Swap
 
-// ufbx.c:1305-1311 scratch union `{ void *align_ptr; uintptr_t align_uptr;
-// uint64_t align_u64; char data[256]; }` — an alignment device (PORTING.md
-// "Unions" table).
-#[repr(C, align(8))]
-#[derive(Clone, Copy)]
-pub(crate) struct SwapScratch {
-    pub(crate) data: [u8; 256],
-}
-
 // ufbx.c:1293-1316 `ufbxi_swap`
 // C aliasing-branch guard comment (ufbx.c:1295): "CHERI needs to copy pointer
 // metadata tag bits.."
@@ -560,21 +551,20 @@ pub(crate) struct SwapScratch {
 // dev-build parity with the aliasing branch actually compiled by real C
 // builds, its dev-assert (`size % 4 == 0` and 4-aligned pointers, ufbx.c:1296)
 // is checked here alongside the portable branch's `size <= sizeof(tmp)`
-// (ufbx.c:1312), which the scratch copy additionally requires.
+// (ufbx.c:1312, the size of the scratch union in ufbx.c:1305-1311).
+//
+// `size` is the element type's, so the `void*` pair is a pair of typed slots.
 #[inline(always)]
-pub(crate) unsafe fn swap(a: *mut u8, b: *mut u8, size: usize) {
-    let mut tmp = core::mem::MaybeUninit::<SwapScratch>::uninit();
-    ufbxi_dev_assert!(size % 4 == 0 && (a as usize) % 4 == 0 && (b as usize) % 4 == 0);
-    ufbxi_dev_assert!(size <= size_of::<SwapScratch>());
-    // SAFETY: `tmp` is a live local `MaybeUninit<SwapScratch>`, so projecting
-    // its `data` array yields a writable `[u8; 256]` base pointer.
-    let tmp_data = unsafe { (*tmp.as_mut_ptr()).data.as_mut_ptr() };
-    // SAFETY (all three): caller contract — `a` and `b` are disjoint regions of
-    // `size` readable+writable bytes, and `size <= size_of::<SwapScratch>()`
-    // (dev-asserted above) bounds every copy into the scratch array.
-    unsafe { core::ptr::copy_nonoverlapping(a as *const u8, tmp_data, size) };
-    unsafe { core::ptr::copy_nonoverlapping(b as *const u8, a, size) };
-    unsafe { core::ptr::copy_nonoverlapping(tmp_data as *const u8, b, size) };
+pub(crate) fn swap<T>(a: Run<'_, T>, b: Run<'_, T>) {
+    let mut tmp = MaybeUninit::<[T; 1]>::uninit();
+    let tmp = Run::from_uninit(&mut tmp);
+    ufbxi_dev_assert!(
+        size_of::<T>() % 4 == 0 && (a.as_ptr() as usize) % 4 == 0 && (b.as_ptr() as usize) % 4 == 0
+    );
+    ufbxi_dev_assert!(size_of::<T>() <= 256);
+    tmp.copy_from(a);
+    a.copy_from(b);
+    b.copy_from(tmp);
 }
 
 // -- Utility (ufbx.c:1082-1348)
@@ -762,23 +752,15 @@ pub(crate) fn to_size(delta: isize) -> usize {
 // `stable_sort` below — the insertion pass here copies `src[0] = dst[i]`
 // unconditionally and has NO early-out, and the merge tails are element loops,
 // not bulk memcpys. Do not unify.
-pub(crate) unsafe fn macro_stable_sort<T: Copy>(
+pub(crate) fn macro_stable_sort<T: Copy, U>(
     linear_size: usize,
-    data: *mut T,
-    tmp: *mut T,
-    size: usize,
-    mut cmp_lambda: impl FnMut(*const T, *const T) -> bool,
+    data: Run<'_, T>,
+    tmp: Run<'_, U>,
+    mut cmp_lambda: impl FnMut(&View<T, Const>, &View<T, Const>) -> bool,
 ) {
-    // Caller contract for every pointer op below: `data` addresses `size`
-    // writable, aligned, initialized `T`s; `tmp` addresses `size` writable,
-    // aligned `T`s (scratch — every slot is read only after this fn writes it,
-    // matching ufbx.c:1141 "at least the same size and alignment as `m_data`");
-    // the two runs are disjoint, one allocation each. `src`/`dst` are those two
-    // bases (swapped between merge passes), and every index used below is
-    // `< size`.
-    let mut src: *mut T = tmp;
-    let data: *mut T = data;
-    let mut dst: *mut T = data;
+    let size = data.len();
+    let mut src: Run<'_, T> = sort_scratch(data, tmp);
+    let mut dst: Run<'_, T> = data;
     let mut block_size = clamp_linear_threshold(linear_size);
     // Insertion sort in `m_linear_size` blocks
     let mut base = 0usize;
@@ -790,24 +772,17 @@ pub(crate) unsafe fn macro_stable_sort<T: Copy>(
         let mut i = base + 1;
         while i < i_end {
             let mut j = i;
-            // SAFETY: run contract; `i < i_end <= size`, and `src` is the base
-            // element of the scratch run.
-            unsafe { *src = *dst.add(i) }; // mi_src[0] = mi_dst[mi_i];
+            src.write_at(0, dst.copy_at(i)); // mi_src[0] = mi_dst[mi_i];
             while j != base {
-                // `src` is the scratch base element written just above.
-                let a: *const T = src;
-                // SAFETY: run contract; `base < j <= i < size`, so `j - 1 < size`.
-                let b: *const T = unsafe { dst.add(j - 1) };
+                let a = src.as_const().at(0);
+                let b = dst.as_const().at(j - 1);
                 if !cmp_lambda(a, b) {
                     break;
                 }
-                // SAFETY: run contract; `base < j <= i < size` bounds both ends.
-                unsafe { *dst.add(j) = *dst.add(j - 1) };
+                dst.write_at(j, dst.copy_at(j - 1));
                 j -= 1;
             }
-            // SAFETY: run contract; `base <= j <= i < size`, and `src` holds the
-            // element lifted out at the top of this iteration.
-            unsafe { *dst.add(j) = *src };
+            dst.write_at(j, src.copy_at(0));
             i += 1;
         }
         base += block_size;
@@ -830,33 +805,23 @@ pub(crate) unsafe fn macro_stable_sort<T: Copy>(
             }
             // C: `(mi_i < mi_i_end) & (mi_j < mi_j_end)` — non-short-circuit.
             while (i < i_end) & (j < j_end) {
-                // SAFETY: run contract; `j < j_end <= size` and
-                // `i < i_end <= size` are the loop condition.
-                let (a, b) = unsafe { (src.add(j), src.add(i)) };
+                let (a, b) = (src.as_const().at(j), src.as_const().at(i));
                 if cmp_lambda(a, b) {
-                    // SAFETY: run contract; `k < size` (it advances once per
-                    // consumed source element of this merge pair), and `a` is
-                    // the in-bounds source pointer above.
-                    unsafe { *dst.add(k) = *a };
+                    dst.write_at(k, a.copied());
                     j += 1;
                 } else {
-                    // SAFETY: as above, for `b`.
-                    unsafe { *dst.add(k) = *b };
+                    dst.write_at(k, b.copied());
                     i += 1;
                 }
                 k += 1;
             }
             while i < i_end {
-                // SAFETY: run contract; `i < i_end <= size` is the loop
-                // condition and `k < size` as above.
-                unsafe { *dst.add(k) = *src.add(i) };
+                dst.write_at(k, src.copy_at(i));
                 k += 1;
                 i += 1;
             }
             while j < j_end {
-                // SAFETY: run contract; `j < j_end <= size` is the loop
-                // condition and `k < size` as above.
-                unsafe { *dst.add(k) = *src.add(j) };
+                dst.write_at(k, src.copy_at(j));
                 k += 1;
                 j += 1;
             }
@@ -865,10 +830,8 @@ pub(crate) unsafe fn macro_stable_sort<T: Copy>(
         block_size *= 2;
     }
     // Copy the result to `m_data` if we ended up in `m_tmp`
-    if dst != data {
-        // SAFETY: run contract — both runs hold `size` elements and are
-        // disjoint (`dst` is the `tmp` base here, per the guard).
-        unsafe { core::ptr::copy_nonoverlapping(dst as *const T, data, size) };
+    if dst.as_ptr() != data.as_ptr() {
+        data.copy_from(dst);
     }
 }
 
@@ -958,37 +921,23 @@ pub(crate) fn macro_upper_bound_eq(
 }
 
 // ufbx.c:1231 `typedef bool ufbxi_less_fn(void *user, const void *a, const void *b);`
-// C passes function designators (`&ufbxi_uv_set_less`) — fn pointers, never
-// closures (PORTING.md "Callbacks").
-pub(crate) type LessFn =
-    unsafe extern "C" fn(user: *mut c_void, a: *const c_void, b: *const c_void) -> bool;
+// Every sorted array has a known element type here, so the function pointer, its
+// `user` and the `stride` of the two sorts below become a typed comparison `less`.
 
 // ufbx.c:1233-1291 `ufbxi_stable_sort` (fn — NOT the macro above; different
 // algorithm: the insertion pass has an early-out `continue`, and the merge
 // tails are bulk memcpys. Do not unify. PORTING.md "Sorting & searching").
-// The sorts do not allocate — `in_tmp` is caller-supplied scratch.
+// The sorts do not allocate — `tmp` is caller-supplied scratch.
 #[inline(never)]
-pub(crate) unsafe fn stable_sort(
-    stride: usize,
+pub(crate) fn stable_sort<T, U>(
     linear_size: usize,
-    in_data: *mut c_void,
-    in_tmp: *mut c_void,
-    size: usize,
-    less_fn: LessFn,
-    less_user: *mut c_void,
+    data: Run<'_, T>,
+    tmp: Run<'_, U>,
+    less: impl Fn(&View<T, Const>, &View<T, Const>) -> bool,
 ) {
-    // C: `(void)linear_size;` (consumed only through the clamp macro, which
-    // ignores it under UFBX_DEBUG_BINARY_SEARCH/UFBX_REGRESSION).
-    let _ = linear_size;
-
-    // Caller contract for every pointer op below: `in_data` and `in_tmp` each
-    // address `size * stride` writable bytes in one allocation each, the two
-    // runs are disjoint, and `less_fn` accepts element pointers into either run
-    // paired with `less_user`. `src`/`dst` are those two bases (swapped between
-    // merge passes), and every index used below is `< size`.
-    let mut src: *mut u8 = in_tmp as *mut u8;
-    let data: *mut u8 = in_data as *mut u8;
-    let mut dst: *mut u8 = data;
+    let size = data.len();
+    let mut src: Run<'_, T> = sort_scratch(data, tmp);
+    let mut dst: Run<'_, T> = data;
     let mut block_size = clamp_linear_threshold(linear_size);
     // Insertion sort in `linear_size` blocks
     let mut base = 0usize;
@@ -1003,63 +952,31 @@ pub(crate) unsafe fn stable_sort(
             // C: { char *a = dst + i*stride, *b = dst + (i-1)*stride;
             //      if (!less_fn(less_user, a, b)) continue; }
             {
-                // SAFETY: run contract; `base < i < i_end <= size` bounds both
-                // elements.
-                let a = unsafe { dst.add(i * stride) };
-                let b = unsafe { dst.add((i - 1) * stride) };
-                // SAFETY: `a`/`b` are element pointers into the run `less_fn`
-                // was handed with `less_user`.
-                if !unsafe { less_fn(less_user, a as *const c_void, b as *const c_void) } {
+                let a = dst.as_const().at(i);
+                let b = dst.as_const().at(i - 1);
+                if !less(a, b) {
                     i += 1;
                     continue;
                 }
             }
 
             let mut j = i - 1;
-            // SAFETY: run contract; `i < size`, and `src` is the disjoint
-            // scratch base with at least `stride` writable bytes — this copy
-            // lifts element `i` into it.
             // memcpy(src, dst + i * stride, stride);
-            unsafe {
-                core::ptr::copy_nonoverlapping(dst.add(i * stride) as *const u8, src, stride)
-            };
-            // SAFETY: run contract; `j = i - 1 < i < size`, and the two element
-            // slots are distinct, so the copy ranges do not overlap.
+            src.subrun(0, 1).copy_from(dst.subrun(i, 1));
             // memcpy(dst + i * stride, dst + j * stride, stride);
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    dst.add(j * stride) as *const u8,
-                    dst.add(i * stride),
-                    stride,
-                );
-            }
+            dst.subrun(i, 1).copy_from(dst.subrun(j, 1));
             while j != base {
-                let a = src as *const c_void;
-                // SAFETY: run contract; `base < j < size`, so `j - 1 < size`.
-                let b = unsafe { dst.add((j - 1) * stride) };
-                // SAFETY: `a` is the scratch element and `b` an element of the
-                // run `less_fn` was handed with `less_user`.
-                if !unsafe { less_fn(less_user, a, b as *const c_void) } {
+                let a = src.as_const().at(0);
+                let b = dst.as_const().at(j - 1);
+                if !less(a, b) {
                     break;
                 }
-                // SAFETY: run contract; `base < j < size` bounds both distinct
-                // (hence non-overlapping) element slots.
                 // memcpy(dst + j * stride, dst + (j - 1) * stride, stride);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        dst.add((j - 1) * stride) as *const u8,
-                        dst.add(j * stride),
-                        stride,
-                    );
-                }
+                dst.subrun(j, 1).copy_from(dst.subrun(j - 1, 1));
                 j -= 1;
             }
-            // SAFETY: run contract; `base <= j < size`, and `src` is the
-            // disjoint scratch holding the lifted element.
             // memcpy(dst + j * stride, src, stride);
-            unsafe {
-                core::ptr::copy_nonoverlapping(src as *const u8, dst.add(j * stride), stride)
-            };
+            dst.subrun(j, 1).copy_from(src.subrun(0, 1));
             i += 1;
         }
         base += block_size;
@@ -1082,24 +999,11 @@ pub(crate) unsafe fn stable_sort(
             }
             // C: `(i < i_end) & (j < j_end)` — non-short-circuit.
             while (i < i_end) & (j < j_end) {
-                // SAFETY: run contract; `j < j_end <= size` and
-                // `i < i_end <= size` are the loop condition.
-                let (a, b) = unsafe { (src.add(j * stride), src.add(i * stride)) };
-                // SAFETY: `a`/`b` are element pointers into the run `less_fn`
-                // was handed with `less_user`.
-                if unsafe { less_fn(less_user, a as *const c_void, b as *const c_void) } {
-                    // SAFETY: run contract; `k < size` (it advances once per
-                    // consumed source element of this merge pair), and `src`
-                    // and `dst` are the two disjoint runs.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(a as *const u8, dst.add(k * stride), stride)
-                    };
+                if less(src.as_const().at(j), src.as_const().at(i)) {
+                    dst.subrun(k, 1).copy_from(src.subrun(j, 1));
                     j += 1;
                 } else {
-                    // SAFETY: as above, for `b`.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(b as *const u8, dst.add(k * stride), stride)
-                    };
+                    dst.subrun(k, 1).copy_from(src.subrun(i, 1));
                     i += 1;
                 }
                 k += 1;
@@ -1107,62 +1011,35 @@ pub(crate) unsafe fn stable_sort(
 
             // Bulk-memcpy merge tails (the macro variant uses element loops):
             // memcpy(dst + k * stride, src + i * stride, (i_end - i) * stride);
-            // SAFETY: run contract; the tail spans `i .. i_end <= size` in
-            // `src` and lands at `k .. k + (i_end - i) <= size` in the disjoint
-            // `dst`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src.add(i * stride) as *const u8,
-                    dst.add(k * stride),
-                    (i_end - i) * stride,
-                );
-            }
+            dst.subrun(k, i_end - i).copy_from(src.subrun(i, i_end - i));
             if j < j_end {
-                // SAFETY: run contract; the tail spans `j .. j_end <= size` in
-                // `src` and lands after the previous tail, still within `size`
-                // elements of the disjoint `dst`.
                 // memcpy(dst + (k + (i_end - i)) * stride, src + j * stride, (j_end - j) * stride);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src.add(j * stride) as *const u8,
-                        dst.add((k + (i_end - i)) * stride),
-                        (j_end - j) * stride,
-                    );
-                }
+                dst.subrun(k + (i_end - i), j_end - j)
+                    .copy_from(src.subrun(j, j_end - j));
             }
             base += block_size * 2;
         }
         block_size *= 2;
     }
     // Copy the result to `data` if we ended up in `tmp`
-    if dst != data {
-        // SAFETY: run contract — both runs span `size * stride` bytes and are
-        // disjoint (`dst` is the `tmp` base here, per the guard).
-        unsafe { core::ptr::copy_nonoverlapping(dst as *const u8, data, size * stride) };
+    if dst.as_ptr() != data.as_ptr() {
+        data.copy_from(dst);
     }
 }
 
 // ufbx.c:1318-1347 `ufbxi_unstable_sort` (heapsort; uses `ufbxi_swap`,
 // ported above in the `// -- Swap` section).
 #[inline(never)]
-pub(crate) unsafe fn unstable_sort(
-    in_data: *mut c_void,
-    size: usize,
-    stride: usize,
-    less_fn: LessFn,
-    less_user: *mut c_void,
+pub(crate) fn unstable_sort<T>(
+    data: Run<'_, T>,
+    less: impl Fn(&View<T, Const>, &View<T, Const>) -> bool,
 ) {
+    let size = data.len();
     if size <= 1 {
         return;
     }
 
-    // Caller contract for every pointer op below: `in_data` addresses
-    // `size * stride` writable bytes in one allocation, `stride` is the element
-    // size and is `<= size_of::<SwapScratch>()` (the `ufbxi_swap` scratch bound,
-    // ufbx.c:1312, dev-asserted but not checked in release), and `less_fn`
-    // accepts element pointers into that run paired with `less_user`. Every
-    // index below is `<= end < size`.
-    let data = in_data as *mut u8;
+    let elem = |ix: usize| data.as_const().at(ix);
     let mut start = (size - 1) >> 1;
     let mut end = size - 1;
     loop {
@@ -1173,53 +1050,25 @@ pub(crate) unsafe fn unstable_sort(
             if !(child <= end) {
                 break;
             }
-            // SAFETY: run contract; `child <= end < size` (guard above) and
-            // `root <= child`, so both element pointers are in bounds.
-            let mut next = if unsafe {
-                less_fn(
-                    less_user,
-                    data.add(child * stride) as *const c_void,
-                    data.add(root * stride) as *const c_void,
-                )
-            } {
+            let mut next = if less(elem(child), elem(root)) {
                 root
             } else {
                 child
             };
-            // SAFETY: run contract; `next` is `root` or `child`, both
-            // `<= end < size`, and `child < end` (short-circuited first) gives
-            // `child + 1 <= end < size`.
-            if child < end
-                && unsafe {
-                    less_fn(
-                        less_user,
-                        data.add(next * stride) as *const c_void,
-                        data.add((child + 1) * stride) as *const c_void,
-                    )
-                }
-            {
+            if child < end && less(elem(next), elem(child + 1)) {
                 next = child + 1;
             }
             if next == root {
                 break;
             }
-            // SAFETY: run contract; `root` and `next` are distinct indices
-            // `<= end < size`, so the two `stride`-byte element slots `swap`
-            // exchanges are in bounds and disjoint, and the contract's
-            // `stride <= size_of::<SwapScratch>()` satisfies `swap`'s scratch
-            // bound.
-            unsafe { swap(data.add(root * stride), data.add(next * stride), stride) };
+            swap(data.subrun(root, 1), data.subrun(next, 1));
             root = next;
         }
 
         if start > 0 {
             start -= 1;
         } else if end > 0 {
-            // SAFETY: run contract; `end > 0` here, so element `end` is in
-            // bounds and disjoint from element 0, and the contract's
-            // `stride <= size_of::<SwapScratch>()` satisfies `swap`'s scratch
-            // bound.
-            unsafe { swap(data.add(end * stride), data, stride) };
+            swap(data.subrun(end, 1), data.subrun(0, 1));
             end -= 1;
         } else {
             break;
@@ -1227,113 +1076,18 @@ pub(crate) unsafe fn unstable_sort(
     }
 }
 
-// The comparator C reaches through a `ufbxi_less_fn` and its `void *user`: `L` is
-// a typed comparison and `user` points at it.
-unsafe extern "C" fn less_views<T, L>(user: *mut c_void, a: *const c_void, b: *const c_void) -> bool
-where
-    L: Fn(&View<T, Const>, &View<T, Const>) -> bool,
-{
-    // SAFETY: only `stable_sort_run` / `unstable_sort_run` install this fn. They
-    // pass `user = &L`, which outlives the sort, and the sorts call back with
-    // pointers to elements of the `T` run or its scratch copy that nothing
-    // writes during the call. As for every view, reading a field relies on the
-    // run having been initialized.
-    unsafe {
-        (*(user as *const L))(
-            View::<T, Const>::from_ptr(a as *const T),
-            View::<T, Const>::from_ptr(b as *const T),
-        )
-    }
-}
-
-/// [`macro_stable_sort`] over a typed run with a typed comparison. The views are
-/// minted afresh for each comparison, and `Const` because a comparator never writes. `tmp` is the
-/// caller's scratch; it must cover `run.len()` elements of `T`.
-#[inline(always)]
-pub(crate) fn macro_stable_sort_run<T: Copy, U>(
-    linear_size: usize,
-    run: Run<'_, T>,
-    tmp: Run<'_, U>,
-    mut less: impl FnMut(&View<T, Const>, &View<T, Const>) -> bool,
-) {
-    if run.len() == 0 {
-        return;
-    }
-    let tmp = sort_scratch(run, tmp);
-    // SAFETY: the run is allocated and writable by construction, and
-    // `sort_scratch` checked the scratch against it.
-    unsafe {
-        macro_stable_sort::<T>(linear_size, run.as_mut_ptr(), tmp, run.len(), |a, b| {
-            less(View::<T, Const>::from_ptr(a), View::<T, Const>::from_ptr(b))
-        })
-    };
-}
-
 /// `tmp` as scratch for sorting `run`: checks that it is large enough, aligned
 /// for `T` and disjoint.
 #[inline(always)]
-fn sort_scratch<T, U>(run: Run<'_, T>, tmp: Run<'_, U>) -> *mut T {
+fn sort_scratch<'a, T, U>(run: Run<'_, T>, tmp: Run<'a, U>) -> Run<'a, T> {
     let run_size = run.len() * size_of::<T>();
     let run_addr = run.as_mut_ptr() as usize;
     let tmp_addr = tmp.as_mut_ptr() as usize;
     assert!(tmp.len() * size_of::<U>() >= run_size);
-    assert!(tmp_addr % core::mem::align_of::<T>() == 0);
-    assert!(tmp_addr + run_size <= run_addr || run_addr + run_size <= tmp_addr);
-    tmp.as_mut_ptr() as *mut T
-}
-
-/// [`stable_sort`] over a typed run with a typed comparison. `tmp` is the
-/// caller's scratch; it must cover `run.len()` elements of `T`.
-#[inline(always)]
-pub(crate) fn stable_sort_run<T, U, L>(
-    linear_size: usize,
-    run: Run<'_, T>,
-    tmp: Run<'_, U>,
-    less: L,
-) where
-    L: Fn(&View<T, Const>, &View<T, Const>) -> bool,
-{
-    const { assert!(!core::mem::needs_drop::<T>()) };
-    if run.len() == 0 {
-        return;
-    }
-    let tmp = sort_scratch(run, tmp);
-    // SAFETY: both runs are allocated and writable by construction, and
-    // `sort_scratch` checked the scratch against the run. `less_views::<T, L>` is paired with the `L` it expects.
-    unsafe {
-        stable_sort(
-            size_of::<T>(),
-            linear_size,
-            run.as_mut_ptr() as *mut c_void,
-            tmp as *mut c_void,
-            run.len(),
-            less_views::<T, L>,
-            &raw const less as *mut c_void,
-        );
-    }
-}
-
-/// [`unstable_sort`] over a typed run with a typed comparison.
-#[inline(always)]
-pub(crate) fn unstable_sort_run<T, L>(run: Run<'_, T>, less: L)
-where
-    L: Fn(&View<T, Const>, &View<T, Const>) -> bool,
-{
-    const { assert!(!core::mem::needs_drop::<T>()) };
-    if run.len() == 0 {
-        return;
-    }
-    // SAFETY: the run is allocated and writable by construction, and
-    // `less_views::<T, L>` is paired with the `L` it expects.
-    unsafe {
-        unstable_sort(
-            run.as_mut_ptr() as *mut c_void,
-            run.len(),
-            size_of::<T>(),
-            less_views::<T, L>,
-            &raw const less as *mut c_void,
-        );
-    }
+    assert!(run_size == 0 || tmp_addr % core::mem::align_of::<T>() == 0);
+    assert!(run_size == 0 || tmp_addr + run_size <= run_addr || run_addr + run_size <= tmp_addr);
+    // SAFETY: the checks above, and the sorts write a scratch slot before reading it.
+    unsafe { Run::from_raw_parts(tmp.as_mut_ptr() as *mut T, run.len()) }
 }
 
 // -- Math shim
@@ -1562,12 +1316,12 @@ mod tests {
         struct Aligned([u8; 12]);
         let mut a = Aligned(*b"hello world!");
         let mut b = Aligned(*b"HELLO WORLD?");
-        unsafe { swap(a.0.as_mut_ptr(), b.0.as_mut_ptr(), 12) };
+        swap(
+            Run::from_mut_slice(core::slice::from_mut(&mut a)),
+            Run::from_mut_slice(core::slice::from_mut(&mut b)),
+        );
         assert_eq!(&a.0, b"HELLO WORLD?");
         assert_eq!(&b.0, b"hello world!");
-        // Scratch struct is the C union's alignment device.
-        assert_eq!(core::mem::size_of::<SwapScratch>(), 256);
-        assert_eq!(core::mem::align_of::<SwapScratch>(), 8);
     }
 
     #[test]
@@ -2027,89 +1781,14 @@ mod utility_tests {
         SortMode::UnstableFunction,
     ];
 
-    // test/unit_tests.c:32-36 `uint_less`
-    unsafe extern "C" fn uint_less(
-        _user: *mut c_void,
-        va: *const c_void,
-        vb: *const c_void,
-    ) -> bool {
-        // SAFETY: `LessFn` contract — the sorts pass element pointers into the
-        // `u32` run this comparator is registered for.
-        let a = unsafe { *(va as *const u32) };
-        let b = unsafe { *(vb as *const u32) };
-        a < b
-    }
-
-    // test/unit_tests.c:38-42 `pair_less_a`
-    unsafe extern "C" fn pair_less_a(
-        _user: *mut c_void,
-        va: *const c_void,
-        vb: *const c_void,
-    ) -> bool {
-        // SAFETY: `LessFn` contract — the sorts pass element pointers into the
-        // `UintPair` run this comparator is registered for.
-        let a = unsafe { *(va as *const UintPair) };
-        let b = unsafe { *(vb as *const UintPair) };
-        a.a < b.a
-    }
-
-    // test/unit_tests.c:44-48 `pair_less_b`
-    unsafe extern "C" fn pair_less_b(
-        _user: *mut c_void,
-        va: *const c_void,
-        vb: *const c_void,
-    ) -> bool {
-        // SAFETY: `LessFn` contract — the sorts pass element pointers into the
-        // `UintPair` run this comparator is registered for.
-        let a = unsafe { *(va as *const UintPair) };
-        let b = unsafe { *(vb as *const UintPair) };
-        a.b < b.b
-    }
-
-    // test/unit_tests.c:50-54 `str_less`
-    unsafe extern "C" fn str_less(
-        _user: *mut c_void,
-        va: *const c_void,
-        vb: *const c_void,
-    ) -> bool {
-        // SAFETY: `LessFn` contract — the sorts pass element pointers into the
-        // `*const c_char` run this comparator is registered for.
-        let a = unsafe { *(va as *const *const c_char) };
-        let b = unsafe { *(vb as *const *const c_char) };
-        // SAFETY: both elements are `CString` pointers owned by the caller, so
-        // each is NUL-terminated.
-        unsafe { libc::strcmp(a, b) < 0 }
-    }
-
     // test/unit_tests.c:56-72 `sort_uints`
     fn sort_uints(mode: SortMode, linear_size: usize, data: &mut [u32], tmp: &mut [u32]) {
-        let size = data.len();
-        unsafe {
-            match mode {
-                SortMode::StableMacro => macro_stable_sort(
-                    linear_size,
-                    data.as_mut_ptr(),
-                    tmp.as_mut_ptr(),
-                    size,
-                    |a, b| *a < *b,
-                ),
-                SortMode::StableFunction => stable_sort(
-                    size_of::<u32>(),
-                    linear_size,
-                    data.as_mut_ptr() as *mut c_void,
-                    tmp.as_mut_ptr() as *mut c_void,
-                    size,
-                    uint_less,
-                    ptr::null_mut(),
-                ),
-                SortMode::UnstableFunction => unstable_sort(
-                    data.as_mut_ptr() as *mut c_void,
-                    size,
-                    size_of::<u32>(),
-                    uint_less,
-                    ptr::null_mut(),
-                ),
-            }
+        let less = |a: &View<u32, Const>, b: &View<u32, Const>| a.copied() < b.copied();
+        let (data, tmp) = (Run::from_mut_slice(data), Run::from_mut_slice(tmp));
+        match mode {
+            SortMode::StableMacro => macro_stable_sort(linear_size, data, tmp, less),
+            SortMode::StableFunction => stable_sort(linear_size, data, tmp, less),
+            SortMode::UnstableFunction => unstable_sort(data, less),
         }
     }
 
@@ -2120,33 +1799,13 @@ mod utility_tests {
         data: &mut [UintPair],
         tmp: &mut [UintPair],
     ) {
-        let size = data.len();
-        unsafe {
-            match mode {
-                SortMode::StableMacro => macro_stable_sort(
-                    linear_size,
-                    data.as_mut_ptr(),
-                    tmp.as_mut_ptr(),
-                    size,
-                    |a, b| (*a).a < (*b).a,
-                ),
-                SortMode::StableFunction => stable_sort(
-                    size_of::<UintPair>(),
-                    linear_size,
-                    data.as_mut_ptr() as *mut c_void,
-                    tmp.as_mut_ptr() as *mut c_void,
-                    size,
-                    pair_less_a,
-                    ptr::null_mut(),
-                ),
-                SortMode::UnstableFunction => unstable_sort(
-                    data.as_mut_ptr() as *mut c_void,
-                    size,
-                    size_of::<UintPair>(),
-                    pair_less_a,
-                    ptr::null_mut(),
-                ),
-            }
+        let less =
+            |a: &View<UintPair, Const>, b: &View<UintPair, Const>| a.copied().a < b.copied().a;
+        let (data, tmp) = (Run::from_mut_slice(data), Run::from_mut_slice(tmp));
+        match mode {
+            SortMode::StableMacro => macro_stable_sort(linear_size, data, tmp, less),
+            SortMode::StableFunction => stable_sort(linear_size, data, tmp, less),
+            SortMode::UnstableFunction => unstable_sort(data, less),
         }
     }
 
@@ -2157,33 +1816,13 @@ mod utility_tests {
         data: &mut [UintPair],
         tmp: &mut [UintPair],
     ) {
-        let size = data.len();
-        unsafe {
-            match mode {
-                SortMode::StableMacro => macro_stable_sort(
-                    linear_size,
-                    data.as_mut_ptr(),
-                    tmp.as_mut_ptr(),
-                    size,
-                    |a, b| (*a).b < (*b).b,
-                ),
-                SortMode::StableFunction => stable_sort(
-                    size_of::<UintPair>(),
-                    linear_size,
-                    data.as_mut_ptr() as *mut c_void,
-                    tmp.as_mut_ptr() as *mut c_void,
-                    size,
-                    pair_less_b,
-                    ptr::null_mut(),
-                ),
-                SortMode::UnstableFunction => unstable_sort(
-                    data.as_mut_ptr() as *mut c_void,
-                    size,
-                    size_of::<UintPair>(),
-                    pair_less_b,
-                    ptr::null_mut(),
-                ),
-            }
+        let less =
+            |a: &View<UintPair, Const>, b: &View<UintPair, Const>| a.copied().b < b.copied().b;
+        let (data, tmp) = (Run::from_mut_slice(data), Run::from_mut_slice(tmp));
+        match mode {
+            SortMode::StableMacro => macro_stable_sort(linear_size, data, tmp, less),
+            SortMode::StableFunction => stable_sort(linear_size, data, tmp, less),
+            SortMode::UnstableFunction => unstable_sort(data, less),
         }
     }
 
@@ -2231,33 +1870,15 @@ mod utility_tests {
         data: &mut [*const c_char],
         tmp: &mut [*const c_char],
     ) {
-        let size = data.len();
-        unsafe {
-            match mode {
-                SortMode::StableMacro => macro_stable_sort(
-                    linear_size,
-                    data.as_mut_ptr(),
-                    tmp.as_mut_ptr(),
-                    size,
-                    |a, b| libc::strcmp(*a, *b) < 0,
-                ),
-                SortMode::StableFunction => stable_sort(
-                    size_of::<*const c_char>(),
-                    linear_size,
-                    data.as_mut_ptr() as *mut c_void,
-                    tmp.as_mut_ptr() as *mut c_void,
-                    size,
-                    str_less,
-                    ptr::null_mut(),
-                ),
-                SortMode::UnstableFunction => unstable_sort(
-                    data.as_mut_ptr() as *mut c_void,
-                    size,
-                    size_of::<*const c_char>(),
-                    str_less,
-                    ptr::null_mut(),
-                ),
-            }
+        // SAFETY: the elements are NUL-terminated `CString`s of the caller.
+        let less = |a: &View<*const c_char, Const>, b: &View<*const c_char, Const>| unsafe {
+            libc::strcmp(a.copied(), b.copied()) < 0
+        };
+        let (data, tmp) = (Run::from_mut_slice(data), Run::from_mut_slice(tmp));
+        match mode {
+            SortMode::StableMacro => macro_stable_sort(linear_size, data, tmp, less),
+            SortMode::StableFunction => stable_sort(linear_size, data, tmp, less),
+            SortMode::UnstableFunction => unstable_sort(data, less),
         }
     }
 

@@ -25,11 +25,9 @@ use crate::generated::{Edge, Face, Mesh, TopoEdge, TopoFlags, Vec3};
 #[cfg(feature = "triangulation")]
 use crate::generated::{Vec2, VertexVec3};
 use crate::native::api::get_vertex_vec3;
-use crate::native::platform::{macro_lower_bound_eq, ufbx_assert, unstable_sort_run, NO_INDEX};
+use crate::native::platform::{macro_lower_bound_eq, ufbx_assert, unstable_sort, NO_INDEX};
 #[cfg(feature = "triangulation")]
-use crate::native::platform::{
-    math, max_real, min_real, stable_sort_run, ufbxi_ignore, KD_FAST_DEPTH,
-};
+use crate::native::platform::{math, max_real, min_real, stable_sort, ufbxi_ignore, KD_FAST_DEPTH};
 #[cfg(feature = "triangulation")]
 use crate::native::string_pool::{distsq2, dot3, length3, mul3, slow_normalized_cross3};
 #[cfg(feature = "triangulation")]
@@ -521,7 +519,7 @@ fn kd_build_rec(
     nc.set_cur_axis_dir(axis_dir);
     nc.set_cur_face(face);
 
-    stable_sort_run(16, indices, tmp, |a, b| kd_index_less(nc, a, b));
+    stable_sort(16, indices, tmp, |a, b| kd_index_less(nc, a, b));
 
     let num_left: u32 = num / 2;
     let begin_right: u32 = num_left.wrapping_add(1);
@@ -1076,7 +1074,7 @@ pub(crate) fn compute_topology<M: Mode>(mesh: &View<Mesh, M>, topo: Run<'_, Topo
         fi = fi.wrapping_add(1);
     }
 
-    unstable_sort_run(topo.subrun(0, num_indices), topo_less_index_prev_next);
+    unstable_sort(topo.subrun(0, num_indices), topo_less_index_prev_next);
 
     if !mesh.edges_view().data().is_null() {
         let mut ei: u32 = 0;
@@ -1145,7 +1143,7 @@ pub(crate) fn compute_topology<M: Mode>(mesh: &View<Mesh, M>, topo: Run<'_, Topo
         i0 = i1 + 1;
     }
 
-    unstable_sort_run(topo.subrun(0, num_indices), topo_less_index_index);
+    unstable_sort(topo.subrun(0, num_indices), topo_less_index_index);
 
     // Fix `prev` and `next` to the actual index values
     let mut fi: u32 = 0;

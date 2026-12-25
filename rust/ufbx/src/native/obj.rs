@@ -33,8 +33,6 @@ use crate::generated::{
     RawStream, ShaderType, Texture, Vec4, VertexAttrib, VoidList, WarningType,
 };
 #[cfg(feature = "obj")]
-use crate::native::allocator::free;
-#[cfg(feature = "obj")]
 use crate::native::api::EMPTY_STRING;
 #[cfg(feature = "obj")]
 use crate::native::buf::{buf_free, BufView};
@@ -48,7 +46,7 @@ use crate::native::error::{ufbxi_fail_msg, ufbxi_fmt_err_info};
 #[cfg(feature = "obj")]
 use crate::native::float_parse::parse_double;
 #[cfg(feature = "obj")]
-use crate::native::hash::{hash_ptr, map_cmp_const_char_ptr, map_free, map_init};
+use crate::native::hash::{hash_ptr, map_free};
 #[cfg(feature = "obj")]
 use crate::native::io::refill;
 #[cfg(feature = "obj")]
@@ -346,12 +344,7 @@ pub(crate) fn obj_init(uc: &Context) -> Result<(), Fail> {
     // releases this map through it; `map_cmp_const_char_ptr` reads no user
     // data, so the null `cmp_user` meets its contract.
     unsafe {
-        map_init(
-            uc.obj().group_map_view(),
-            uc.ator_tmp_view(),
-            map_cmp_const_char_ptr,
-            core::ptr::null_mut(),
-        );
+        uc.obj().group_map_view().init(uc.ator_tmp_view());
     }
 
     // Add a nameless root node with the root ID
@@ -403,22 +396,10 @@ pub(crate) fn obj_free(uc: &Context) {
     buf_free(uc.obj().tmp_meshes_view());
     buf_free(uc.obj().tmp_props_view());
 
-    map_free(uc.obj().group_map_view());
+    map_free(uc.obj().group_map_view().map_view());
 
-    // SAFETY: each array is freed with the capacity it was grown to, through
-    // the same temp allocator that allocated it.
-    unsafe {
-        free::<String>(
-            Some(uc.ator_tmp_view()),
-            uc.obj().tokens(),
-            uc.obj().tokens_cap(),
-        );
-        free::<Ref<Material>>(
-            Some(uc.ator_tmp_view()),
-            uc.obj().tmp_materials(),
-            uc.obj().tmp_materials_cap(),
-        );
-    }
+    uc.obj().tokens().free(uc.ator_tmp_view());
+    uc.obj().tmp_materials().free(uc.ator_tmp_view());
 }
 
 // ufbx.c:17004-17060 `ufbxi_obj_read_line`
@@ -559,7 +540,7 @@ pub(crate) fn obj_tokenize(uc: &Context) -> Result<(), Fail> {
         uc.obj().set_num_tokens(uc.obj().num_tokens() + 1);
         ufbxi_check!(
             uc,
-            uc.grow_obj_tokens(index + 1),
+            uc.obj().tokens().grow(uc.ator_tmp_view(), index + 1),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->obj.tokens)), (&uc->obj.tokens), (&uc->obj.tokens_cap), (index + 1))"
         );
 
@@ -1099,13 +1080,14 @@ pub(crate) fn obj_parse_material(uc: &Context) -> Result<(), Fail> {
         };
         ufbxi_check!(
             uc,
-            uc.grow_obj_tmp_materials(id + 1),
+            uc.obj().tmp_materials().grow(uc.ator_tmp_view(), id + 1),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->obj.tmp_materials)), (&uc->obj.tmp_materials), (&uc->obj.tmp_materials_cap), (id + 1))"
         );
         // SAFETY: the grow above ensured slot `id` exists in `tmp_materials`.
         // SAFETY: the material lives in the element arena.
         uc.obj()
-            .tmp_materials_run()
+            .tmp_materials()
+            .run()
             .write_at(id, unsafe { material.to_ref() });
     }
 
@@ -1740,7 +1722,8 @@ pub(crate) fn obj_flush_material(uc: &Context) -> Result<(), Fail> {
     let entry = entry.unwrap();
     let material: Ref<Material> = uc
         .obj()
-        .tmp_materials_run()
+        .tmp_materials()
+        .run()
         .copy_at(entry.get().element_id as usize);
     let material: &MaterialView = material.view();
 
@@ -2036,8 +2019,8 @@ pub(crate) fn obj_load_mtl(uc: &Context) -> Result<(), Fail> {
 
     if uc.opts_view().obj_mtl_data_view().size() > 0 {
         let mtl_data = uc.opts_view().obj_mtl_data_view();
-        // SAFETY: the user's bytes, live and unwritten for the whole load.
-        unsafe { uc.set_window(mtl_data.data(), mtl_data.size()) };
+        // SAFETY: `mtl_data` describes one caller-owned byte run that outlives the load.
+        uc.set_window(unsafe { Run::from_const_raw_parts(mtl_data.data(), mtl_data.size()) });
         obj_parse_mtl(uc)?;
         return Ok(());
     }
@@ -2136,14 +2119,11 @@ pub(crate) fn obj_load_mtl(uc: &Context) -> Result<(), Fail> {
             let ext: &[u8] = &path.bytes()[path.length() - 4..];
             if r#match(ext, b"\\c.obj\0") {
                 ufbxi_analysis_assert!(path.length() < usize::MAX - 1);
-                // SAFETY: a string is readable through its NUL terminator.
-                let copy = unsafe {
-                    uc.tmp_view()
-                        .push_copy_raw::<u8>(path.length() + 1, path.data())
-                };
-                ufbxi_check!(uc, !copy.is_null(), "copy");
-                // SAFETY: the `length + 1` bytes just pushed.
-                let copy: Run<'_, u8> = unsafe { Run::from_raw_parts(copy, path.length() + 1) };
+                let copy = uc.tmp_view().push_run::<u8>(path.length() + 1);
+                ufbxi_check!(uc, copy.is_some(), "copy");
+                let copy = copy.unwrap();
+                copy.subrun(0, path.length()).copy_from_slice(path.bytes());
+                copy.write_at(path.length(), b'\0');
                 for (i, upper, lower) in [(3, b'O', b'M'), (2, b'B', b'T'), (1, b'J', b'L')] {
                     let ix = path.length() - i;
                     copy.write_at(

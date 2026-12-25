@@ -681,7 +681,7 @@ pub unsafe extern "C" fn ufbx_find_element_len(
     // (`slice_from_ptr` maps the null/0 case to the empty slice).
     unsafe {
         crate::native::api::find_element_len(
-            crate::native::api::scene_const_view(scene),
+            crate::native::view::opt_view(scene),
             type_,
             crate::prelude::slice_from_ptr(name, name_len),
         )
@@ -698,7 +698,13 @@ pub unsafe extern "C" fn ufbx_get_prop_element(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::get_prop_element(element, prop, type_) }
+    unsafe {
+        crate::native::api::get_prop_element(
+            crate::native::view::opt_view(element),
+            crate::native::view::opt_view(prop),
+            type_,
+        )
+    }
 }
 
 // ufbx.c:30859-30866 `ufbx_find_prop_element_len` (impl: native/api.rs `find_prop_element_len`)
@@ -735,7 +741,7 @@ pub unsafe extern "C" fn ufbx_find_node_len(
     // (`slice_from_ptr` maps the null/0 case to the empty slice).
     unsafe {
         crate::native::api::find_node_len(
-            crate::native::api::scene_const_view(scene),
+            crate::native::view::opt_view(scene),
             crate::prelude::slice_from_ptr(name, name_len),
         )
     }
@@ -754,7 +760,7 @@ pub unsafe extern "C" fn ufbx_find_anim_stack_len(
     // (`slice_from_ptr` maps the null/0 case to the empty slice).
     unsafe {
         crate::native::api::find_anim_stack_len(
-            crate::native::api::scene_const_view(scene),
+            crate::native::view::opt_view(scene),
             crate::prelude::slice_from_ptr(name, name_len),
         )
     }
@@ -773,7 +779,7 @@ pub unsafe extern "C" fn ufbx_find_material_len(
     // (`slice_from_ptr` maps the null/0 case to the empty slice).
     unsafe {
         crate::native::api::find_material_len(
-            crate::native::api::scene_const_view(scene),
+            crate::native::view::opt_view(scene),
             crate::prelude::slice_from_ptr(name, name_len),
         )
     }
@@ -990,7 +996,9 @@ pub unsafe extern "C" fn ufbx_evaluate_prop_len(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::evaluate_prop_len(anim, element, name, name_len, time) }
+    unsafe {
+        crate::native::api::evaluate_prop_len(crate::native::view::View::<crate::generated::Anim, crate::native::view::Const>::from_ptr(anim), crate::native::view::View::<crate::generated::Element, crate::native::view::Const>::from_ptr(element), crate::native::api::EvalPropName::with_base(name, crate::prelude::slice_from_ptr(name, name_len)), time)
+    }
 }
 
 // ufbx.c:31065-31098 `ufbx_evaluate_prop_flags_len` (impl: native/api.rs
@@ -1008,7 +1016,7 @@ pub unsafe extern "C" fn ufbx_evaluate_prop_flags_len(
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
     unsafe {
-        crate::native::api::evaluate_prop_flags_len(anim, element, name, name_len, time, flags)
+        crate::native::api::evaluate_prop_flags_len(crate::native::view::View::<crate::generated::Anim, crate::native::view::Const>::from_ptr(anim), crate::native::view::View::<crate::generated::Element, crate::native::view::Const>::from_ptr(element), crate::native::api::EvalPropName::with_base(name, crate::prelude::slice_from_ptr(name, name_len)), time, flags)
     }
 }
 
@@ -1427,7 +1435,12 @@ pub unsafe extern "C" fn ufbx_evaluate_baked_vec3(
     // SAFETY: an ABI shim; `keyframes.data`/`count` describe the caller's live
     // keyframe run per this `unsafe fn`'s contract, forwarded unchanged to the
     // native impl whose contract is identical.
-    unsafe { crate::native::api::evaluate_baked_vec3(keyframes, time) }
+    unsafe {
+        crate::native::api::evaluate_baked_vec3(
+            crate::prelude::slice_from_ptr(keyframes.data, keyframes.count),
+            time,
+        )
+    }
 }
 
 // ufbx.c:31481-31512 `ufbx_evaluate_baked_quat` (impl: native/api.rs `evaluate_baked_quat`)
@@ -1439,7 +1452,12 @@ pub unsafe extern "C" fn ufbx_evaluate_baked_quat(
     // SAFETY: an ABI shim; `keyframes.data`/`count` describe the caller's live
     // keyframe run per this `unsafe fn`'s contract, forwarded unchanged to the
     // native impl whose contract is identical.
-    unsafe { crate::native::api::evaluate_baked_quat(keyframes, time) }
+    unsafe {
+        crate::native::api::evaluate_baked_quat(
+            crate::prelude::slice_from_ptr(keyframes.data, keyframes.count),
+            time,
+        )
+    }
 }
 
 // ufbx.c:31514-31521 `ufbx_get_bone_pose` (impl: native/api.rs `get_bone_pose`)
@@ -1451,7 +1469,13 @@ pub unsafe extern "C" fn ufbx_get_bone_pose(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::get_bone_pose(pose, node) }
+    unsafe {
+        crate::native::api::get_bone_pose(
+            crate::native::view::opt_view(pose),
+            crate::native::view::opt_view(node),
+        )
+        .map_or(core::ptr::null_mut(), |pose| pose.as_ptr().cast_mut())
+    }
 }
 
 // ufbx.c:31523-31532 `ufbx_find_prop_texture_len` (impl: native/api.rs `find_prop_texture_len`)
@@ -1467,9 +1491,10 @@ pub unsafe extern "C" fn ufbx_find_prop_texture_len(
     // empty slice).
     unsafe {
         crate::native::api::find_prop_texture_len(
-            material,
+            crate::native::view::opt_view(material),
             crate::prelude::slice_from_ptr(name, name_len),
         )
+        .map_or(core::ptr::null_mut(), |entry| entry.texture().ptr())
     }
 }
 
@@ -1860,7 +1885,12 @@ pub unsafe extern "C" fn ufbx_get_blend_shape_vertex_offset(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::get_blend_shape_vertex_offset(shape, vertex) }
+    unsafe {
+        crate::native::api::get_blend_shape_vertex_offset(
+            crate::native::view::opt_view(shape),
+            vertex,
+        )
+    }
 }
 
 // ufbx.c:32151-32169 `ufbx_get_blend_vertex_offset`
@@ -1873,7 +1903,9 @@ pub unsafe extern "C" fn ufbx_get_blend_vertex_offset(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::get_blend_vertex_offset(blend, vertex) }
+    unsafe {
+        crate::native::api::get_blend_vertex_offset(crate::native::view::opt_view(blend), vertex)
+    }
 }
 
 // ufbx.c:32171-32190 `ufbx_add_blend_shape_vertex_offsets`
@@ -1889,7 +1921,11 @@ pub unsafe extern "C" fn ufbx_add_blend_shape_vertex_offsets(
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
     unsafe {
-        crate::native::api::add_blend_shape_vertex_offsets(shape, vertices, num_vertices, weight)
+        crate::native::api::add_blend_shape_vertex_offsets(
+            crate::native::view::opt_view(shape),
+            crate::native::view::opt_run(vertices, num_vertices),
+            weight,
+        )
     }
 }
 
@@ -1905,7 +1941,13 @@ pub unsafe extern "C" fn ufbx_add_blend_vertex_offsets(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::add_blend_vertex_offsets(blend, vertices, num_vertices, weight) }
+    unsafe {
+        crate::native::api::add_blend_vertex_offsets(
+            crate::native::view::opt_view(blend),
+            crate::native::view::opt_run(vertices, num_vertices),
+            weight,
+        )
+    }
 }
 
 // ufbx.c:32206-32275 `ufbx_evaluate_nurbs_basis` (impl: native/api.rs
@@ -1924,12 +1966,10 @@ pub unsafe extern "C" fn ufbx_evaluate_nurbs_basis(
     // whose contract is identical.
     unsafe {
         crate::native::api::evaluate_nurbs_basis(
-            basis,
+            crate::native::view::opt_view(basis),
             u,
-            weights,
-            num_weights,
-            derivatives,
-            num_derivatives,
+            crate::native::view::opt_run(weights, num_weights),
+            crate::native::view::opt_run(derivatives, num_derivatives),
         )
     }
 }
@@ -1944,7 +1984,7 @@ pub unsafe extern "C" fn ufbx_evaluate_nurbs_curve(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::evaluate_nurbs_curve(curve, u) }
+    unsafe { crate::native::api::evaluate_nurbs_curve(crate::native::view::opt_view(curve), u) }
 }
 
 // ufbx.c:32323-32389 `ufbx_evaluate_nurbs_surface` (impl: native/api.rs
@@ -1958,7 +1998,9 @@ pub unsafe extern "C" fn ufbx_evaluate_nurbs_surface(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::evaluate_nurbs_surface(surface, u, v) }
+    unsafe {
+        crate::native::api::evaluate_nurbs_surface(crate::native::view::opt_view(surface), u, v)
+    }
 }
 
 // ufbx.c:32391-32427 `ufbx_tessellate_nurbs_curve` (impl: native/api.rs
@@ -2058,7 +2100,9 @@ pub unsafe extern "C" fn ufbx_find_face_index(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::find_face_index(mesh, index) }
+    unsafe {
+        crate::native::api::find_face_index(crate::native::view::opt_view(mesh.cast_const()), index)
+    }
 }
 
 // ufbx.c:32501-32584 `ufbx_catch_triangulate_face` (impl: native/api.rs
@@ -2077,15 +2121,7 @@ pub unsafe extern "C" fn ufbx_catch_triangulate_face(
     // `as_mut` is sound, and the remaining raw arguments carry this `unsafe fn`'s
     // contract, forwarded to the native impl.
     unsafe {
-        crate::native::api::catch_triangulate_face(
-        panic.as_mut(),
-        indices,
-        num_indices,
-        crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(
-            mesh,
-        ),
-        face,
-    )
+        crate::native::api::catch_triangulate_face(panic.as_mut(), crate::native::view::Run::from_raw_parts(indices, num_indices), crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(mesh), face)
     }
 }
 
@@ -2103,14 +2139,7 @@ pub unsafe extern "C" fn ufbx_catch_compute_topology(
     // `as_mut` is sound, and the remaining raw arguments carry this `unsafe fn`'s
     // contract, forwarded to the native impl.
     unsafe {
-        crate::native::api::catch_compute_topology(
-        panic.as_mut(),
-        crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(
-            mesh,
-        ),
-        indices,
-        num_indices,
-    )
+        crate::native::api::catch_compute_topology(panic.as_mut(), crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(mesh), crate::native::view::Run::from_raw_parts(indices, num_indices))
     }
 }
 
@@ -2127,7 +2156,11 @@ pub unsafe extern "C" fn ufbx_catch_topo_next_vertex_edge(
     // for this call so `as_mut` is sound; the remaining raw arguments carry this
     // `unsafe fn`'s contract, forwarded unchanged to the native impl.
     unsafe {
-        crate::native::api::catch_topo_next_vertex_edge(panic.as_mut(), topo, num_topo, index)
+        crate::native::api::catch_topo_next_vertex_edge(
+            panic.as_mut(),
+            crate::native::view::Run::from_const_raw_parts(topo, num_topo),
+            index,
+        )
     }
 }
 
@@ -2144,7 +2177,11 @@ pub unsafe extern "C" fn ufbx_catch_topo_prev_vertex_edge(
     // for this call so `as_mut` is sound; the remaining raw arguments carry this
     // `unsafe fn`'s contract, forwarded unchanged to the native impl.
     unsafe {
-        crate::native::api::catch_topo_prev_vertex_edge(panic.as_mut(), topo, num_topo, index)
+        crate::native::api::catch_topo_prev_vertex_edge(
+            panic.as_mut(),
+            crate::native::view::Run::from_const_raw_parts(topo, num_topo),
+            index,
+        )
     }
 }
 
@@ -2188,17 +2225,7 @@ pub unsafe extern "C" fn ufbx_catch_generate_normal_mapping(
     // `as_mut` is sound, and the remaining raw arguments carry this `unsafe fn`'s
     // contract, forwarded to the native impl.
     unsafe {
-        crate::native::api::catch_generate_normal_mapping(
-        panic.as_mut(),
-        crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(
-            mesh,
-        ),
-        topo,
-        num_topo,
-        normal_indices,
-        num_normal_indices,
-        assume_smooth,
-    )
+        crate::native::api::catch_generate_normal_mapping(panic.as_mut(), crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(mesh), crate::native::view::Run::from_const_raw_parts(topo, num_topo), crate::native::view::Run::from_raw_parts(normal_indices, num_normal_indices), assume_smooth)
     }
 }
 
@@ -2217,14 +2244,7 @@ pub unsafe extern "C" fn ufbx_generate_normal_mapping(
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
     unsafe {
-        crate::native::api::generate_normal_mapping(
-            mesh,
-            topo,
-            num_topo,
-            normal_indices,
-            num_normal_indices,
-            assume_smooth,
-        )
+        crate::native::api::generate_normal_mapping(crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(mesh), crate::native::view::Run::from_const_raw_parts(topo, num_topo), crate::native::view::Run::from_raw_parts(normal_indices, num_normal_indices), assume_smooth)
     }
 }
 
@@ -2246,16 +2266,7 @@ pub unsafe extern "C" fn ufbx_catch_compute_normals(
     // for this call so `as_mut` is sound, and the remaining raw arguments carry
     // this `unsafe fn`'s contract, forwarded to the native impl.
     unsafe {
-        crate::native::api::catch_compute_normals(
-        panic.as_mut(),
-        crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(mesh),
-        crate::native::view::View::<crate::generated::VertexVec3, crate::native::view::Const>::from_ptr(positions),
-        normal_indices,
-        num_normal_indices,
-        normals,
-        num_normals,
-        weighting,
-    )
+        crate::native::api::catch_compute_normals(panic.as_mut(), crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(mesh), crate::native::view::View::<crate::generated::VertexVec3, crate::native::view::Const>::from_ptr(positions), crate::native::view::Run::from_const_raw_parts(normal_indices, num_normal_indices), crate::native::view::Run::from_raw_parts(normals, num_normals), weighting)
     }
 }
 
@@ -2275,15 +2286,7 @@ pub unsafe extern "C" fn ufbx_compute_normals(
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
     unsafe {
-        crate::native::api::compute_normals(
-            mesh,
-            positions,
-            normal_indices,
-            num_normal_indices,
-            normals,
-            num_normals,
-            weighting,
-        )
+        crate::native::api::compute_normals(crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(mesh), crate::native::view::View::<crate::generated::VertexVec3, crate::native::view::Const>::from_ptr(positions), crate::native::view::Run::from_const_raw_parts(normal_indices, num_normal_indices), crate::native::view::Run::from_raw_parts(normals, num_normals), weighting)
     }
 }
 
@@ -2705,7 +2708,7 @@ pub unsafe extern "C" fn ufbx_as_unknown(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_unknown(element) }
+    unsafe { crate::native::api::as_unknown(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_node(
@@ -2714,7 +2717,7 @@ pub unsafe extern "C" fn ufbx_as_node(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_node(element) }
+    unsafe { crate::native::api::as_node(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_mesh(
@@ -2723,7 +2726,7 @@ pub unsafe extern "C" fn ufbx_as_mesh(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_mesh(element) }
+    unsafe { crate::native::api::as_mesh(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_light(
@@ -2732,7 +2735,7 @@ pub unsafe extern "C" fn ufbx_as_light(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_light(element) }
+    unsafe { crate::native::api::as_light(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_camera(
@@ -2741,7 +2744,7 @@ pub unsafe extern "C" fn ufbx_as_camera(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_camera(element) }
+    unsafe { crate::native::api::as_camera(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_bone(
@@ -2750,7 +2753,7 @@ pub unsafe extern "C" fn ufbx_as_bone(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_bone(element) }
+    unsafe { crate::native::api::as_bone(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_empty(
@@ -2759,7 +2762,7 @@ pub unsafe extern "C" fn ufbx_as_empty(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_empty(element) }
+    unsafe { crate::native::api::as_empty(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_line_curve(
@@ -2768,7 +2771,7 @@ pub unsafe extern "C" fn ufbx_as_line_curve(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_line_curve(element) }
+    unsafe { crate::native::api::as_line_curve(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_nurbs_curve(
@@ -2777,7 +2780,7 @@ pub unsafe extern "C" fn ufbx_as_nurbs_curve(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_nurbs_curve(element) }
+    unsafe { crate::native::api::as_nurbs_curve(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_nurbs_surface(
@@ -2786,7 +2789,7 @@ pub unsafe extern "C" fn ufbx_as_nurbs_surface(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_nurbs_surface(element) }
+    unsafe { crate::native::api::as_nurbs_surface(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_nurbs_trim_surface(
@@ -2795,7 +2798,7 @@ pub unsafe extern "C" fn ufbx_as_nurbs_trim_surface(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_nurbs_trim_surface(element) }
+    unsafe { crate::native::api::as_nurbs_trim_surface(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_nurbs_trim_boundary(
@@ -2804,7 +2807,7 @@ pub unsafe extern "C" fn ufbx_as_nurbs_trim_boundary(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_nurbs_trim_boundary(element) }
+    unsafe { crate::native::api::as_nurbs_trim_boundary(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_procedural_geometry(
@@ -2813,7 +2816,7 @@ pub unsafe extern "C" fn ufbx_as_procedural_geometry(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_procedural_geometry(element) }
+    unsafe { crate::native::api::as_procedural_geometry(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_stereo_camera(
@@ -2822,7 +2825,7 @@ pub unsafe extern "C" fn ufbx_as_stereo_camera(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_stereo_camera(element) }
+    unsafe { crate::native::api::as_stereo_camera(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_camera_switcher(
@@ -2831,7 +2834,7 @@ pub unsafe extern "C" fn ufbx_as_camera_switcher(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_camera_switcher(element) }
+    unsafe { crate::native::api::as_camera_switcher(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_marker(
@@ -2840,7 +2843,7 @@ pub unsafe extern "C" fn ufbx_as_marker(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_marker(element) }
+    unsafe { crate::native::api::as_marker(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_lod_group(
@@ -2849,7 +2852,7 @@ pub unsafe extern "C" fn ufbx_as_lod_group(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_lod_group(element) }
+    unsafe { crate::native::api::as_lod_group(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_skin_deformer(
@@ -2858,7 +2861,7 @@ pub unsafe extern "C" fn ufbx_as_skin_deformer(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_skin_deformer(element) }
+    unsafe { crate::native::api::as_skin_deformer(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_skin_cluster(
@@ -2867,7 +2870,7 @@ pub unsafe extern "C" fn ufbx_as_skin_cluster(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_skin_cluster(element) }
+    unsafe { crate::native::api::as_skin_cluster(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_blend_deformer(
@@ -2876,7 +2879,7 @@ pub unsafe extern "C" fn ufbx_as_blend_deformer(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_blend_deformer(element) }
+    unsafe { crate::native::api::as_blend_deformer(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_blend_channel(
@@ -2885,7 +2888,7 @@ pub unsafe extern "C" fn ufbx_as_blend_channel(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_blend_channel(element) }
+    unsafe { crate::native::api::as_blend_channel(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_blend_shape(
@@ -2894,7 +2897,7 @@ pub unsafe extern "C" fn ufbx_as_blend_shape(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_blend_shape(element) }
+    unsafe { crate::native::api::as_blend_shape(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_cache_deformer(
@@ -2903,7 +2906,7 @@ pub unsafe extern "C" fn ufbx_as_cache_deformer(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_cache_deformer(element) }
+    unsafe { crate::native::api::as_cache_deformer(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_cache_file(
@@ -2912,7 +2915,7 @@ pub unsafe extern "C" fn ufbx_as_cache_file(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_cache_file(element) }
+    unsafe { crate::native::api::as_cache_file(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_material(
@@ -2921,7 +2924,7 @@ pub unsafe extern "C" fn ufbx_as_material(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_material(element) }
+    unsafe { crate::native::api::as_material(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_texture(
@@ -2930,7 +2933,7 @@ pub unsafe extern "C" fn ufbx_as_texture(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_texture(element) }
+    unsafe { crate::native::api::as_texture(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_video(
@@ -2939,7 +2942,7 @@ pub unsafe extern "C" fn ufbx_as_video(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_video(element) }
+    unsafe { crate::native::api::as_video(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_shader(
@@ -2948,7 +2951,7 @@ pub unsafe extern "C" fn ufbx_as_shader(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_shader(element) }
+    unsafe { crate::native::api::as_shader(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_shader_binding(
@@ -2957,7 +2960,7 @@ pub unsafe extern "C" fn ufbx_as_shader_binding(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_shader_binding(element) }
+    unsafe { crate::native::api::as_shader_binding(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_anim_stack(
@@ -2966,7 +2969,7 @@ pub unsafe extern "C" fn ufbx_as_anim_stack(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_anim_stack(element) }
+    unsafe { crate::native::api::as_anim_stack(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_anim_layer(
@@ -2975,7 +2978,7 @@ pub unsafe extern "C" fn ufbx_as_anim_layer(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_anim_layer(element) }
+    unsafe { crate::native::api::as_anim_layer(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_anim_value(
@@ -2984,7 +2987,7 @@ pub unsafe extern "C" fn ufbx_as_anim_value(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_anim_value(element) }
+    unsafe { crate::native::api::as_anim_value(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_anim_curve(
@@ -2993,7 +2996,7 @@ pub unsafe extern "C" fn ufbx_as_anim_curve(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_anim_curve(element) }
+    unsafe { crate::native::api::as_anim_curve(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_display_layer(
@@ -3002,7 +3005,7 @@ pub unsafe extern "C" fn ufbx_as_display_layer(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_display_layer(element) }
+    unsafe { crate::native::api::as_display_layer(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_selection_set(
@@ -3011,7 +3014,7 @@ pub unsafe extern "C" fn ufbx_as_selection_set(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_selection_set(element) }
+    unsafe { crate::native::api::as_selection_set(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_selection_node(
@@ -3020,7 +3023,7 @@ pub unsafe extern "C" fn ufbx_as_selection_node(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_selection_node(element) }
+    unsafe { crate::native::api::as_selection_node(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_character(
@@ -3029,7 +3032,7 @@ pub unsafe extern "C" fn ufbx_as_character(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_character(element) }
+    unsafe { crate::native::api::as_character(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_constraint(
@@ -3038,7 +3041,7 @@ pub unsafe extern "C" fn ufbx_as_constraint(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_constraint(element) }
+    unsafe { crate::native::api::as_constraint(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_audio_layer(
@@ -3047,7 +3050,7 @@ pub unsafe extern "C" fn ufbx_as_audio_layer(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_audio_layer(element) }
+    unsafe { crate::native::api::as_audio_layer(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_audio_clip(
@@ -3056,7 +3059,7 @@ pub unsafe extern "C" fn ufbx_as_audio_clip(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_audio_clip(element) }
+    unsafe { crate::native::api::as_audio_clip(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_pose(
@@ -3065,7 +3068,7 @@ pub unsafe extern "C" fn ufbx_as_pose(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_pose(element) }
+    unsafe { crate::native::api::as_pose(crate::native::view::opt_view(element)) }
 }
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn ufbx_as_metadata_object(
@@ -3074,7 +3077,7 @@ pub unsafe extern "C" fn ufbx_as_metadata_object(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::as_metadata_object(element) }
+    unsafe { crate::native::api::as_metadata_object(crate::native::view::opt_view(element)) }
 }
 
 // ufbx.c:33204-33208 `ufbx_dom_is_array` (impl: native/api.rs `dom_is_array`)
@@ -3247,7 +3250,7 @@ pub unsafe extern "C" fn ufbx_find_prop(
         crate::native::view::View::<crate::generated::Props, crate::native::view::Const>::from_ptr(
             props,
         ),
-        name,
+        core::ffi::CStr::from_ptr(name.cast()),
     )
     } {
         Some(prop) => prop.as_ptr() as *mut crate::generated::Prop,
@@ -3274,7 +3277,7 @@ pub unsafe extern "C" fn ufbx_find_real(
         crate::native::view::View::<crate::generated::Props, crate::native::view::Const>::from_ptr(
             props,
         ),
-        name,
+        core::ffi::CStr::from_ptr(name.cast()),
         def,
     )
     }
@@ -3299,7 +3302,7 @@ pub unsafe extern "C" fn ufbx_find_vec3(
         crate::native::view::View::<crate::generated::Props, crate::native::view::Const>::from_ptr(
             props,
         ),
-        name,
+        core::ffi::CStr::from_ptr(name.cast()),
         def,
     )
     }
@@ -3324,7 +3327,7 @@ pub unsafe extern "C" fn ufbx_find_int(
         crate::native::view::View::<crate::generated::Props, crate::native::view::Const>::from_ptr(
             props,
         ),
-        name,
+        core::ffi::CStr::from_ptr(name.cast()),
         def,
     )
     }
@@ -3349,7 +3352,7 @@ pub unsafe extern "C" fn ufbx_find_bool(
         crate::native::view::View::<crate::generated::Props, crate::native::view::Const>::from_ptr(
             props,
         ),
-        name,
+        core::ffi::CStr::from_ptr(name.cast()),
         def,
     )
     }
@@ -3374,7 +3377,7 @@ pub unsafe extern "C" fn ufbx_find_string(
         crate::native::view::View::<crate::generated::Props, crate::native::view::Const>::from_ptr(
             props,
         ),
-        name,
+        core::ffi::CStr::from_ptr(name.cast()),
         def,
     )
     }
@@ -3399,7 +3402,7 @@ pub unsafe extern "C" fn ufbx_find_blob(
         crate::native::view::View::<crate::generated::Props, crate::native::view::Const>::from_ptr(
             props,
         ),
-        name,
+        core::ffi::CStr::from_ptr(name.cast()),
         def,
     )
     }
@@ -3415,7 +3418,9 @@ pub unsafe extern "C" fn ufbx_find_prop_element(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::find_prop_element(element, name, type_) }
+    unsafe {
+        crate::native::api::find_prop_element(crate::native::view::View::<crate::generated::Element, crate::native::view::Const>::from_ptr(element), core::ffi::CStr::from_ptr(name.cast()), type_)
+    }
 }
 
 // ufbx.c:33277 `ufbx_find_element` (impl: native/api.rs `find_element`)
@@ -3428,7 +3433,13 @@ pub unsafe extern "C" fn ufbx_find_element(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::find_element(scene, type_, name) }
+    unsafe {
+        crate::native::api::find_element(
+            crate::native::view::opt_view(scene),
+            type_,
+            core::ffi::CStr::from_ptr(name.cast()),
+        )
+    }
 }
 
 // ufbx.c:33278 `ufbx_find_node` (impl: native/api.rs `find_node`)
@@ -3440,7 +3451,12 @@ pub unsafe extern "C" fn ufbx_find_node(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::find_node(scene, name) }
+    unsafe {
+        crate::native::api::find_node(
+            crate::native::view::opt_view(scene),
+            core::ffi::CStr::from_ptr(name.cast()),
+        )
+    }
 }
 
 // ufbx.c:33279 `ufbx_find_anim_stack` (impl: native/api.rs `find_anim_stack`)
@@ -3452,7 +3468,12 @@ pub unsafe extern "C" fn ufbx_find_anim_stack(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::find_anim_stack(scene, name) }
+    unsafe {
+        crate::native::api::find_anim_stack(
+            crate::native::view::opt_view(scene),
+            core::ffi::CStr::from_ptr(name.cast()),
+        )
+    }
 }
 
 // ufbx.c:33280 `ufbx_find_material` (impl: native/api.rs `find_material`)
@@ -3465,7 +3486,12 @@ pub unsafe extern "C" fn ufbx_find_material(
     // read-only `View<_, Const>` mint (legal for any readable provenance), and
     // the NUL-terminated `name` carries this `unsafe fn`'s own raw-pointer
     // contract, forwarded unchanged to the native impl.
-    unsafe { crate::native::api::find_material(crate::native::api::scene_const_view(scene), name) }
+    unsafe {
+        crate::native::api::find_material(
+            crate::native::view::opt_view(scene),
+            core::ffi::CStr::from_ptr(name.cast()),
+        )
+    }
 }
 
 // ufbx.c:33281 `ufbx_find_anim_prop` (impl: native/api.rs `find_anim_prop`)
@@ -3478,7 +3504,13 @@ pub unsafe extern "C" fn ufbx_find_anim_prop(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::find_anim_prop(layer, element, prop) }
+    unsafe {
+        crate::native::api::find_anim_prop(
+            crate::native::view::opt_view(layer),
+            element,
+            core::ffi::CStr::from_ptr(prop.cast()),
+        )
+    }
 }
 
 // ufbx.c:33282 `ufbx_evaluate_prop` (impl: native/api.rs `evaluate_prop`)
@@ -3500,7 +3532,7 @@ pub unsafe extern "C" fn ufbx_evaluate_prop(
                 crate::generated::Element,
                 crate::native::view::Const,
             >::from_ptr(element),
-            name,
+            core::ffi::CStr::from_ptr(name.cast()),
             time,
         )
     }
@@ -3519,7 +3551,9 @@ pub unsafe extern "C" fn ufbx_evaluate_prop_flags(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::evaluate_prop_flags(anim, element, name, time, flags) }
+    unsafe {
+        crate::native::api::evaluate_prop_flags(crate::native::view::View::<crate::generated::Anim, crate::native::view::Const>::from_ptr(anim), crate::native::view::View::<crate::generated::Element, crate::native::view::Const>::from_ptr(element), core::ffi::CStr::from_ptr(name.cast()), time, flags)
+    }
 }
 
 // ufbx.c:33284 `ufbx_find_prop_texture` (impl: native/api.rs `find_prop_texture`)
@@ -3531,7 +3565,13 @@ pub unsafe extern "C" fn ufbx_find_prop_texture(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::find_prop_texture(material, name) }
+    unsafe {
+        crate::native::api::find_prop_texture(
+            crate::native::view::opt_view(material),
+            core::ffi::CStr::from_ptr(name.cast()),
+        )
+        .map_or(core::ptr::null_mut(), |entry| entry.texture().ptr())
+    }
 }
 
 // ufbx.c:33285 `ufbx_find_shader_prop` (impl: native/api.rs `find_shader_prop`)
@@ -3543,7 +3583,12 @@ pub unsafe extern "C" fn ufbx_find_shader_prop(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::find_shader_prop(shader, name) }
+    unsafe {
+        crate::native::api::find_shader_prop(
+            crate::native::view::opt_view(shader),
+            core::ffi::CStr::from_ptr(name.cast()),
+        )
+    }
 }
 
 // ufbx.c:33286 `ufbx_find_shader_prop_bindings`
@@ -3556,7 +3601,12 @@ pub unsafe extern "C" fn ufbx_find_shader_prop_bindings(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::find_shader_prop_bindings(shader, name) }
+    unsafe {
+        crate::native::api::find_shader_prop_bindings(
+            crate::native::view::opt_view(shader),
+            core::ffi::CStr::from_ptr(name.cast()),
+        )
+    }
 }
 
 // ufbx.c:33287 `ufbx_find_shader_texture_input`
@@ -3569,7 +3619,9 @@ pub unsafe extern "C" fn ufbx_find_shader_texture_input(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::find_shader_texture_input(shader, name) }
+    unsafe {
+        crate::native::api::find_shader_texture_input(crate::native::view::View::<crate::generated::ShaderTexture, crate::native::view::Const>::from_ptr(shader), core::ffi::CStr::from_ptr(name.cast()))
+    }
 }
 
 // ufbx.c:33288 `ufbx_dom_find` (impl: native/api.rs `dom_find`)
@@ -3589,7 +3641,7 @@ pub unsafe extern "C" fn ufbx_dom_find(
         crate::native::view::View::<crate::generated::DomNode, crate::native::view::Const>::from_ptr(
             parent,
         ),
-        name,
+        core::ffi::CStr::from_ptr(name.cast()),
     )
     } {
         Some(node) => node.as_ptr() as *mut crate::generated::DomNode,
@@ -3613,7 +3665,9 @@ pub unsafe extern "C" fn ufbx_triangulate_face(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::triangulate_face(indices, num_indices, mesh, face) }
+    unsafe {
+        crate::native::api::triangulate_face(crate::native::view::Run::from_raw_parts(indices, num_indices), crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(mesh), face)
+    }
 }
 
 // ufbx.c:33295-33297 `ufbx_compute_topology` (impl: native/api.rs
@@ -3627,7 +3681,9 @@ pub unsafe extern "C" fn ufbx_compute_topology(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::compute_topology(mesh, topo, num_topo) }
+    unsafe {
+        crate::native::api::compute_topology(crate::native::view::View::<crate::generated::Mesh, crate::native::view::Const>::from_ptr(mesh), crate::native::view::Run::from_raw_parts(topo, num_topo))
+    }
 }
 
 // ufbx.c:33298-33300 `ufbx_topo_next_vertex_edge` (impl: native/api.rs
@@ -3641,7 +3697,12 @@ pub unsafe extern "C" fn ufbx_topo_next_vertex_edge(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::topo_next_vertex_edge(topo, num_topo, index) }
+    unsafe {
+        crate::native::api::topo_next_vertex_edge(
+            crate::native::view::Run::from_const_raw_parts(topo, num_topo),
+            index,
+        )
+    }
 }
 
 // ufbx.c:33301-33303 `ufbx_topo_prev_vertex_edge` (impl: native/api.rs
@@ -3655,7 +3716,12 @@ pub unsafe extern "C" fn ufbx_topo_prev_vertex_edge(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::topo_prev_vertex_edge(topo, num_topo, index) }
+    unsafe {
+        crate::native::api::topo_prev_vertex_edge(
+            crate::native::view::Run::from_const_raw_parts(topo, num_topo),
+            index,
+        )
+    }
 }
 
 // ufbx.c:33304-33306 `ufbx_get_weighted_face_normal` (impl: native/api.rs
@@ -3668,5 +3734,7 @@ pub unsafe extern "C" fn ufbx_get_weighted_face_normal(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::get_weighted_face_normal(positions, face) }
+    unsafe {
+        crate::native::api::get_weighted_face_normal(crate::native::view::View::<crate::generated::VertexVec3, crate::native::view::Const>::from_ptr(positions), face)
+    }
 }

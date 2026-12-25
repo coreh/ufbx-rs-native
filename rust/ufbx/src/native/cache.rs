@@ -39,9 +39,8 @@ use crate::native::parse::{
     finish_imp, is_transform_identity, r#match, Context, InnerContext, Refcount,
 };
 use crate::native::platform::{
-    add_ptr, macro_lower_bound_eq, min32, min64, min_sz, read_f32, read_u32, stable_sort_run,
-    to_size, ufbx_assert, ufbxi_dev_assert, ufbxi_regression_assert, unstable_sort_run,
-    MAX_SKIP_SIZE,
+    add_ptr, macro_lower_bound_eq, min32, min64, min_sz, read_f32, read_u32, stable_sort, to_size,
+    ufbx_assert, ufbxi_dev_assert, ufbxi_regression_assert, unstable_sort, MAX_SKIP_SIZE,
 };
 use crate::native::read::open_file;
 use crate::native::scene_process::{
@@ -274,8 +273,7 @@ pub(crate) struct InnerCacheContext {
     pub channels: List<CacheTmpChannel>,
 
     // Temporary array
-    pub tmp_arr: *mut u8,
-    pub tmp_arr_size: usize,
+    pub tmp_arr: crate::native::allocator::GrowArray<u8>,
 
     pub string_pool: StringPool,
 
@@ -296,8 +294,7 @@ pub(crate) struct InnerCacheContext {
 
     pub channel_name: String,
 
-    pub name_buf: *mut u8,
-    pub name_cap: usize,
+    pub name_buf: crate::native::allocator::GrowArray<u8>,
 
     pub file_offset: u64,
     pub pos: *const u8,
@@ -548,44 +545,6 @@ impl CacheContext {
         view_project_mut!(self, opts)
     }
 
-    // `tmp_arr_size` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn tmp_arr_size_mut_ptr(&self) -> *mut usize {
-        view_raw_mut!(self, tmp_arr_size)
-    }
-
-    // `tmp_arr` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn tmp_arr_mut_ptr(&self) -> *mut *mut u8 {
-        view_raw_mut!(self, tmp_arr)
-    }
-
-    /// `tmp_arr` with its capacity, as scratch for the sorts.
-    #[inline(always)]
-    pub(crate) fn tmp_arr_run(&self) -> Run<'_, u8> {
-        // SAFETY: `grow_tmp_arr` keeps `tmp_arr` pointing at `tmp_arr_size`
-        // writable bytes, starting from `(null, 0)`. It is only regrown between
-        // uses of the scratch.
-        unsafe { Run::from_raw_parts(self.tmp_arr(), self.tmp_arr_size()) }
-    }
-
-    /// C: `ufbxi_grow_array(ator, &tmp_arr, &tmp_arr_size, n)` on this context's own slots.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn grow_tmp_arr(&self, n: usize) -> bool {
-        // SAFETY: `tmp_arr`/`tmp_arr_size` are the paired buffer/capacity slots of this
-        // context, only ever grown here through the one allocator named below
-        // (and freed through it), starting from `(null, 0)`.
-        unsafe {
-            grow_array::<u8>(
-                self.ator_tmp_view(),
-                self.tmp_arr_mut_ptr(),
-                self.tmp_arr_size_mut_ptr(),
-                n,
-            )
-        }
-    }
-
     // `string_pool` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn string_pool_mut_ptr(&self) -> *mut StringPool {
@@ -619,35 +578,6 @@ impl CacheContext {
     #[inline(always)]
     pub(crate) fn result_mut_ptr(&self) -> *mut Buf {
         view_raw_mut!(self, result)
-    }
-
-    // `name_cap` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn name_cap_mut_ptr(&self) -> *mut usize {
-        view_raw_mut!(self, name_cap)
-    }
-
-    // `name_buf` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn name_buf_mut_ptr(&self) -> *mut *mut u8 {
-        view_raw_mut!(self, name_buf)
-    }
-
-    /// C: `ufbxi_grow_array(ator, &name_buf, &name_cap, n)` on this context's own slots.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn grow_name_buf(&self, n: usize) -> bool {
-        // SAFETY: `name_buf`/`name_cap` are the paired buffer/capacity slots of this
-        // context, only ever grown here through the one allocator named below
-        // (and freed through it), starting from `(null, 0)`.
-        unsafe {
-            grow_array::<u8>(
-                self.ator_tmp_view(),
-                self.name_buf_mut_ptr(),
-                self.name_cap_mut_ptr(),
-                n,
-            )
-        }
     }
 
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -714,23 +644,10 @@ impl CacheContext {
         view_write!(self, file_offset, file_offset)
     }
 
-    /// C: `cc->name_buf`, all `name_cap` bytes of it.
-    #[inline(always)]
-    pub(crate) fn name_buf_run(&self) -> Run<'_, u8> {
-        // SAFETY: the paired buffer/capacity slots written by `grow_name_buf`.
-        unsafe { Run::from_raw_parts(self.name_buf(), self.name_cap()) }
-    }
-
-    // `name_cap` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn name_cap(&self) -> usize {
-        view_read!(self, name_cap)
-    }
-
     // `name_buf` — scalar value accessor.
     #[inline(always)]
-    pub(crate) fn name_buf(&self) -> *mut u8 {
-        view_read!(self, name_buf)
+    pub(crate) fn name_buf(&self) -> &View<crate::native::allocator::GrowArray<u8>> {
+        view_project_mut!(self, name_buf)
     }
 
     // `xml_ticks_per_frame` — scalar value accessor.
@@ -777,16 +694,10 @@ impl CacheContext {
         view_write!(self, frames_per_second, frames_per_second)
     }
 
-    // `tmp_arr_size` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn tmp_arr_size(&self) -> usize {
-        view_read!(self, tmp_arr_size)
-    }
-
     // `tmp_arr` — scalar value accessor.
     #[inline(always)]
-    pub(crate) fn tmp_arr(&self) -> *mut u8 {
-        view_read!(self, tmp_arr)
+    pub(crate) fn tmp_arr(&self) -> &View<crate::native::allocator::GrowArray<u8>> {
+        view_project_mut!(self, tmp_arr)
     }
 
     /// C: `cc->channels[0 .. cc->num_channels]`
@@ -1126,13 +1037,13 @@ pub(crate) fn cache_load_mc(cc: &CacheContext) -> Result<(), Fail> {
                     (size as usize).wrapping_add(alignment).wrapping_sub(1) & !(alignment - 1);
                 ufbxi_check_err!(
                     cc.error_view(),
-                    cc.grow_name_buf(padded_length),
+                    cc.name_buf().grow(cc.ator_tmp_view(), padded_length),
                     "ufbxi_grow_array_size((cc->ator_tmp), sizeof(**(&cc->name_buf)), (&cc->name_buf), (&cc->name_cap), (padded_length))"
                 );
-                cache_read(cc, cc.name_buf_run().subrun(0, padded_length), false)?;
+                cache_read(cc, cc.name_buf().run().subrun(0, padded_length), false)?;
                 // C strips the trailing NUL: `cc->channel_name.length = length;`
                 cc.channel_name_view()
-                    .set(String::from_run(cc.name_buf_run(), length));
+                    .set(String::from_run(cc.name_buf().run(), length));
                 push_string_place_str(cc.string_pool_view(), cc.channel_name_view(), false)?;
             }
             TAG_SIZE => cache_mc_read_u32(cc, &mut count)?,
@@ -1274,10 +1185,10 @@ pub(crate) fn cache_sort_tmp_channels(
 ) -> Result<(), Fail> {
     ufbxi_check_err!(
         cc.error_view(),
-        cc.grow_tmp_arr(channels.len().wrapping_mul(size_of::<CacheTmpChannel>())),
+        cc.tmp_arr().grow(cc.ator_tmp_view(), channels.len().wrapping_mul(size_of::<CacheTmpChannel>())),
         "ufbxi_grow_array_size((cc->ator_tmp), sizeof(**(&cc->tmp_arr)), (&cc->tmp_arr), (&cc->tmp_arr_size), (count * sizeof(ufbxi_cache_tmp_channel)))"
     );
-    stable_sort_run(16, channels, cc.tmp_arr_run(), tmp_channel_less);
+    stable_sort(16, channels, cc.tmp_arr().run(), tmp_channel_less);
     Ok(())
 }
 
@@ -1300,7 +1211,7 @@ pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Re
         let mut num_extra: usize = 0;
         // C: `ufbxi_for(ufbxi_xml_tag, tag, tag_root->children, tag_root->num_children)`
         for tag in tag_root.children_iter() {
-            if tag.num_children() != 1 {
+            if tag.children_view().count() != 1 {
                 continue;
             }
             if crate::native::error::c_strcmp(tag.name_view().bytes(), b"extra\0") != 0 {
@@ -1363,7 +1274,7 @@ pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Re
         if let Some(tag_channels) = tag_channels {
             let channels = cc
                 .tmp_view()
-                .push_zero_run::<CacheTmpChannel>(tag_channels.num_children());
+                .push_zero_run::<CacheTmpChannel>(tag_channels.children_view().count());
             ufbxi_check_err!(cc.error_view(), channels.is_some(), "cc->channels");
             let channels = channels.unwrap();
 
@@ -1689,10 +1600,10 @@ pub(crate) fn cache_sort_frames(
 ) -> Result<(), Fail> {
     ufbxi_check_err!(
         cc.error_view(),
-        cc.grow_tmp_arr(frames.len().wrapping_mul(size_of::<CacheFrame>())),
+        cc.tmp_arr().grow(cc.ator_tmp_view(), frames.len().wrapping_mul(size_of::<CacheFrame>())),
         "ufbxi_grow_array_size((cc->ator_tmp), sizeof(**(&cc->tmp_arr)), (&cc->tmp_arr), (&cc->tmp_arr_size), (count * sizeof(ufbx_cache_frame)))"
     );
-    stable_sort_run(16, frames, cc.tmp_arr_run(), cmp_cache_frame_less);
+    stable_sort(16, frames, cc.tmp_arr().run(), cmp_cache_frame_less);
     Ok(())
 }
 
@@ -1937,22 +1848,10 @@ unsafe fn cache_load(cc: &CacheContext, filename: &[u8]) -> *mut GeometryCache {
 
     buf_free(cc.tmp_view());
     buf_free(cc.tmp_stack_view());
-    // SAFETY: `cc.ator_tmp()` is the live temp allocator `cc` loads through,
-    // minted here as the handle `free` takes; the `name_buf`/`tmp_arr` runs are
-    // `cc`'s own, each paired with that allocator and freed once; the context is
-    // not used for allocation afterwards.
-    unsafe {
-        let ator_tmp = Some(cc.ator_tmp_view());
-        free::<u8>(ator_tmp, cc.name_buf(), cc.name_cap());
-        free::<u8>(ator_tmp, cc.tmp_arr(), cc.tmp_arr_size());
-    }
+    cc.name_buf().free(cc.ator_tmp_view());
+    cc.tmp_arr().free(cc.ator_tmp_view());
     if !cc.owned_by_scene() {
-        // SAFETY: single teardown — this free path runs once at the end of
-        // `cache_load`, and when the cache is not owned by a scene the string
-        // pool belongs to `cc` alone, so no other path frees its `temp_str`.
-        unsafe {
-            string_pool_temp_free(cc.string_pool_view());
-        }
+        string_pool_temp_free(cc.string_pool_view());
         // SAFETY: `cc.ator_tmp()` is that same live temp allocator, owned by
         // `cc` alone here and unmoved for the duration of the call; this is its
         // single, final teardown.
@@ -2038,12 +1937,7 @@ pub(crate) unsafe fn load_geometry_cache(
     // cache teardown releases this map through it; `map_cmp_string` reads no
     // user data, so the null `cmp_user` meets its contract.
     unsafe {
-        map_init(
-            cc.string_pool_view().map_view(),
-            cc.ator_tmp_view(),
-            map_cmp_string,
-            core::ptr::null_mut(),
-        );
+        cc.string_pool_view().map_view().init(cc.ator_tmp_view());
     }
     // SAFETY: the empty string buffer is owned by `cc` and uses its initialized
     // result allocator. The allocator remains live until the buffer is moved
@@ -2450,7 +2344,7 @@ pub(crate) fn load_external_files(uc: &Context) -> Result<(), Fail> {
         .push_pop_run::<ExternalFile>(uc.tmp_stack_view(), num_files);
     ufbxi_check!(uc, files.is_some(), "files");
     let files = files.unwrap();
-    unstable_sort_run(files, less_external_file);
+    unstable_sort(files, less_external_file);
 
     let mut prev_type: ExternalFileType = ExternalFileType::GeometryCache;
     let mut prev_name: *const u8 = core::ptr::null();

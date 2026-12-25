@@ -49,7 +49,7 @@ use crate::native::platform::{
     read_u64, ufbx_assert, ufbxi_dev_assert, ufbxi_unreachable, MIN_THREADED_DEFLATE_BYTES,
 };
 use crate::native::string_pool::{
-    push_sanitized_string, push_string, push_string_place_str, SanitizedStringView,
+    push_sanitized_string, push_string, push_string_run, SanitizedStringView,
 };
 use crate::native::thread::{thread_pool_create_task, thread_pool_run_task, Task};
 use crate::native::view::{Run, View};
@@ -127,21 +127,15 @@ pub(crate) fn swap_endian<'a>(
         None,
         "!ufbxi_does_overflow(total_size, count, elem_size)"
     );
-    if uc.swap_arr_size() < total_size {
+    if uc.swap_arr().cap() < total_size {
         ufbxi_check_return!(
             uc,
-            uc.grow_swap_arr(total_size),
+            uc.swap_arr().grow(uc.ator_tmp_view(), total_size),
             None,
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->swap_arr)), (&uc->swap_arr), (&uc->swap_arr_size), (total_size))"
         );
     }
-    let dst: *mut u8 = uc.swap_arr();
-    if dst.is_null() {
-        return None;
-    }
-    // SAFETY: `dst` is the non-null context-owned swap buffer, grown above to
-    // at least `total_size` bytes; no slice of it outlives a statement.
-    let dst = unsafe { Run::<u8>::from_raw_parts(dst, total_size) };
+    let dst = uc.swap_arr().run().subrun(0, total_size);
     if total_size == 0 {
         return Some(dst.as_const());
     }
@@ -210,9 +204,7 @@ pub(crate) fn swap_endian_array<'a>(
 // a few bytes, copied out of the parser window, which the next refill reuses.
 #[inline(always)]
 pub(crate) fn peek_array<const N: usize>(uc: &Context) -> Option<[u8; N]> {
-    let data: *const u8 = peek_bytes(uc, N);
-    // SAFETY: a non-null result addresses `N` readable bytes.
-    (!data.is_null()).then(|| unsafe { *(data as *const [u8; N]) })
+    peek_bytes(uc, N).map(|data| data.try_into().unwrap())
 }
 
 // The type code of a value and the 12 bytes after it. The two are copied apart, so
@@ -220,9 +212,7 @@ pub(crate) fn peek_array<const N: usize>(uc: &Context) -> Option<[u8; N]> {
 // them, and the failed store forwarding was measurable).
 #[inline(always)]
 fn peek_value(uc: &Context) -> Option<(u8, [u8; 12])> {
-    let data: *const u8 = peek_bytes(uc, 13);
-    // SAFETY: a non-null result addresses 13 readable bytes.
-    (!data.is_null()).then(|| unsafe { (*data, *(data.add(1) as *const [u8; 12])) })
+    peek_bytes(uc, 13).map(|data| (data[0], data[1..13].try_into().unwrap()))
 }
 
 // The payload of a peeked value in native byte order: C's `val =
@@ -260,10 +250,7 @@ fn swap_array_bytes<'a>(
     count: usize,
     type_: u8,
 ) -> Option<&'a [u8]> {
-    // SAFETY: the result is `src` itself or the freshly written `uc->swap_arr`,
-    // which `binary_convert_array` finishes reading before anything reuses it.
-    swap_endian_array(uc, src, count, type_)
-        .map(|run| unsafe { slice_from_ptr(run.as_ptr(), run.len()) })
+    swap_endian_array(uc, src, count, type_).map(Run::bytes)
 }
 
 // Read and convert a post-7000 FBX data array into a different format. `src_type` may be equal to `dst_type`
@@ -489,28 +476,26 @@ pub(crate) fn binary_parse_multivalue_array(
             // coupled pair is published in one write into the bounds-checked
             // slot `i` of the destination run.
             let d: &StringView = dst_run.at(i);
-            // SAFETY: `read_bytes` returns null (checked next, with the
-            // descriptor never read) or `len` readable bytes of the input
-            // window, which the caller copies or interns before the window
-            // moves.
-            d.set(unsafe { String::new_c(read_bytes(uc, len), len) });
-            ufbxi_check!(uc, !d.data().is_null(), "d->data");
+            let data = read_bytes(uc, len);
+            ufbxi_check!(uc, data.is_some(), "d->data");
+            let data = data.unwrap();
             if dst_type == b'C' {
                 let buf: &BufView = if size == 1 || uc.opts_view().retain_dom() {
                     uc.result_view()
                 } else {
                     tmp_buf
                 };
-                // The bytes live in the read buffer or the memory-mapped source.
-                let copy = buf.push_copy_slice::<u8>(d.bytes());
-                // C: `d->data = ufbxi_push_copy(...)` — `length` is unchanged,
-                // so the descriptor is republished with the same `len`.
-                // SAFETY: `copy` is null (checked next) or the fresh
-                // `len`-byte copy in `buf`, which outlives the parsed node.
-                d.set(unsafe { String::new_c(copy, len) });
-                ufbxi_check!(uc, !d.data().is_null(), "d->data");
+                let copy = buf.push_run::<u8>(len);
+                ufbxi_check!(uc, copy.is_some(), "d->data");
+                let copy = copy.unwrap();
+                copy.copy_from_slice(data);
+                d.set(String::from_run(copy, len));
             } else {
-                push_string_place_str(uc.string_pool_view(), d, raw)?;
+                d.set(push_string_run(
+                    uc.string_pool_view(),
+                    Run::from_slice(data),
+                    raw,
+                )?);
             }
         }
         return Ok(());
@@ -812,11 +797,9 @@ fn binary_parse_node_rec(
     let values_len: u64;
     let name_len: u8;
     let header_size: usize = if uc.version() >= 7500 { 25 } else { 13 };
-    let header: *const u8 = read_bytes(uc, header_size);
-    ufbxi_check!(uc, !header.is_null(), "header");
-    // SAFETY: `header_size` readable bytes of the parser window, which nothing
-    // refills until the fields are read out below.
-    let header = unsafe { slice_from_ptr(header, header_size) };
+    let header = read_bytes(uc, header_size);
+    ufbxi_check!(uc, header.is_some(), "header");
+    let header = header.unwrap();
     let mut swapped_words = [0u8; 24];
     if uc.version() >= 7500 {
         let mut words: &[u8] = &header[..24];
@@ -869,11 +852,9 @@ fn binary_parse_node_rec(
     ufbxi_check!(uc, node.is_some(), "node");
     let node = node.unwrap();
 
-    let name: *const u8 = read_bytes(uc, name_len as usize);
-    ufbxi_check!(uc, !name.is_null(), "name");
-    // SAFETY: `name` is the non-null `name_len`-byte run just read.
-    let name = unsafe { slice_from_ptr(name, name_len as usize) };
-    let name = push_string(uc.string_pool_view(), name, true);
+    let name = read_bytes(uc, name_len as usize);
+    ufbxi_check!(uc, name.is_some(), "name");
+    let name = push_string(uc.string_pool_view(), name.unwrap(), true);
     ufbxi_check!(uc, name.is_some(), "name");
     node.set_name(name.unwrap());
 
@@ -988,14 +969,11 @@ fn binary_parse_node_rec(
                         encoded_data = uc.data() as *const c_void;
                         skip_bytes(uc, encoded_size as u64)?;
                     } else {
-                        let data: *mut c_void =
-                            tmp_buf.push::<u8>(encoded_size as usize) as *mut c_void;
-                        ufbxi_check!(uc, !data.is_null(), "encoded_data");
-                        // SAFETY: the `encoded_size`-byte scratch just pushed.
-                        let encoded_run =
-                            unsafe { Run::from_raw_parts(data as *mut u8, encoded_size as usize) };
-                        read_to(uc, encoded_run)?;
-                        encoded_data = data;
+                        let data = tmp_buf.push_run::<u8>(encoded_size as usize);
+                        ufbxi_check!(uc, data.is_some(), "encoded_data");
+                        let data = data.unwrap();
+                        read_to(uc, data)?;
+                        encoded_data = data.as_ptr() as *const c_void;
                     }
 
                     let decoded_data: *mut c_void;
@@ -1034,10 +1012,10 @@ fn binary_parse_node_rec(
             {
                 ufbxi_check!(
                     uc,
-                    uc.grow_tmp_arr(decoded_data_size),
+                    uc.tmp_arr().grow(uc.ator_tmp_view(), decoded_data_size),
                     "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (decoded_data_size))"
                 );
-                decoded_data = uc.tmp_arr() as *mut c_void;
+                decoded_data = uc.tmp_arr().as_mut_ptr() as *mut c_void;
             }
 
             if deferred {
@@ -1129,8 +1107,8 @@ fn binary_parse_node_rec(
                     uc.set_data_size(uc.data_size().wrapping_sub(consumed));
                 }
                 if encoded_size as usize > input.data_size {
-                    input.buffer = uc.read_buffer() as *mut c_void;
-                    input.buffer_size = uc.read_buffer_size();
+                    input.buffer = uc.read_buffer().as_mut_ptr() as *mut c_void;
+                    input.buffer_size = uc.read_buffer().cap();
                     input.read_fn = uc.read_fn();
                     input.read_user = uc.read_user();
                     uc.set_data_offset(
@@ -1296,8 +1274,9 @@ fn binary_parse_node_rec(
                 b'S' | b'R' => {
                     let length: u32 = read_u32(value_bytes);
                     consume_bytes(uc, 5);
-                    let str_: *const u8 = read_bytes(uc, length as usize);
-                    ufbxi_check!(uc, !str_.is_null(), "str");
+                    let str_ = read_bytes(uc, length as usize);
+                    ufbxi_check!(uc, str_.is_some(), "str");
+                    let str_bytes = str_.unwrap();
 
                     // C: `&vals[i].s` — the string variant of the value union,
                     // written by every path below.
@@ -1309,10 +1288,6 @@ fn binary_parse_node_rec(
                         s.set_utf8_length(0);
                     } else {
                         let mut non_ascii: bool = false;
-                        // SAFETY: `str_` is the non-null `length`-byte run read
-                        // above, unwritten for the borrow — in particular it is
-                        // not the pool's own temp buffer, which the callee writes.
-                        let str_bytes = unsafe { slice_from_ptr(str_, length as usize) };
                         let hash: u32 = hash_string_check_ascii(str_bytes, &mut non_ascii);
                         let raw: bool = is_raw_string(uc, parent_state, name_run, i);
                         push_sanitized_string(
@@ -1406,7 +1381,7 @@ pub(crate) static BINARY_MAGIC: [u8; 23] = *b"Kaydara FBX Binary  \x00\x1a\x00";
 #[cfg(test)]
 mod tests {
     use super::{swap_endian, swap_endian_array, swap_endian_value};
-    use crate::native::allocator::{free, init_ator, AllocatorView, NO_ATOR_OPTS};
+    use crate::native::allocator::{init_ator, AllocatorView, NO_ATOR_OPTS};
     use crate::native::parse::{Context, InnerContext};
 
     #[test]
@@ -1453,7 +1428,7 @@ mod tests {
                 src.as_ptr()
             );
 
-            free(Some(context.ator_tmp_view()), uc.swap_arr, uc.swap_arr_size);
+            context.swap_arr().free(context.ator_tmp_view());
         }
     }
 }
