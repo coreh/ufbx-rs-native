@@ -1,3 +1,23 @@
+### v0.25.0 (2026-12-13)
+> `ufbx-rust 0.11.8`, `ufbx-python 0.0.12`
+
+- Added `ufbx_normal_weighting` to control normal generation weighting (area, angle, area+angle, uniform)
+- `ufbx_compute_normals()` requires explicit weighting, use `UFBX_NORMAL_WEIGHTING_AREA` for the previous default behavior.
+- Generating normals now accounts for `face_smoothing_mask` properly
+
+### v0.24.0 (2026-12-06)
+> `ufbx-rust 0.11.7`, `ufbx-python 0.0.11`
+
+- Added `ufbx_mesh.face_smoothing_mask` to expose smoothing groups
+- Fixed `ufbx_mesh.face_smoothing` parsing for high bits
+- Fixed parsing/tessellation of degenerate NURBS curves and surfaces
+
+### v0.23.2 (2026-12-04)
+> `ufbx-rust 0.11.6`, `ufbx-python 0.0.10`
+
+- Fix DOM value_str missing from raw nodes
+- Expose UTF-8 strings to DOM value_str for raw nodes
+
 ### v0.23.1 (2026-09-24)
 > `ufbx-rust 0.11.5`, `ufbx-python 0.0.9`
 
