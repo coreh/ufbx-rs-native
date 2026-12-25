@@ -3513,13 +3513,10 @@ pub(crate) unsafe fn subdivide_mesh(
     // builds the same bytes in a local carried by `Err` (the shim owns the
     // slot writes).
     let mut error: Error = Error::default();
-    // SAFETY: the format string is a literal with no conversions.
-    unsafe {
-        ufbxi_fmt_err_info!(
-            Some(crate::native::error::ErrorView::from_mut(&mut error)),
-            "UFBX_ENABLE_SUBDIVISION"
-        )
-    };
+    ufbxi_fmt_err_info!(
+        Some(crate::native::error::ErrorView::from_mut(&mut error)),
+        "UFBX_ENABLE_SUBDIVISION"
+    );
     ufbxi_report_err_msg!(
         crate::native::error::ErrorView::from_mut(&mut error),
         "UFBXI_FEATURE_SUBDIVISION",

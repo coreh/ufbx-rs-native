@@ -195,17 +195,7 @@ pub(crate) fn vwarnf_imp(
     // C: `char desc[256];` (uninitialized; `vsnprintf` writes `desc_len`
     // bytes + NUL before any read — the zero-fill is unobservable).
     let mut desc = [0u8; 256];
-    // SAFETY: `desc` is a 256-byte local passed with its exact size; `fmt` is
-    // NUL-terminated (`FailStr` invariant) and `args` matches its specifiers
-    // per the call-site macro contract.
-    let desc_len: usize = unsafe {
-        vsnprintf(
-            desc.as_mut_ptr(),
-            core::mem::size_of_val(&desc),
-            fmt.as_ptr(),
-            args,
-        )
-    } as usize;
+    let desc_len: usize = vsnprintf(&mut desc, fmt.as_bytes(), args) as usize;
 
     // `desc_len < 256`: `vsnprintf` truncates to the buffer size minus the NUL.
     clean_string_utf8(&mut desc[..desc_len]);

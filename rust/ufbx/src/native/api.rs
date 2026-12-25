@@ -859,20 +859,22 @@ pub(crate) unsafe fn format_error(dst: *mut u8, dst_size: usize, error: *const E
     // and the bytes are frozen for the call: the `Const` mint contract.
     let error: &View<Error, Const> = unsafe { View::<Error, Const>::from_ptr(error) };
 
+    // SAFETY: `dst` is a writable run of `dst_size` bytes (fn contract), only
+    // reached through this slice from here on.
+    let dst: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(dst, dst_size) };
+
     let mut offset: usize = 0;
 
     {
         let num: i32;
         if error.info_length() > 0 && error.info_length() < ERROR_INFO_LENGTH {
-            // SAFETY: `dst.add(offset)` stays within the `dst_size`-byte output
-            // buffer (`offset <= dst_size - 1`), the description pointer is the
+            // SAFETY: the description pointer is the
             // error's own NUL-terminated span and `info_ptr()` its own inline
             // buffer, of which `info_length < ERROR_INFO_LENGTH` bytes are
             // printed; `ufbxi_snprintf!` honors the length cap.
             num = unsafe {
                 ufbxi_snprintf!(
-                    dst.add(offset),
-                    dst_size - offset,
+                    &mut dst[offset..],
                     "ufbx v%u.%u.%u error: %s (%.*s)\n",
                     SOURCE_VERSION / 1000000,
                     SOURCE_VERSION / 1000 % 1000,
@@ -890,8 +892,7 @@ pub(crate) unsafe fn format_error(dst: *mut u8, dst_size: usize, error: *const E
             // SAFETY: as above, without the info span.
             num = unsafe {
                 ufbxi_snprintf!(
-                    dst.add(offset),
-                    dst_size - offset,
+                    &mut dst[offset..],
                     "ufbx v%u.%u.%u error: %s\n",
                     SOURCE_VERSION / 1000000,
                     SOURCE_VERSION / 1000 % 1000,
@@ -915,13 +916,11 @@ pub(crate) unsafe fn format_error(dst: *mut u8, dst_size: usize, error: *const E
     for i in 0..stack_size {
         // C: `const ufbx_error_frame *frame = &error->stack[i];`
         let frame: &View<ErrorFrame, Const> = error.stack_frame_view(i);
-        // SAFETY: `dst.add(offset)` stays within the `dst_size`-byte output
-        // buffer, and the two span pointers are the frame's own NUL-terminated
+        // SAFETY: the two span pointers are the frame's own NUL-terminated
         // `function`/`description` strings.
         let num: i32 = unsafe {
             ufbxi_snprintf!(
-                dst.add(offset),
-                dst_size - offset,
+                &mut dst[offset..],
                 "%*u:%s: %s\n",
                 line_width,
                 frame.source_line(),
@@ -2212,13 +2211,10 @@ pub(crate) unsafe fn evaluate_scene(
     // builds the same bytes in a local carried by `Err` (the shim owns the
     // slot writes).
     let mut error: Error = Error::default();
-    // SAFETY: the `%s`-less format string is a literal with no conversions.
-    unsafe {
-        ufbxi_fmt_err_info!(
-            Some(crate::native::error::ErrorView::from_mut(&mut error)),
-            "UFBX_ENABLE_SCENE_EVALUATION"
-        )
-    };
+    ufbxi_fmt_err_info!(
+        Some(crate::native::error::ErrorView::from_mut(&mut error)),
+        "UFBX_ENABLE_SCENE_EVALUATION"
+    );
     ufbxi_report_err_msg!(
         crate::native::error::ErrorView::from_mut(&mut error),
         "UFBXI_FEATURE_SCENE_EVALUATION",
@@ -2425,13 +2421,10 @@ pub(crate) unsafe fn bake_anim(
     // builds the same bytes in a local carried by `Err` (the shim owns the
     // slot writes).
     let mut error: Error = Error::default();
-    // SAFETY: the `%s`-less format string is a literal with no conversions.
-    unsafe {
-        ufbxi_fmt_err_info!(
-            Some(crate::native::error::ErrorView::from_mut(&mut error)),
-            "UFBX_ENABLE_ANIMATION_BAKING"
-        )
-    };
+    ufbxi_fmt_err_info!(
+        Some(crate::native::error::ErrorView::from_mut(&mut error)),
+        "UFBX_ENABLE_ANIMATION_BAKING"
+    );
     ufbxi_report_err_msg!(
         crate::native::error::ErrorView::from_mut(&mut error),
         "UFBXI_FEATURE_ANIMATION_BAKING",
@@ -4470,13 +4463,10 @@ pub(crate) unsafe fn tessellate_nurbs_curve(
     // builds the same bytes in a local carried by `Err` (the shim owns the
     // slot writes).
     let mut error: Error = Error::default();
-    // SAFETY: the `%s`-less format string is a literal with no conversions.
-    unsafe {
-        ufbxi_fmt_err_info!(
-            Some(crate::native::error::ErrorView::from_mut(&mut error)),
-            "UFBX_ENABLE_TESSELLATION"
-        )
-    };
+    ufbxi_fmt_err_info!(
+        Some(crate::native::error::ErrorView::from_mut(&mut error)),
+        "UFBX_ENABLE_TESSELLATION"
+    );
     ufbxi_report_err_msg!(
         crate::native::error::ErrorView::from_mut(&mut error),
         "UFBXI_FEATURE_TESSELLATION",

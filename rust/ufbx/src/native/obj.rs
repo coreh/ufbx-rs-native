@@ -1216,13 +1216,10 @@ pub(crate) fn obj_parse_comment(uc: &Context) -> Result<(), Fail> {
     }
 
     if !uc.opts_view().disable_quirks() {
-        // SAFETY: the pattern literal is NUL-terminated — `r#match`'s contract.
-        if unsafe {
-            r#match(
-                uc.obj().line_view().bytes(),
-                b"\\s*#\\s*File exported by ZBrush.*\0".as_ptr(),
-            )
-        } {
+        if r#match(
+            uc.obj().line_view().bytes(),
+            b"\\s*#\\s*File exported by ZBrush.*\0",
+        ) {
             if uc.obj().mesh().is_null() {
                 uc.opts_view().set_obj_merge_groups(true);
             }
@@ -2123,14 +2120,10 @@ pub(crate) unsafe fn obj_parse_prop(
         while start + num_args < uc.obj().num_tokens() - 1 {
             // `start + num_args < num_tokens - 1` (loop condition), so it
             // indexes the token run and yields that token's own bytes.
-            // SAFETY: the pattern literal is NUL-terminated — `r#match`'s
-            // contract.
-            if unsafe {
-                r#match(
-                    tokens.at(start + num_args).bytes(),
-                    b"-[A-Za-z][\\-A-Za-z0-9_]*\0".as_ptr(),
-                )
-            } {
+            if r#match(
+                tokens.at(start + num_args).bytes(),
+                b"-[A-Za-z][\\-A-Za-z0-9_]*\0",
+            ) {
                 break;
             }
             num_args += 1;
@@ -2224,9 +2217,7 @@ pub(crate) fn obj_parse_mtl_map(uc: &Context, prefix_len: usize) -> Result<(), F
         // `start + 1 < num_tokens` (loop condition), so token `start` is in
         // the token run and yields that token's own bytes.
         let tok: &[u8] = tokens.at(start).bytes();
-        // SAFETY: the pattern literal is NUL-terminated — `r#match`'s
-        // contract.
-        if unsafe { r#match(tok, b"-[A-Za-z][\\-A-Za-z0-9_]*\0".as_ptr()) } {
+        if r#match(tok, b"-[A-Za-z][\\-A-Za-z0-9_]*\0") {
             // C: `tok.data++; tok.length--;` — the match guarantees at least
             // two bytes, so dropping the leading '-' keeps the span inside the
             // token's own bytes.
@@ -2504,9 +2495,8 @@ pub(crate) fn obj_load_mtl(uc: &Context) -> Result<(), Fail> {
             // extension window is inside the scene filename.
             let ext: String = unsafe { String::new_c(path.data.add(path.length - 4), 4) };
             // SAFETY: `ext` spans the filename's own last 4 bytes —
-            // `String::as_bytes`' contract; the pattern literal is
-            // NUL-terminated, `r#match`'s.
-            if unsafe { r#match(ext.as_bytes(), b"\\c.obj\0".as_ptr()) } {
+            // `String::as_bytes`' contract.
+            if r#match(unsafe { ext.as_bytes() }, b"\\c.obj\0") {
                 ufbxi_analysis_assert!(path.length < usize::MAX - 1);
                 // SAFETY: copies the filename (with its terminator) onto uc's
                 // own tmp arena.
@@ -2619,8 +2609,7 @@ pub(crate) fn mtl_load(uc: &Context) -> Result<(), Fail> {
 #[cfg(not(feature = "obj"))]
 #[inline(always)]
 pub(crate) fn obj_load(uc: &Context) -> Result<(), Fail> {
-    // SAFETY: the format string is a literal with no conversions.
-    unsafe { ufbxi_fmt_err_info!(Some(uc.error_view()), "UFBX_ENABLE_FORMAT_OBJ") };
+    ufbxi_fmt_err_info!(Some(uc.error_view()), "UFBX_ENABLE_FORMAT_OBJ");
     ufbxi_fail_msg!(uc, "UFBXI_FEATURE_FORMAT_OBJ", "Feature disabled");
 }
 
@@ -2628,8 +2617,7 @@ pub(crate) fn obj_load(uc: &Context) -> Result<(), Fail> {
 #[cfg(not(feature = "obj"))]
 #[inline(always)]
 pub(crate) fn mtl_load(uc: &Context) -> Result<(), Fail> {
-    // SAFETY: the format string is a literal with no conversions.
-    unsafe { ufbxi_fmt_err_info!(Some(uc.error_view()), "UFBX_ENABLE_FORMAT_OBJ") };
+    ufbxi_fmt_err_info!(Some(uc.error_view()), "UFBX_ENABLE_FORMAT_OBJ");
     ufbxi_fail_msg!(uc, "UFBXI_FEATURE_FORMAT_OBJ", "Feature disabled");
 }
 

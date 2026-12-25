@@ -5204,28 +5204,17 @@ pub(crate) fn finalize_lod_group(uc: &Context, lod_view: &LodGroupView) -> Resul
     }
 
     // C: `char prop_name[64];` — uninitialized local (no upstream
-    // `// ufbxi_uninit` marker at ufbx.c:20403); `ufbxi_snprintf` writes it.
-    let mut prop_name_storage = MaybeUninit::<[u8; 64]>::uninit();
-    let prop_name: *mut u8 = prop_name_storage.as_mut_ptr() as *mut u8;
+    // `// ufbxi_uninit` marker at ufbx.c:20403), written by `ufbxi_snprintf`
+    // before every read; the zero-fill is unobservable.
+    let mut prop_name = [0u8; 64];
     let mut i: usize = 0;
-    // SAFETY: `prop_name` is the local 64-byte buffer, NUL-terminated by
-    // `ufbxi_snprintf` with the matching `len` before each lookup of the LOD
-    // group's own props.
-    unsafe {
-        loop {
-            let len: i32 =
-                ufbxi_snprintf!(prop_name, size_of::<[u8; 64]>(), "Thresholds|Level%zu", i);
-            if find_prop_len(
-                lod_view.props_view(),
-                slice_from_ptr(prop_name, len as usize),
-            )
-            .is_none()
-            {
-                break;
-            }
-            num_levels = max_sz(num_levels, i.wrapping_add(1));
-            i = i.wrapping_add(1);
+    loop {
+        let len: i32 = ufbxi_snprintf!(&mut prop_name, "Thresholds|Level%zu", i);
+        if find_prop_len(lod_view.props_view(), &prop_name[..len as usize]).is_none() {
+            break;
         }
+        num_levels = max_sz(num_levels, i.wrapping_add(1));
+        i = i.wrapping_add(1);
     }
 
     let levels_data: *mut LodLevel = uc.result_view().push_zero(num_levels);
@@ -5268,54 +5257,37 @@ pub(crate) fn finalize_lod_group(uc: &Context, lod_view: &LodGroupView) -> Resul
         100.0 as Real,
     ));
 
-    // SAFETY: `prop_name` is the local 64-byte buffer that `ufbxi_snprintf`
-    // NUL-terminates with the matching `len` before each property lookup. The
-    // loop fully initializes the zeroed run before the result-arena descriptor
-    // is published; `levels_data` preserves the allocator's empty sentinel.
-    let levels_list = unsafe {
-        for i in 0..num_levels {
-            let level = levels.at(i);
+    for i in 0..num_levels {
+        let level = levels.at(i);
 
-            if i > 0 {
-                let len: i32 = ufbxi_snprintf!(
-                    prop_name,
-                    size_of::<[u8; 64]>(),
-                    "Thresholds|Level%zu",
-                    i - 1
-                );
-                level.set_distance(api_find_real_len(
-                    lod_view.props_view(),
-                    slice_from_ptr(prop_name, len as usize),
-                    0.0f32 as Real,
-                ));
-            } else if lod_view.relative_distances() {
-                level.set_distance(100.0 as Real);
-            }
+        if i > 0 {
+            let len: i32 = ufbxi_snprintf!(&mut prop_name, "Thresholds|Level%zu", i - 1);
+            level.set_distance(api_find_real_len(
+                lod_view.props_view(),
+                &prop_name[..len as usize],
+                0.0f32 as Real,
+            ));
+        } else if lod_view.relative_distances() {
+            level.set_distance(100.0 as Real);
+        }
 
-            {
-                let len: i32 = ufbxi_snprintf!(
-                    prop_name,
-                    size_of::<[u8; 64]>(),
-                    "DisplayLevels|Level%zu",
-                    i
-                );
-                let display: i64 = api_find_int_len(
-                    lod_view.props_view(),
-                    slice_from_ptr(prop_name, len as usize),
-                    0,
-                );
-                if let Some(display) = match display {
-                    0 => Some(LodDisplay::UseLod),
-                    1 => Some(LodDisplay::Show),
-                    2 => Some(LodDisplay::Hide),
-                    _ => None,
-                } {
-                    level.set_display(display);
-                }
+        {
+            let len: i32 = ufbxi_snprintf!(&mut prop_name, "DisplayLevels|Level%zu", i);
+            let display: i64 =
+                api_find_int_len(lod_view.props_view(), &prop_name[..len as usize], 0);
+            if let Some(display) = match display {
+                0 => Some(LodDisplay::UseLod),
+                1 => Some(LodDisplay::Show),
+                2 => Some(LodDisplay::Hide),
+                _ => None,
+            } {
+                level.set_display(display);
             }
         }
-        List::from_raw_parts(levels_data, num_levels)
-    };
+    }
+    // SAFETY: the loop above filled the zeroed `num_levels`-element result push;
+    // `levels_data` preserves the allocator's empty sentinel.
+    let levels_list = unsafe { List::from_raw_parts(levels_data, num_levels) };
     lod_view.lod_levels_view().set(levels_list);
 
     Ok(())

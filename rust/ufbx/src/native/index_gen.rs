@@ -247,7 +247,7 @@ pub(crate) unsafe fn generate_indices(
             if user_stream.vertex_count() < num_indices {
                 // The single `%zu` conversion is matched by the `usize`
                 // argument; `error` is the caller's working slot view.
-                unsafe { ufbxi_fmt_err_info!(Some(error), "%zu", i) };
+                ufbxi_fmt_err_info!(Some(error), "%zu", i);
                 ufbxi_report_err_msg!(
                     error,
                     "user_streams[i].vertex_count < num_indices",

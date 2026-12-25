@@ -530,9 +530,7 @@ pub(crate) fn evaluate_skinning(
         cache_opts,
         normal_weighting,
     );
-    // SAFETY: the format string is a NUL-terminated literal with no
-    // conversions.
-    unsafe { ufbxi_fmt_err_info!(Some(error), "UFBX_ENABLE_SKINNING_EVALUATION") };
+    ufbxi_fmt_err_info!(Some(error), "UFBX_ENABLE_SKINNING_EVALUATION");
     Err(ufbxi_report_err_msg!(
         error,
         "UFBXI_FEATURE_SKINNING_EVALUATION",
@@ -1617,15 +1615,11 @@ pub(crate) unsafe fn load(
                 b"Unsupported version".len(),
             );
             fixed.type_ = ErrorType::UnsupportedVersion;
-            // SAFETY: the single `%u` conversion is matched by the `u32`
-            // argument.
-            unsafe {
-                ufbxi_fmt_err_info!(
-                    Some(crate::native::error::ErrorView::from_mut(&mut fixed)),
-                    "%u",
-                    uc.version()
-                )
-            };
+            ufbxi_fmt_err_info!(
+                Some(crate::native::error::ErrorView::from_mut(&mut fixed)),
+                "%u",
+                uc.version()
+            );
         }
         free_result(uc);
         Err(fixed)
@@ -5056,16 +5050,12 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
             if prev.element_id() == next.element_id()
                 && prev.prop_name_view().data() == next.prop_name_view().data()
             {
-                // SAFETY: the `%s` argument is `prev`'s interned,
-                // NUL-terminated `prop_name.data`.
-                unsafe {
-                    ufbxi_fmt_err_info!(
-                        Some(ac.error_view()),
-                        "element %u prop \"%s\"",
-                        prev.element_id(),
-                        prev.prop_name_view().bytes()
-                    );
-                }
+                ufbxi_fmt_err_info!(
+                    Some(ac.error_view()),
+                    "element %u prop \"%s\"",
+                    prev.element_id(),
+                    prev.prop_name_view().bytes()
+                );
                 ufbxi_fail_err_msg!(ac.error_view(), "Duplicate override", "Duplicate override");
             }
         }

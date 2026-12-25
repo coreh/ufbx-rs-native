@@ -518,8 +518,8 @@ bind). The goal is not a zero unsafe count — it is that every residual
 - **Fn boundaries take borrows, not raw pointers**: `Option<&WarningsView>`
   over nullable `*mut`, `&K` keys, `FailStr` over `*const u8` fmt. A fn stays
   an honest `unsafe fn` when a raw-pointer PARAM is genuinely dereferenced
-  under a contract the type can't carry (map key pointees, a raw printf
-  format string) —
+  under a contract the type can't carry (map key pointees, a C
+  `void *` list header) —
   safety theater (safe signature, unchecked deref inside) is worse than a
   declared obligation.
 - **C-shaped operations have safe spellings; reach for these first**:

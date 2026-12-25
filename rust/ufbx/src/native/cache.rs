@@ -1767,9 +1767,18 @@ pub(crate) fn cache_load_frame_files(cc: &CacheContext) -> Result<(), Fail> {
     // are in bounds and disjoint.
     unsafe { core::ptr::copy_nonoverlapping(cc.xml_filename_view().data(), name_buf, prefix_len) };
 
-    // SAFETY: `prefix_len < name_buf_len`, in bounds of the push result.
-    let suffix_data: *mut u8 = unsafe { name_buf.add(prefix_len) };
-    let suffix_len: usize = name_buf_len - prefix_len;
+    // C: `suffix_data`/`suffix_len`, the rest of `name_buf` after the prefix.
+    // Reborrowed per use: `filename` reads the same buffer in between.
+    let suffix = || {
+        // SAFETY: `prefix_len < name_buf_len`, in bounds of the push result,
+        // which nothing else accesses while a format call holds the slice.
+        unsafe {
+            let suffix_data: *mut u8 = name_buf.add(prefix_len);
+            let suffix_len: usize = name_buf_len - prefix_len;
+            core::ptr::write_bytes(suffix_data, 0, suffix_len);
+            core::slice::from_raw_parts_mut(suffix_data, suffix_len)
+        }
+    };
 
     // C: `ufbx_string filename;` — both members are written before any read,
     // and upstream carries no partial-init marker here. C sets `filename.data`
@@ -1782,12 +1791,8 @@ pub(crate) fn cache_load_frame_files(cc: &CacheContext) -> Result<(), Fail> {
     let mut filename: String = unsafe { String::new_c(name_buf, 0) };
 
     if cc.xml_type() == CacheXmlType::SingleFile {
-        // SAFETY: formats into the `suffix_len` bytes remaining in `name_buf`
-        // (sized for the worst-case name above); `extension` is a
-        // NUL-terminated literal.
-        filename.length = prefix_len.wrapping_add(unsafe {
-            ufbxi_snprintf!(suffix_data, suffix_len, ".%s", extension)
-        } as usize);
+        filename.length =
+            prefix_len.wrapping_add(ufbxi_snprintf!(suffix(), ".%s", extension) as usize);
         let mut found: bool = false;
         // SAFETY: `filename` is fully initialized by the writes above, and its
         // `data` addresses the `name_buf` push result, NUL-terminated by the
@@ -1842,16 +1847,14 @@ pub(crate) fn cache_load_frame_files(cc: &CacheContext) -> Result<(), Fail> {
             unsafe {
                 if tick == 0 {
                     filename.length = prefix_len.wrapping_add(ufbxi_snprintf!(
-                        suffix_data,
-                        suffix_len,
+                        suffix(),
                         "Frame%u.%s",
                         frame,
                         extension
                     ) as usize);
                 } else {
                     filename.length = prefix_len.wrapping_add(ufbxi_snprintf!(
-                        suffix_data,
-                        suffix_len,
+                        suffix(),
                         "Frame%uTick%u.%s",
                         frame,
                         tick,
@@ -1952,7 +1955,7 @@ pub(crate) fn cache_sort_frames(
 #[repr(C)]
 pub(crate) struct CacheInterpretationName {
     pub interpretation: CacheInterpretation,
-    pub pattern: *const u8,
+    pub pattern: &'static [u8],
 }
 // The table below is immutable and its `const char *` member references an
 // immutable string literal, so sharing is sound (same rationale as
@@ -1965,15 +1968,15 @@ unsafe impl Sync for CacheInterpretationName {}
 static CACHE_INTERPRETATION_NAMES: [CacheInterpretationName; 3] = [
     CacheInterpretationName {
         interpretation: CacheInterpretation::Points,
-        pattern: b"\\cpoints?\0".as_ptr(),
+        pattern: b"\\cpoints?\0",
     },
     CacheInterpretationName {
         interpretation: CacheInterpretation::VertexPosition,
-        pattern: b"\\cpositions?\0".as_ptr(),
+        pattern: b"\\cpositions?\0",
     },
     CacheInterpretationName {
         interpretation: CacheInterpretation::VertexNormal,
-        pattern: b"\\cnormals?\0".as_ptr(),
+        pattern: b"\\cnormals?\0",
     },
 ];
 
@@ -2450,13 +2453,10 @@ pub(crate) unsafe fn load_geometry_cache(
     // builds the same bytes in a local carried by `Err` (the shim owns the
     // slot writes).
     let mut error: Error = Error::default();
-    // SAFETY: the format string is a literal with no conversions.
-    unsafe {
-        ufbxi_fmt_err_info!(
-            Some(crate::native::error::ErrorView::from_mut(&mut error)),
-            "UFBX_ENABLE_GEOMETRY_CACHE"
-        )
-    };
+    ufbxi_fmt_err_info!(
+        Some(crate::native::error::ErrorView::from_mut(&mut error)),
+        "UFBX_ENABLE_GEOMETRY_CACHE"
+    );
     ufbxi_report_err_msg!(
         crate::native::error::ErrorView::from_mut(&mut error),
         "UFBXI_FEATURE_GEOMETRY_CACHE",
@@ -2711,8 +2711,7 @@ pub(crate) fn load_external_cache(uc: &Context, file: &ExternalFileView) -> Resu
         return Ok(());
     }
 
-    // SAFETY: the format string is a literal with no conversions.
-    unsafe { ufbxi_fmt_err_info!(Some(uc.error_view()), "UFBX_ENABLE_GEOMETRY_CACHE") };
+    ufbxi_fmt_err_info!(Some(uc.error_view()), "UFBX_ENABLE_GEOMETRY_CACHE");
     ufbxi_fail_msg!(uc, "UFBXI_FEATURE_GEOMETRY_CACHE", "Feature disabled");
 }
 

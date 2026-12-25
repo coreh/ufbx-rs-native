@@ -87,6 +87,11 @@ impl FailStr {
     pub(crate) fn as_ptr(self) -> *const u8 {
         self.0.as_ptr()
     }
+    /// The bytes including the terminating NUL.
+    #[inline(always)]
+    pub(crate) fn as_bytes(self) -> &'static [u8] {
+        self.0
+    }
 }
 
 // `Option<FailStr>` -> raw pointer, null for `None` (the no-stack / no-message
@@ -265,22 +270,12 @@ unsafe fn default_panic_handler(message: *const u8) {
 pub(crate) static EMPTY_CHAR: [u8; 1] = *b"\0";
 
 // ufbx.c:3373-3378 `ufbxi_vsnprintf`
+// C's `buf`/`buf_size` pair is the slice; `fmt` includes its NUL terminator.
 #[inline(never)]
-pub(crate) unsafe fn vsnprintf(
-    buf: *mut u8,
-    buf_size: usize,
-    fmt: *const u8,
-    args: &[PrintArg],
-) -> i32 {
-    let mut buffer = PrintBuffer {
-        dst: buf,
-        length: buf_size,
-        pos: 0,
-    };
-    // SAFETY: `buffer` describes the caller's `buf`/`buf_size` pair verbatim,
-    // and `fmt` carries this fn's NUL-terminated format-string contract — the
-    // two obligations `vprint` states.
-    unsafe { vprint(&raw mut buffer, fmt, args) };
+pub(crate) fn vsnprintf(buf: &mut [u8], fmt: &[u8], args: &[PrintArg]) -> i32 {
+    let buf_size: usize = buf.len();
+    let mut buffer = PrintBuffer { dst: buf, pos: 0 };
+    vprint(&mut buffer, fmt, args);
     // C-parity: `buf_size - 1` — callers never pass buf_size == 0 (wrapping
     // matches the C unsigned underflow if one ever did).
     min_sz(buffer.pos, buf_size.wrapping_sub(1)) as i32
@@ -290,23 +285,15 @@ pub(crate) unsafe fn vsnprintf(
 // `va_list` pair collapses into the `args` slice — see `ufbxi_snprintf!`).
 // C: `va_list args; // ufbxi_uninit` (ufbx.c:3382) — collapsed into `args`.
 #[inline(never)]
-pub(crate) unsafe fn snprintf(
-    buf: *mut u8,
-    buf_size: usize,
-    fmt: *const u8,
-    args: &[PrintArg],
-) -> i32 {
-    // SAFETY: the parameters are forwarded unchanged, so this fn's own
-    // contract (writable `buf` of `buf_size`, NUL-terminated `fmt`) is exactly
-    // what `vsnprintf` requires.
-    unsafe { vsnprintf(buf, buf_size, fmt, args) }
+pub(crate) fn snprintf(buf: &mut [u8], fmt: &[u8], args: &[PrintArg]) -> i32 {
+    vsnprintf(buf, fmt, args)
 }
 
 // Call-site wrapper building the `&[PrintArg]` argument pack
 // (PORTING.md "Printf and variadics").
 macro_rules! ufbxi_snprintf {
-    ($buf:expr, $buf_size:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {
-        $crate::native::error::snprintf($buf, $buf_size, concat!($fmt, "\0").as_ptr(),
+    ($buf:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {
+        $crate::native::error::snprintf($buf, concat!($fmt, "\0").as_bytes(),
             &[$($crate::native::printf::PrintArg::from($arg)),*])
     };
 }
@@ -328,24 +315,15 @@ pub(crate) fn panicf_imp(panic: Option<&mut Panic>, fmt: FailStr, args: &[PrintA
                 return;
             }
             panic.did_panic = true;
-            let message = panic.message_buf.data.as_mut_ptr() as *mut u8;
-            // SAFETY: `message` is the panic's own PANIC_MESSAGE_LENGTH buffer;
-            // `fmt` is NUL-terminated 'static (FailStr invariant).
-            panic.message_length =
-                unsafe { vsnprintf(message, PANIC_MESSAGE_LENGTH, fmt.as_ptr(), args) } as usize;
+            // C leaves the bytes past the message uninitialized; zeroed here.
+            let message = panic.message_buf.data.write([0u8; PANIC_MESSAGE_LENGTH]);
+            panic.message_length = vsnprintf(message, fmt.as_bytes(), args) as usize;
         }
         None => {
             let mut message = [0u8; PANIC_MESSAGE_LENGTH];
-            // SAFETY: local buffer of PANIC_MESSAGE_LENGTH; NUL-terminated fmt.
-            unsafe {
-                vsnprintf(
-                    message.as_mut_ptr(),
-                    PANIC_MESSAGE_LENGTH,
-                    fmt.as_ptr(),
-                    args,
-                );
-                panic_handler(message.as_ptr());
-            }
+            vsnprintf(&mut message, fmt.as_bytes(), args);
+            // SAFETY: `vsnprintf` NUL-terminated the local message.
+            unsafe { panic_handler(message.as_ptr()) };
         }
     }
 }
@@ -605,33 +583,27 @@ pub(crate) unsafe fn set_err_info(err: Option<&ErrorView>, data: *const u8, mut 
 // C: `va_list args; // ufbxi_uninit` (ufbx.c:3519) — collapsed into `args`.
 // C's nullable `ufbx_error *err` is an `Option<&ErrorView>`; the `!err`
 // early-out is the `None` arm.
-//
-// # Safety
-// `fmt` must be a NUL-terminated format string. (`%s` arguments ride as byte
-// slices in `PrintArg::Str`, so they carry their own readability.)
 #[inline(never)]
-pub(crate) unsafe fn fmt_err_info(err: Option<&ErrorView>, fmt: *const u8, args: &[PrintArg]) {
+pub(crate) fn fmt_err_info(err: Option<&ErrorView>, fmt: FailStr, args: &[PrintArg]) {
     let Some(err) = err else {
         return;
     };
 
-    let info = err.info_mut_ptr();
-    // SAFETY: `info` is the error's own buffer, exactly ERROR_INFO_LENGTH
-    // bytes, inside the live `Error` the view was minted over (its mint
-    // invariant); `fmt`/`args` carry this fn's format-string contract.
-    let info_length = unsafe { vsnprintf(info, ERROR_INFO_LENGTH, fmt, args) } as usize;
+    let info = err.info_mut_ptr() as *mut core::mem::MaybeUninit<[u8; ERROR_INFO_LENGTH]>;
+    // C leaves the bytes past the message as they were; zeroed here.
+    // SAFETY: `info` is the error's own ERROR_INFO_LENGTH buffer, inside the
+    // live `Error` the view was minted over (its mint invariant), and nothing
+    // else reaches it while this borrow lives.
+    let info: &mut [u8; ERROR_INFO_LENGTH] = unsafe { (*info).write([0; ERROR_INFO_LENGTH]) };
+    let info_length = vsnprintf(info, fmt.as_bytes(), args) as usize;
     err.set_info_length(info_length);
-    // SAFETY: `vsnprintf` returns at most `ERROR_INFO_LENGTH - 1` and
-    // NUL-terminates at that length, so `info` is writable for `info_length`
-    // bytes.
-    let info = unsafe { core::slice::from_raw_parts_mut(info, err.info_length()) };
-    clean_string_utf8(info);
+    clean_string_utf8(&mut info[..info_length]);
 }
 
 // Call-site wrapper building the `&[PrintArg]` argument pack.
 macro_rules! ufbxi_fmt_err_info {
     ($err:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {
-        $crate::native::error::fmt_err_info($err, concat!($fmt, "\0").as_ptr(),
+        $crate::native::error::fmt_err_info($err, $crate::native::error::FailStr::new(concat!($fmt, "\0").as_bytes()),
             &[$($crate::native::printf::PrintArg::from($arg)),*])
     };
 }
@@ -1480,18 +1452,7 @@ mod tests {
     #[test]
     fn test_snprintf_macro() {
         let mut buf = [0u8; 32];
-        // SAFETY: `buf.as_mut_ptr()`/`buf.len()` describe the local array
-        // exactly, and the `%s` argument is a NUL-terminated byte literal.
-        let len = unsafe {
-            ufbxi_snprintf!(
-                buf.as_mut_ptr(),
-                buf.len(),
-                "Frame%uTick%u.%s",
-                12u32,
-                7u32,
-                b"pc2\0"
-            )
-        };
+        let len = ufbxi_snprintf!(&mut buf, "Frame%uTick%u.%s", 12u32, 7u32, b"pc2\0");
         assert_eq!(len, 16);
         assert_eq!(&buf[..len as usize], b"Frame12Tick7.pc2");
         assert_eq!(buf[len as usize], 0);
@@ -1500,9 +1461,7 @@ mod tests {
     #[test]
     fn test_snprintf_truncation_length() {
         let mut buf = [0xAAu8; 8];
-        // SAFETY: `buf.as_mut_ptr()`/`buf.len()` describe the local array
-        // exactly, and the `%s` argument is a NUL-terminated byte literal.
-        let len = unsafe { ufbxi_snprintf!(buf.as_mut_ptr(), buf.len(), "%s", b"0123456789\0") };
+        let len = ufbxi_snprintf!(&mut buf, "%s", b"0123456789\0");
         // pos saturates at length (8); returned min(pos, size - 1) = 7.
         assert_eq!(len, 7);
         assert_eq!(&buf[..8], b"0123456\0");

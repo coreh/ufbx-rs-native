@@ -6500,7 +6500,7 @@ pub(crate) fn next_line(line: &StringView, buf: &StringView, skip_space: bool) -
 // (ufbx.c:10887-10888): under regression a thread-local depth guard wraps the
 // recursive body; otherwise the macro is empty and the wrapper is a plain call.
 #[inline(never)]
-pub(crate) unsafe fn match_skip(fmt: *const u8, alternation: bool) -> *const u8 {
+pub(crate) fn match_skip(pat: &[u8], fmt: usize, alternation: bool) -> usize {
     #[cfg(feature = "regression")]
     {
         std::thread_local! {
@@ -6510,79 +6510,53 @@ pub(crate) unsafe fn match_skip(fmt: *const u8, alternation: bool) -> *const u8 
             ufbx_assert!(d.get() < 4);
             d.set(d.get() + 1);
         });
-        // SAFETY: forwards the caller's `fmt` validity contract to the recursive
-        // body unchanged.
-        let ret = unsafe { match_skip_rec(fmt, alternation) };
+        let ret = match_skip_rec(pat, fmt, alternation);
         UFBXI_RECURSION_DEPTH.with(|d| d.set(d.get() - 1));
         ret
     }
     #[cfg(not(feature = "regression"))]
-    // SAFETY: forwards the caller's `fmt` validity contract to the recursive
-    // body unchanged.
-    unsafe {
-        match_skip_rec(fmt, alternation)
-    }
+    match_skip_rec(pat, fmt, alternation)
 }
 
 // ufbx.c:10889-10918 `ufbxi_match_skip` body (the `_rec` half of the
 // `ufbxi_recursive_function` body; see the wrapper above)
 #[inline(never)]
-unsafe fn match_skip_rec(mut fmt: *const u8, alternation: bool) -> *const u8 {
+fn match_skip_rec(pat: &[u8], mut fmt: usize, alternation: bool) -> usize {
     loop {
         // C-parity: `char c = *fmt++;` — C `char` is signed on the oracle
         // targets (PORTING.md char-value rule).
-        // SAFETY: `fmt` walks a NUL-terminated match-pattern string (fn contract);
-        // reading the current byte, then advancing one within it.
-        let mut c: i8 = unsafe { *(fmt as *const i8) };
-        fmt = unsafe { fmt.add(1) };
+        let mut c: i8 = pat[fmt] as i8;
+        fmt += 1;
         match c as u8 {
             b'(' => {
-                // SAFETY: `fmt` points inside the pattern; `match_skip` returns a
-                // pointer at the matching `)`, past which one byte is valid.
-                fmt = unsafe { match_skip(fmt, false).add(1) };
+                fmt = match_skip(pat, fmt, false) + 1;
             }
             b'\\' => {
-                // SAFETY: `\` is followed by an escaped byte within the pattern.
-                fmt = unsafe { fmt.add(1) };
+                fmt += 1;
             }
             b'[' => {
-                // SAFETY: `fmt` points inside the pattern; the class is
-                // `]`-terminated, so each read/advance stays within it.
-                c = unsafe { *(fmt as *const i8) };
+                c = pat[fmt] as i8;
                 while c != b']' as i8 {
-                    // SAFETY: as above; reading the class byte and advancing.
-                    unsafe {
-                        c = *(fmt as *const i8);
-                        fmt = fmt.add(1);
-                    }
+                    c = pat[fmt] as i8;
+                    fmt += 1;
                     if c == b'\\' as i8 {
-                        // SAFETY: `\` is followed by an escaped byte in the class.
-                        unsafe {
-                            c = *(fmt as *const i8);
-                            fmt = fmt.add(1);
-                        }
+                        c = pat[fmt] as i8;
+                        fmt += 1;
                     }
                 }
                 // C-parity trailing `fmt++`: the scan loop above advances past the
                 // `]` before it exits (only an empty class leaves `fmt` on the `]`
                 // itself), so this steps over the class's quantifier rather than
                 // the `]`.
-                // SAFETY: the compile-time patterns are well formed and quantify
-                // every class, so `fmt` sits at most on the pattern's NUL here and
-                // the step lands within the NUL-terminated pattern allocation.
-                fmt = unsafe { fmt.add(1) };
+                fmt += 1;
             }
             b'|' => {
                 if alternation {
-                    // SAFETY: `fmt` was advanced past the `|`, so stepping back one
-                    // lands on it, still inside the pattern.
-                    return unsafe { fmt.offset(-1) };
+                    return fmt - 1;
                 }
             }
             b')' | b'\0' => {
-                // SAFETY: `fmt` was advanced past the `)`/NUL, so stepping back one
-                // lands on it, still inside the pattern.
-                return unsafe { fmt.offset(-1) };
+                return fmt - 1;
             }
             _ => {}
         }
@@ -6594,11 +6568,7 @@ unsafe fn match_skip_rec(mut fmt: *const u8, alternation: bool) -> *const u8 {
 // `ufbxi_recursive_function(bool, ufbxi_match_imp, (p_str, end, p_fmt), 4, ...)`
 // (ufbx.c:10922-10923): see `match_skip` above for the guard shape.
 #[inline(never)]
-pub(crate) unsafe fn match_imp(
-    p_str: *mut *const u8,
-    end: *const u8,
-    p_fmt: *mut *const u8,
-) -> bool {
+pub(crate) fn match_imp(s: &[u8], p_str: &mut usize, pat: &[u8], p_fmt: &mut usize) -> bool {
     #[cfg(feature = "regression")]
     {
         std::thread_local! {
@@ -6608,58 +6578,38 @@ pub(crate) unsafe fn match_imp(
             ufbx_assert!(d.get() < 4);
             d.set(d.get() + 1);
         });
-        // SAFETY: forwards the caller's `p_str`/`end`/`p_fmt` validity contract to
-        // the recursive body unchanged.
-        let ret = unsafe { match_imp_rec(p_str, end, p_fmt) };
+        let ret = match_imp_rec(s, p_str, pat, p_fmt);
         UFBXI_RECURSION_DEPTH.with(|d| d.set(d.get() - 1));
         ret
     }
     #[cfg(not(feature = "regression"))]
-    // SAFETY: forwards the caller's `p_str`/`end`/`p_fmt` validity contract to the
-    // recursive body unchanged.
-    unsafe {
-        match_imp_rec(p_str, end, p_fmt)
-    }
+    match_imp_rec(s, p_str, pat, p_fmt)
 }
 
 // ufbx.c:10924-11088 `ufbxi_match_imp` body (the `_rec` half of the
 // `ufbxi_recursive_function` body; see the wrapper above)
 #[inline(never)]
-unsafe fn match_imp_rec(p_str: *mut *const u8, end: *const u8, p_fmt: *mut *const u8) -> bool {
-    // SAFETY: `p_str`/`p_fmt` are valid pointers to the caller's `str`/`fmt`
-    // cursors (fn contract); read the current cursor values.
-    let str_original_begin: *const u8 = unsafe { *p_str };
-    let mut str_: *const u8 = str_original_begin;
-    let mut fmt_begin: *const u8 = unsafe { *p_fmt };
-    let mut fmt: *const u8 = fmt_begin;
+fn match_imp_rec(s: &[u8], p_str: &mut usize, pat: &[u8], p_fmt: &mut usize) -> bool {
+    let str_original_begin: usize = *p_str;
+    let mut str_: usize = str_original_begin;
+    let mut fmt_begin: usize = *p_fmt;
+    let mut fmt: usize = fmt_begin;
     let mut case_insensitive: bool = false;
 
     let mut count: usize = 0;
     loop {
         // C-parity: `char c = *fmt++;` — signed `char` (PORTING.md char-value
         // rule); every literal compared against it is ASCII.
-        // SAFETY: `fmt` walks a NUL-terminated match pattern; read the current
-        // byte, then advance one within it.
-        let mut c: i8 = unsafe { *(fmt as *const i8) };
-        fmt = unsafe { fmt.add(1) };
+        let mut c: i8 = pat[fmt] as i8;
+        fmt += 1;
         if c == 0 {
-            // SAFETY: `p_str`/`p_fmt` are valid out-cursors; store the matched
-            // `str_` and rewind `fmt` onto the NUL byte just consumed.
-            unsafe {
-                *p_str = str_;
-                *p_fmt = fmt.offset(-1);
-            }
+            *p_str = str_;
+            *p_fmt = fmt - 1;
             return true;
         }
 
-        let str_begin: *const u8 = str_;
-        // SAFETY: when `str_ != end`, `str_` addresses a live input byte within
-        // `[str_original_begin, end)`; otherwise it is not dereferenced.
-        let mut ref_: i8 = if str_ != end {
-            unsafe { *(str_ as *const i8) }
-        } else {
-            0
-        };
+        let str_begin: usize = str_;
+        let mut ref_: i8 = if str_ != s.len() { s[str_] as i8 } else { 0 };
 
         if case_insensitive {
             if ref_ >= b'A' as i8 && ref_ <= b'Z' as i8 {
@@ -6671,35 +6621,26 @@ unsafe fn match_imp_rec(p_str: *mut *const u8, end: *const u8, p_fmt: *mut *cons
         let mut ok: bool = false;
         match c as u8 {
             b'\\' => {
-                let mut macro_: *const u8 = core::ptr::null();
-                // SAFETY: `\` is followed by an escape byte within the pattern;
-                // read it and advance one.
-                c = unsafe { *(fmt as *const i8) };
-                fmt = unsafe { fmt.add(1) };
+                let mut macro_: &[u8] = b"";
+                c = pat[fmt] as i8;
+                fmt += 1;
                 match c as u8 {
                     b'd' => {
-                        macro_ = b"[0-9]\0".as_ptr();
+                        macro_ = b"[0-9]\0";
                     }
                     b'F' => {
-                        macro_ = b"[\\-+]?[0-9]+(\\.[0-9]+)?([eE][\\-+]?[0-9]+)?\0".as_ptr();
+                        macro_ = b"[\\-+]?[0-9]+(\\.[0-9]+)?([eE][\\-+]?[0-9]+)?\0";
                     }
                     b's' => {
                         if is_space(ref_ as u8) {
                             ok = true;
-                            // SAFETY: consumes the matched input byte; `str_ < end`
-                            // held (a space `ref_` is only read while in range).
-                            str_ = unsafe { str_.add(1) };
+                            str_ += 1;
                         }
                     }
                     b'S' => {
                         if !is_space(ref_ as u8) {
                             ok = true;
-                            // SAFETY: `str_ < end` here — every pattern places
-                            // `\S` after a matched `\s+` and `next_line(.., true)`
-                            // trims trailing spaces, so `ref_` is a real input
-                            // byte rather than the synthetic 0; consume it,
-                            // mirroring C's `str++`.
-                            str_ = unsafe { str_.add(1) };
+                            str_ += 1;
                         }
                     }
                     b'c' | b'C' => {
@@ -6709,107 +6650,77 @@ unsafe fn match_imp_rec(p_str: *mut *const u8, end: *const u8, p_fmt: *mut *cons
                     _ => {
                         if ref_ == c {
                             ok = true;
-                            // SAFETY: `ref_ == c`, and the escaped pattern byte `c`
-                            // is non-NUL (the compile-time patterns never end on a
-                            // `\` nor escape a NUL), so `ref_ != 0` implies
-                            // `str_ < end`; consume the matched input byte.
-                            str_ = unsafe { str_.add(1) };
+                            str_ += 1;
                         }
                     }
                 }
-                if !macro_.is_null() {
-                    // SAFETY: `str_`/`macro_` are valid cursors into the input and
-                    // a NUL-terminated sub-pattern — `match_imp`'s contract.
-                    ok = unsafe { match_imp(&raw mut str_, end, &raw mut macro_) };
+                if !macro_.is_empty() {
+                    ok = match_imp(s, &mut str_, macro_, &mut 0);
                 }
             }
 
             b'[' => {
-                // SAFETY: the class body is `]`-terminated within the pattern, so
-                // every `fmt.add(k)` read below stays inside it.
-                while unsafe { *(fmt.add(0) as *const i8) } != b']' as i8 {
-                    if unsafe { *(fmt.add(0) as *const i8) } == b'\\' as i8 {
-                        // SAFETY: an escaped class member has a following byte.
-                        if ref_ == unsafe { *(fmt.add(1) as *const i8) } {
+                while (pat[fmt] as i8) != b']' as i8 {
+                    if (pat[fmt] as i8) == b'\\' as i8 {
+                        if ref_ == pat[fmt + 1] as i8 {
                             ok = true;
                         }
-                        fmt = unsafe { fmt.add(2) };
-                    } else if unsafe { *(fmt.add(1) as *const i8) } == b'-' as i8 {
-                        // SAFETY: a range `a-b` has three bytes within the class.
-                        if ref_ >= unsafe { *(fmt.add(0) as *const i8) }
-                            && ref_ <= unsafe { *(fmt.add(2) as *const i8) }
-                        {
+                        fmt += 2;
+                    } else if (pat[fmt + 1] as i8) == b'-' as i8 {
+                        if ref_ >= pat[fmt] as i8 && ref_ <= pat[fmt + 2] as i8 {
                             ok = true;
                         }
-                        fmt = unsafe { fmt.add(3) };
+                        fmt += 3;
                     } else {
-                        // SAFETY: a single class member byte is within the class.
-                        if ref_ == unsafe { *(fmt.add(0) as *const i8) } {
+                        if ref_ == pat[fmt] as i8 {
                             ok = true;
                         }
-                        fmt = unsafe { fmt.add(1) };
+                        fmt += 1;
                     }
                 }
-                // SAFETY: step past the terminating `]`, inside the pattern.
-                fmt = unsafe { fmt.add(1) };
+                fmt += 1;
                 if ok {
-                    // SAFETY: a class match implies `ref_` was a real input byte,
-                    // so `str_ < end`; consume it.
-                    str_ = unsafe { str_.add(1) };
+                    str_ += 1;
                 }
             }
 
             b'(' => {
-                // SAFETY: `str_`/`fmt` are valid cursors into the input and the
-                // NUL-terminated pattern — `match_imp`'s contract.
-                if unsafe { match_imp(&raw mut str_, end, &raw mut fmt) } {
+                if match_imp(s, &mut str_, pat, &mut fmt) {
                     ok = true;
                 }
             }
 
             b'|' => {
-                // SAFETY: `fmt` points inside the pattern; `match_skip` skips to
-                // the alternation/group end within it.
-                fmt = unsafe { match_skip(fmt, false) };
+                fmt = match_skip(pat, fmt, false);
                 ok = true;
             }
 
             b')' => {
-                // SAFETY: `p_str`/`p_fmt` are valid out-cursors; store the matched
-                // position at the group close.
-                unsafe {
-                    *p_str = str_;
-                    *p_fmt = fmt;
-                }
+                *p_str = str_;
+                *p_fmt = fmt;
                 return true;
             }
 
             b'.' => {
                 if ref_ != 0 {
                     ok = true;
-                    // SAFETY: `ref_ != 0` implies `str_ < end`; consume the byte.
-                    str_ = unsafe { str_.add(1) };
+                    str_ += 1;
                 }
             }
 
             _ => {
                 if c == ref_ {
-                    // SAFETY: `c == ref_ != 0` (c was checked non-zero above), so
-                    // `str_ < end`; consume the matched byte.
-                    str_ = unsafe { str_.add(1) };
+                    str_ += 1;
                     ok = true;
                 }
             }
         }
 
         let mut did_fail: bool = false;
-        // SAFETY: `fmt` points inside the NUL-terminated pattern; read the
-        // trailing quantifier byte.
-        c = unsafe { *(fmt as *const i8) };
+        c = pat[fmt] as i8;
         match c as u8 {
             b'*' => {
-                // SAFETY: consume the `*` quantifier byte within the pattern.
-                fmt = unsafe { fmt.add(1) };
+                fmt += 1;
                 if ok {
                     fmt = fmt_begin;
                     count += 1;
@@ -6817,8 +6728,7 @@ unsafe fn match_imp_rec(p_str: *mut *const u8, end: *const u8, p_fmt: *mut *cons
                 }
             }
             b'+' => {
-                // SAFETY: consume the `+` quantifier byte within the pattern.
-                fmt = unsafe { fmt.add(1) };
+                fmt += 1;
                 if ok {
                     fmt = fmt_begin;
                     count += 1;
@@ -6828,8 +6738,7 @@ unsafe fn match_imp_rec(p_str: *mut *const u8, end: *const u8, p_fmt: *mut *cons
                 }
             }
             b'?' => {
-                // SAFETY: consume the `?` quantifier byte within the pattern.
-                fmt = unsafe { fmt.add(1) };
+                fmt += 1;
             }
             _ => {
                 did_fail = !ok;
@@ -6837,18 +6746,12 @@ unsafe fn match_imp_rec(p_str: *mut *const u8, end: *const u8, p_fmt: *mut *cons
         }
 
         if did_fail {
-            // SAFETY: `fmt` points inside the pattern; `match_skip` skips to the
-            // next alternation.
-            fmt = unsafe { match_skip(fmt, true) };
-            // SAFETY: `fmt` addresses a byte within the NUL-terminated pattern.
-            if unsafe { *fmt } == b'|' {
-                // SAFETY: step past the `|`, inside the pattern.
-                fmt = unsafe { fmt.add(1) };
+            fmt = match_skip(pat, fmt, true);
+            if pat[fmt] == b'|' {
+                fmt += 1;
                 str_ = str_original_begin;
             } else {
-                // SAFETY: `p_fmt` is a valid out-cursor; `match_skip` returns a
-                // pointer at the group close, past which one byte is valid.
-                unsafe { *p_fmt = match_skip(fmt, false).add(1) };
+                *p_fmt = match_skip(pat, fmt, false) + 1;
                 return false;
             }
         } else {
@@ -6864,22 +6767,16 @@ unsafe fn match_imp_rec(p_str: *mut *const u8, end: *const u8, p_fmt: *mut *cons
 
 // ufbx.c:11090-11098 `ufbxi_match`
 //
-// `str_: &[u8]` carries C's `str->data`/`str->length` pair — the fn only reads
-// the byte span. `fmt` stays raw: the matcher walks the pattern by its NUL
-// terminator, a run length no parameter type carries.
-//
-// # Safety
-// `fmt` must address a NUL-terminated match pattern.
+// `str_: &[u8]` carries C's `str->data`/`str->length` pair, and `fmt` the
+// NUL-terminated pattern with its terminator. C's `const char *` cursors into
+// the two become indices, so `s[str_]` / `pat[fmt]` are `*str` / `*fmt` and
+// `end` is `s.len()`; a malformed pattern panics instead of reading past it.
 #[inline(never)]
-pub(crate) unsafe fn r#match(str_: &[u8], fmt: *const u8) -> bool {
+pub(crate) fn r#match(str_: &[u8], fmt: &[u8]) -> bool {
     // C: `const char *ptr = str->data, *end = str->data + str->length;`
-    let mut ptr: *const u8 = str_.as_ptr();
-    let end: *const u8 = str_.as_ptr_range().end;
-    let mut fmt: *const u8 = fmt;
-    // SAFETY: `ptr`/`end` bound the string's byte span and `fmt` is a
-    // NUL-terminated pattern — `match_imp`'s contract.
-    if unsafe { match_imp(&raw mut ptr, end, &raw mut fmt) } {
-        ptr == end
+    let mut ptr: usize = 0;
+    if match_imp(str_, &mut ptr, fmt, &mut 0) {
+        ptr == str_.len()
     } else {
         false
     }
@@ -6909,36 +6806,27 @@ pub(crate) fn is_format(data: &[u8], format: FileFormat) -> bool {
         }
 
         while next_line(line, buf, true) {
-            // SAFETY: the pattern literal is NUL-terminated — `r#match`'s
-            // format-pointer contract.
-            if unsafe {
-                r#match(
-                    line.bytes(),
-                    b";\\s*FBX\\s*\\d+\\.\\d+\\.\\d+\\s*project\\s+file\0".as_ptr(),
-                )
-            } {
+            if r#match(
+                line.bytes(),
+                b";\\s*FBX\\s*\\d+\\.\\d+\\.\\d+\\s*project\\s+file\0",
+            ) {
                 return true;
             }
-            // SAFETY: the pattern literal is NUL-terminated.
-            if unsafe { r#match(line.bytes(), b"FBXHeaderExtension:.*\0".as_ptr()) } {
+            if r#match(line.bytes(), b"FBXHeaderExtension:.*\0") {
                 return true;
             }
         }
     } else if format == FileFormat::Obj {
         while next_line(line, buf, true) {
-            let pattern: *const u8 = b"(vn?\\s+\\F|vt)\\s+\\F\\s+\\F.*|f\\s+[\\-/0-9]+\\s+[\\-/0-9]+\\s*[\\-/0-9]+.*|(usemtl|mtllib)\\s+\\S.*\0".as_ptr();
-            // SAFETY: `pattern` is NUL-terminated — `r#match`'s
-            // format-pointer contract.
-            if unsafe { r#match(line.bytes(), pattern) } {
+            let pattern: &[u8] = b"(vn?\\s+\\F|vt)\\s+\\F\\s+\\F.*|f\\s+[\\-/0-9]+\\s+[\\-/0-9]+\\s*[\\-/0-9]+.*|(usemtl|mtllib)\\s+\\S.*\0";
+            if r#match(line.bytes(), pattern) {
                 return true;
             }
         }
     } else if format == FileFormat::Mtl {
         while next_line(line, buf, true) {
-            let pattern: *const u8 = b"newmtl\\s+\\S.*\0".as_ptr();
-            // SAFETY: `pattern` is NUL-terminated — `r#match`'s
-            // format-pointer contract.
-            if unsafe { r#match(line.bytes(), pattern) } {
+            let pattern: &[u8] = b"newmtl\\s+\\S.*\0";
+            if r#match(line.bytes(), pattern) {
                 return true;
             }
         }
