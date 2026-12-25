@@ -4619,9 +4619,8 @@ pub fn is_thread_safe() -> bool {
 pub unsafe fn load_memory_raw(data: &[u8], opts: &RawLoadOpts) -> Result<SceneRoot> {
     let result = {
         crate::native::api::load_memory(
-            data.as_ptr() as *const c_void,
-            data.len(),
-            opts as *const RawLoadOpts,
+            crate::native::view::Run::<_, crate::native::view::Const>::from_slice(data),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(SceneRoot::new)
@@ -4639,7 +4638,7 @@ pub unsafe fn load_file_raw(filename: &str, opts: &RawLoadOpts) -> Result<SceneR
         crate::native::api::load_file_len(
             filename.as_ptr(),
             filename.len(),
-            opts as *const RawLoadOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(SceneRoot::new)
@@ -4653,7 +4652,12 @@ pub fn load_file(filename: &str, opts: LoadOpts) -> Result<SceneRoot> {
 }
 
 pub unsafe fn load_stdio_raw(file: *mut c_void, opts: &RawLoadOpts) -> Result<SceneRoot> {
-    let result = { crate::native::api::load_stdio(file, opts as *const RawLoadOpts) };
+    let result = {
+        crate::native::api::load_stdio(
+            file,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
+        )
+    };
     result.map(SceneRoot::new)
 }
 
@@ -4672,9 +4676,8 @@ pub unsafe fn load_stdio_prefix_raw(
     let result = {
         crate::native::api::load_stdio_prefix(
             file,
-            prefix.as_ptr() as *const c_void,
-            prefix.len(),
-            opts as *const RawLoadOpts,
+            crate::native::view::Run::<_, crate::native::view::Const>::from_slice(prefix),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(SceneRoot::new)
@@ -4688,8 +4691,12 @@ pub fn load_stdio_prefix(file: *mut c_void, prefix: &[u8], opts: LoadOpts) -> Re
 }
 
 pub unsafe fn load_stream_raw(stream: &RawStream, opts: &RawLoadOpts) -> Result<SceneRoot> {
-    let result =
-        { crate::native::api::load_stream(stream as *const RawStream, opts as *const RawLoadOpts) };
+    let result = {
+        crate::native::api::load_stream(
+            crate::native::view::View::<_, crate::native::view::Const>::from_ref(stream),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
+        )
+    };
     result.map(SceneRoot::new)
 }
 
@@ -4709,10 +4716,9 @@ pub unsafe fn load_stream_prefix_raw(
 ) -> Result<SceneRoot> {
     let result = {
         crate::native::api::load_stream_prefix(
-            stream as *const RawStream,
-            prefix.as_ptr() as *const c_void,
-            prefix.len(),
-            opts as *const RawLoadOpts,
+            crate::native::view::View::<_, crate::native::view::Const>::from_ref(stream),
+            crate::native::view::Run::<_, crate::native::view::Const>::from_slice(prefix),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(SceneRoot::new)
@@ -4929,10 +4935,10 @@ pub unsafe fn open_file_raw(
 ) -> Result<bool> {
     let result = {
         crate::native::api::open_file(
-            stream as *mut RawStream,
+            crate::native::view::View::from_mut(stream),
             path.as_ptr(),
             path.len(),
-            opts as *const RawOpenFileOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(|()| true)
@@ -4946,11 +4952,11 @@ pub unsafe fn open_file_ctx_raw(
 ) -> Result<bool> {
     let result = {
         crate::native::api::open_file_ctx(
-            stream as *mut RawStream,
+            crate::native::view::View::from_mut(stream),
             ctx,
             path.as_ptr(),
             path.len(),
-            opts as *const RawOpenFileOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(|()| true)
@@ -4963,10 +4969,9 @@ pub unsafe fn open_memory_raw(
 ) -> Result<bool> {
     let result = {
         crate::native::api::open_memory(
-            stream as *mut RawStream,
-            data.as_ptr() as *const c_void,
-            data.len(),
-            opts as *const RawOpenMemoryOpts,
+            crate::native::view::View::from_mut(stream),
+            crate::native::view::Run::<_, crate::native::view::Const>::from_slice(data),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(|()| true)
@@ -4980,11 +4985,10 @@ pub unsafe fn open_memory_ctx_raw(
 ) -> Result<bool> {
     let result = {
         crate::native::api::open_memory_ctx(
-            stream as *mut RawStream,
+            crate::native::view::View::from_mut(stream),
             ctx,
-            data.as_ptr() as *const c_void,
-            data.len(),
-            opts as *const RawOpenMemoryOpts,
+            crate::native::view::Run::<_, crate::native::view::Const>::from_slice(data),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(|()| true)
@@ -5191,7 +5195,7 @@ pub unsafe fn evaluate_scene_raw(
             scene as *const Scene,
             anim as *const Anim,
             time,
-            opts as *const RawEvaluateOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(SceneRoot::new)
@@ -5210,8 +5214,12 @@ pub fn evaluate_scene(
 }
 
 pub unsafe fn create_anim_raw(scene: &Scene, opts: &RawAnimOpts) -> Result<AnimRoot> {
-    let result =
-        { crate::native::api::create_anim(scene as *const Scene, opts as *const RawAnimOpts) };
+    let result = {
+        crate::native::api::create_anim(
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(scene)),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
+        )
+    };
     result.map(AnimRoot::new)
 }
 
@@ -5229,9 +5237,9 @@ pub unsafe fn bake_anim_raw(
 ) -> Result<BakedAnimRoot> {
     let result = {
         crate::native::api::bake_anim(
-            scene as *const Scene,
-            anim as *const Anim,
-            opts as *const RawBakeOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(scene)),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(anim)),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(BakedAnimRoot::new)
@@ -5570,8 +5578,8 @@ pub unsafe fn tessellate_nurbs_curve_raw(
 ) -> Result<LineCurveRoot> {
     let result = {
         crate::native::api::tessellate_nurbs_curve(
-            curve as *const NurbsCurve,
-            opts as *const RawTessellateCurveOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(curve)),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(LineCurveRoot::new)
@@ -5593,8 +5601,8 @@ pub unsafe fn tessellate_nurbs_surface_raw(
 ) -> Result<MeshRoot> {
     let result = {
         crate::native::api::tessellate_nurbs_surface(
-            surface as *const NurbsSurface,
-            opts as *const RawTessellateSurfaceOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(surface)),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(MeshRoot::new)
@@ -5732,7 +5740,7 @@ pub unsafe fn subdivide_mesh_raw(
         crate::native::api::subdivide_mesh(
             mesh as *const Mesh,
             level,
-            opts as *const RawSubdivideOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(MeshRoot::new)
@@ -5753,7 +5761,7 @@ pub unsafe fn load_geometry_cache_raw(
         crate::native::api::load_geometry_cache_len(
             filename.as_ptr(),
             filename.len(),
-            opts as *const RawGeometryCacheOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result.map(GeometryCacheRoot::new)
@@ -5774,10 +5782,9 @@ pub unsafe fn read_geometry_cache_real_raw(
 ) -> usize {
     let result = {
         crate::native::api::read_geometry_cache_real(
-            frame as *const CacheFrame,
-            data.as_mut_ptr(),
-            data.len(),
-            opts as *const RawGeometryCacheDataOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(frame)),
+            crate::native::view::Run::from_mut_slice(data),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result
@@ -5802,10 +5809,9 @@ pub unsafe fn read_geometry_cache_vec3_raw(
 ) -> usize {
     let result = {
         crate::native::api::read_geometry_cache_vec3(
-            frame as *const CacheFrame,
-            data.as_mut_ptr(),
-            data.len(),
-            opts as *const RawGeometryCacheDataOpts,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(frame)),
+            crate::native::view::Run::from_mut_slice(data),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result
@@ -5831,11 +5837,10 @@ pub unsafe fn sample_geometry_cache_real_raw(
 ) -> usize {
     let result = {
         crate::native::api::sample_geometry_cache_real(
-            channel as *const CacheChannel,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(channel)),
             time,
-            data.as_mut_ptr(),
-            data.len(),
-            opts as *const RawGeometryCacheDataOpts,
+            crate::native::view::Run::from_mut_slice(data),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result
@@ -5862,11 +5867,10 @@ pub unsafe fn sample_geometry_cache_vec3_raw(
 ) -> usize {
     let result = {
         crate::native::api::sample_geometry_cache_vec3(
-            channel as *const CacheChannel,
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(channel)),
             time,
-            data.as_mut_ptr(),
-            data.len(),
-            opts as *const RawGeometryCacheDataOpts,
+            crate::native::view::Run::from_mut_slice(data),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(opts)),
         )
     };
     result
@@ -5900,11 +5904,9 @@ pub unsafe fn generate_indices_raw(
 ) -> Result<usize> {
     let result = {
         crate::native::api::generate_indices(
-            streams.as_ptr(),
-            streams.len(),
-            indices.as_mut_ptr(),
-            indices.len(),
-            allocator as *const RawAllocatorOpts,
+            crate::native::view::Run::<_, crate::native::view::Const>::from_slice(streams),
+            crate::native::view::Run::from_mut_slice(indices),
+            Some(crate::native::view::View::<_, crate::native::view::Const>::from_ref(allocator)),
         )
     };
     result

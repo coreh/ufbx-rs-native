@@ -292,6 +292,24 @@ impl<M: crate::native::view::Mode> crate::native::view::View<RawString, M> {
     pub(crate) fn length(&self) -> usize {
         view_read_shared!(self, length)
     }
+    /// The bytes; a `SIZE_MAX` length means NUL-terminated. A viewed option struct
+    /// carries the caller's word that its strings and lists are readable for the call.
+    #[inline(always)]
+    pub(crate) fn run(&self) -> crate::native::view::Run<'_, u8, crate::native::view::Const> {
+        let (data, mut length) = (self.data(), self.length());
+        // SAFETY: the caller's option contract above.
+        unsafe {
+            if length == usize::MAX {
+                // C: `str->data ? strlen(str->data) : 0`
+                length = if data.is_null() {
+                    0
+                } else {
+                    crate::native::error::strlen(data)
+                };
+            }
+            crate::native::view::Run::from_const_raw_parts(data, length)
+        }
+    }
 }
 
 impl RawStringView {
@@ -306,15 +324,10 @@ impl RawStringView {
 }
 
 impl RawStringView {
-    /// The option as a `ufbx_string`.
-    ///
-    /// # Safety
-    /// `ufbxi_fixup_opts_string()` must have interned this option already, which makes
-    /// it a pooled string that lives as long as the scene.
+    /// The option as a `ufbx_string`, once `ufbxi_fixup_opts_string()` has measured it.
     #[inline(always)]
-    pub(crate) unsafe fn interned(&self) -> String {
-        // SAFETY: fn contract.
-        unsafe { String::new_c(self.data(), self.length()) }
+    pub(crate) fn string(&self) -> String {
+        String::from_run(self.run(), self.length())
     }
 }
 
@@ -346,6 +359,13 @@ pub struct RawBlob {
 pub(crate) type RawBlobView = crate::native::view::View<RawBlob>;
 
 impl RawBlobView {
+    /// The caller's bytes, live for the call like every option (see
+    /// `RawStringView::run`).
+    #[inline(always)]
+    pub(crate) fn run(&self) -> crate::native::view::Run<'_, u8, crate::native::view::Const> {
+        // SAFETY: the caller's option contract above.
+        unsafe { crate::native::view::Run::from_const_raw_parts(self.data(), self.size()) }
+    }
     #[inline(always)]
     pub(crate) fn data(&self) -> *const u8 {
         view_read!(self, data)
@@ -894,17 +914,13 @@ impl<T> RawListView<T> {
     pub(crate) fn data(&self) -> *const T {
         view_read!(self, data)
     }
-    /// The caller's array as a run.
-    ///
-    /// # Safety
-    /// `data` must address `count` initialized elements that stay live and unwritten for
-    /// the returned lifetime (null only when `count` is 0): a `RawList` comes from the
-    /// user and proves nothing itself.
+    /// The caller's array as a run, live for the call like every option (see
+    /// `RawStringView::run`).
     #[inline(always)]
-    pub(crate) unsafe fn caller_run<'a>(
+    pub(crate) fn caller_run<'a>(
         &self,
     ) -> crate::native::view::Run<'a, T, crate::native::view::Const> {
-        // SAFETY: the caller's contract above.
+        // SAFETY: the caller's option contract above.
         unsafe { crate::native::view::Run::from_const_raw_parts(self.data(), self.count()) }
     }
 }
@@ -1067,21 +1083,6 @@ impl String {
     pub(crate) const fn null() -> String {
         // SAFETY: null with zero length reads nothing.
         unsafe { String::new_c(core::ptr::null(), 0) }
-    }
-
-    /// Project a by-value `String` to its byte run with a caller-chosen
-    /// lifetime — the raw residue path for operands with no view (locals,
-    /// temporaries, raw-probe fields). Prefer `View<String, M>::bytes()`,
-    /// which carries the interning vouch itself.
-    ///
-    /// # Safety
-    /// `data` must be readable for `length` bytes, unmoved and unwritten for
-    /// `'a`.
-    #[inline(always)]
-    pub(crate) unsafe fn as_bytes<'a>(self) -> &'a [u8] {
-        // SAFETY: fn contract above; `slice_from_ptr` never touches `data`
-        // when `length == 0`.
-        unsafe { slice_from_ptr(self.data, self.length) }
     }
 
     pub(crate) unsafe fn as_static_ref(&self) -> &'static str {

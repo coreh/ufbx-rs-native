@@ -186,7 +186,9 @@ side-effect-free. Re-verify only for NEW asserts arriving in upstream syncs.
 
 ### Allocator + `ufbxi_buf`
 
-Ported byte-for-byte semantics; raw pointers throughout in the 1:1 phase.
+Ported byte-for-byte semantics. The allocator, buffer and map internals work on
+raw pointers; everything outside them uses the typed forms listed under
+"C-shaped operations have safe spellings".
 - `ufbxi_alloc(ator, type, n)` → `alloc::<T>(ator, n) -> *mut T` (same size/limit
   accounting, same zeroing rules).
 - Huge-allocation machinery: `UFBXI_HUGE_MAX_SCAN` (ufbx.c:57, value 16) bounds
@@ -337,21 +339,23 @@ The public callback structs (`ufbx_open_file_cb`, `ufbx_close_memory_cb`,
 - `ufbxi_macro_lower_bound_eq` (1188) **does not write the result on miss**
   (callers pre-initialize, e.g. `index = SIZE_MAX;` 13362); `upper_bound_eq`
   (1206) always writes. Keep the out-param shape; do NOT return `Option`.
-- **Comparators and probes are safe fns over views.** `macro_stable_sort_views`
-  / `macro_stable_sort_ptr_views` (native/platform.rs) are the one place the
-  merge's raw element pointers become `&View<T, Const>` — minted afresh per
-  comparison, so nothing outlives the element moves the merge does between
-  calls — and `View<List<T>, M>::lower_bound_eq` / `upper_bound_eq` (prelude)
-  do the same for search probes. A comparator therefore takes `&View<T, M>`
-  (`cmp_node_less`, `cmp_anim_prop_less`, `prop_less`, …) and carries no
-  `unsafe`; a C-string query key is minted once by the caller as `&[u8]` and
-  compared with `c_strcmp`. Do not hand-mint views inside a comparator.
+- **Sorts, comparators and probes are typed and safe.** `macro_stable_sort`,
+  `stable_sort` and `unstable_sort` (native/platform.rs) take a `Run<T>` and hand
+  the comparator `&View<T, Const>` slots. The scratch argument is C's untyped
+  `uc->tmp_arr` (`uc.tmp_arr_run()`); its size and alignment are checked before
+  it is used as `T`s. `View<List<T>, M>::lower_bound_eq` / `upper_bound_eq`
+  (prelude) do the same for search probes. A comparator takes `&View<T, M>`
+  (`cmp_node_less`, `cmp_anim_prop_less`, `prop_less`, …), and what C passes
+  through `void *user` is captured by a closure. A C-string key is one `&[u8]`,
+  compared with `c_strcmp`.
 
 ### Unions and flexible array members
 
 Internal unions are **untagged overlays discriminated by a sibling field —
 never convert to a Rust `enum`** (changes layout and the legality of
-cross-member reads):
+cross-member reads). An overlay whose arms are all pointers, or all plain
+64-bit values, is a newtype over the pointer or the bits, with one accessor per
+arm:
 
 | ufbx.c | Construct | Rust mapping |
 |---|---|---|
@@ -360,7 +364,8 @@ cross-member reads):
 | 2012-2020 | deflate `ufbxi_trees`: named struct overlaid with `trees[2]` — both members read | real overlay: `[HuffTree; 2]` + accessors for index 0/1 |
 | 3838-3841 | `ufbxi_buf_chunk` `{ magic; align_0 }` | aligned `usize` field |
 | 6186-6189 | `ufbxi_value` `{ {f; i}; s }` — untagged, tag = `value_type_mask` in parent; **f and i are BOTH read** (see "False positive" comments 10467/10495/10542) | `#[repr(C)] union` |
-| 6209-6212 | `ufbxi_node` `{ array; vals }` | `#[repr(C)] union` |
+| 6209-6212 | `ufbxi_node` `{ array; vals }` | `NodeContent(*mut c_void)` |
+| 6254-6258 | `ufbxi_ascii_token` `{ f64; i64; name_len }` | `AsciiTokenValue(u64)` bits |
 | 16531-16534 | `ufbxi_strblob` `{ str; blob }` — written as one, read as the other | `#[repr(C)] union`, layout-pinned |
 
 Flexible array member: `char data[];` (`ufbxi_buf_chunk`, 3848) → header-only
@@ -535,16 +540,16 @@ bind). The goal is not a zero unsafe count — it is that every residual
     (`native/element.rs`) ties each struct to its enum value.
   - `list.count = n; list.data = ufbxi_push_zero/push_copy(...); check(list.data)`
     → `check(list_view.push_zero(buf, n))` / `push_copy` / `push_dup`.
-  - `ufbxi_grow_array(ator, &ctx->arr, &ctx->cap, n)` → the context's
-    `grow_<slot>(n)` method, which owns the pointer/capacity pairing.
+  - `ufbxi_grow_array(ator, &ctx->arr, &ctx->cap, n)` → `ctx.arr().grow(ator, n)`.
+    The pointer/capacity pair is one `GrowArray<T>` field, and `free(ator)`
+    releases it. Its `run()` covers the CAPACITY: take a `subrun` of the used
+    length before reading, since the rest is uninitialized.
   - `T *p = ufbxi_push(buf, T, n); check(p)` → `buf.push_run::<T>(n)`
     (`push_zero_run`, `push_pop_run`; `push_one`/`push_zero_one` for `n == 1`),
     which returns `None` on failure and otherwise a bounded `Run` or a `&View`.
   - `ufbxi_stable_sort(sizeof(T), m, data, uc->tmp_arr, n, &less, NULL)` →
-    `stable_sort_run(m, run, uc.tmp_arr_run(), less)`, and `unstable_sort_run`,
-    and `macro_stable_sort_run` for `ufbxi_macro_stable_sort`. Comparators are
-    plain `fn(&View<T, Const>, &View<T, Const>) -> bool`; what C passes through
-    `void *user` is captured by a closure.
+    `stable_sort(m, run, uc.tmp_arr_run(), less)`; likewise `unstable_sort` and
+    `macro_stable_sort` (see "Sorting & searching").
   - A nested-struct accessor on a context view → `view_project_mut!`.
   - `ufbxi_for_ptr_list(T, p, list)` → `for x in list_view.iter()`, and
     `ufbxi_for_list(T, x, list)` → `for x in Run::from_list(list_view).iter()`.
@@ -554,18 +559,67 @@ bind). The goal is not a zero unsafe count — it is that every residual
     `value_vec4_view().xyz_view()`, `.x()`/`.set_x()`, `m.col(i)`, `v.reals()`
     (`native/components.rs`).
   - `ufbxi_map_grow/find/insert(&uc->some_map, T, hash, &key)` → the context's
-    typed map accessor, e.g. `uc.fbx_id_map().find(hash, &key)`. It returns a
-    `MapSlot` holding an index, since growing the map moves its items.
-  - `ufbxi_pop(buf, T, n, dst)` → `buf.pop_run(run)`, or `pop_discard::<T>(n)`
-    for a null `dst`; the buffer asserts its depth.
-  - `(T*)arr->data` of a parsed value array → `arr.run::<T>()`, which asserts
-    the array's element type.
+    typed map, e.g. `uc.fbx_id_map().find(hash, &key)`. It returns a `MapSlot`
+    holding an index, since growing the map moves its items. A map field is a
+    `TypedMap<T>`; `MapItem` ties `T` to its key type and comparator, and
+    `init` installs that comparator.
+  - `ufbxi_pop(buf, T, n, dst)` → `buf.pop_run(run)` or `pop_one::<T>()`, and
+    `pop_discard::<T>(n)` for a null `dst`; the buffer asserts its depth.
+  - `ufbxi_push_pop(dst, src, T, n)` → `dst.push_pop_run::<T>(src, n)`, or
+    `list_view.push_pop(..)` when the result goes straight into a list.
+    `ufbxi_push_peek` → `push_peek_run`, `ufbxi_push_copy` → `push_copy_run`,
+    `ufbxi_push_fast` → `push_fast_one` / `push_fast_run`.
+  - `list.data = p; list.count = n;` → `list_view.set_run(run)`, or
+    `set_sub_list(list, begin, n)` for a slice of another list (C's
+    `list.data + begin`). `RefListView` has the same two for pointer lists.
+  - `ufbxi_push_string_place_str(pool, &str)` for a fresh string →
+    `push_string_run(pool, run, raw)`; `ufbxi_push_string(..)` →
+    `push_string(pool, bytes, raw)`.
+  - `T *arr = array->data` for a parsed value array → `arr.run::<T>()`, which
+    asserts the array's element type; `run_mut` while it is being parsed.
+  - `ufbxi_push_element_extra(uc, id, T)` / `ufbxi_get_element_extra` →
+    `push_element_extra` / `element_extra`, typed by `ElementExtra`.
+  - `&mesh->element` → `view.header()`, and `(ufbx_element*)mesh` for a stored
+    pointer → `mesh_ref.upcast()`.
   - `memcpy(dst, src, n * sizeof(T))` between bounded runs →
-    `run.copy_from_slice(src)`.
+    `run.copy_from(src)`, or `copy_from_slice(src)` from a slice.
   - A record pushed and then filled field by field →
     `buf.push_one::<T>()` followed by `write_value(T { .. })`.
+  - A `ufbxi_*_imp` struct → `imp_header!`, which checks the header layout and
+    provides what `ufbxi_get_imp` and `finish_imp` need.
 - **Never assign through a getter.** `view.list().count = n` compiles and
   writes to a temporary copy. Use the setter or the `_view()` projection.
+- **Public entry points take checked arguments; `capi.rs` mints them.** The
+  function named after the C one takes `Option<&View<T, Const>>` for a nullable
+  pointer, `Run` for pointer + count, `&CStr` or `&[u8]` for strings and
+  `Option<&View<RawFooOpts, Const>>` for options. The C shim turns raw arguments
+  into those with `opt_view` / `opt_run` inside the `unsafe` block it needs
+  anyway. The safe wrappers in `generated.rs` convert from references; which
+  conversion each argument needs is listed in `native_arg_kinds` in
+  `bindgen/generate_rust.py`. An entry stays `unsafe fn` where the pointer has a
+  contract a view does not carry: `free`/`retain`, a mesh or scene that must be
+  this library's own allocation, stdio handles, open-file contexts.
+- **What the safe helpers trust.** These invariants are not checked, so new code
+  must keep them. They are the C code's own rules:
+  - *Written before read.* `push_run` returns uninitialized slots, as
+    `ufbxi_push` does. Every slot is written before anything reads it, and before
+    the run is published as a list, a window or a string. Valgrind and Miri are
+    how a violation is found. Pass scratch that a callee only partly fills
+    zeroed (`compute_topology` zero-fills its output for this reason).
+  - *Arena lifetime.* A list, window or string points into a buffer that outlives
+    its reader. `buf_free` and popping invalidate what pointed there; nothing in
+    the types says so.
+  - *Options and callbacks.* A viewed `Raw*Opts` or `RawStream` carries the
+    caller's word that its strings and lists are readable for the call and that
+    each callback matches its `user`. The public `*_raw` functions are
+    `unsafe fn` for exactly this.
+  - *Chunk links.* `ChunkRef` trusts the `prev`/`next` links its buffer wrote.
+  - *Only `'static` strings* are interned without a copy.
+- **Safe forms differ from C only where C is undefined.** A bad index, a missing
+  value buffer or a null pointer C would dereference panics instead (baking a
+  scene without `anim`, `add_blend_shape_vertex_offsets` on a null shape). Some
+  teardown is also idempotent here: `free_ator` takes the callbacks out, so a
+  second call does nothing.
 - **Unsafe scope shrinks progressively**: function-wide `unsafe` gives way to
   per-cluster blocks, then per-operation blocks — and an `unsafe fn` whose
   obligations have all been discharged (params became borrows, body ops became

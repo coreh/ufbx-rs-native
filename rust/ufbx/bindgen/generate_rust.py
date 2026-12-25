@@ -2796,6 +2796,54 @@ def parse_capi_forwarders(capi_path):
             out[cname] = (mod, fn, slice_args)
     return out
 
+# Native fns that take checked arguments where the C ABI has raw pointers. The
+# safe wrappers mint them from their own references, in place of the raw
+# `x as *const T` pass. Keys are C names; values map arg name -> kind:
+#   view      `&View<T, Const>`          (C: non-null `const T *`)
+#   opt_view  `Option<&View<T, Const>>`  (C: nullable `const T *`)
+#   mut_view  `&View<T, Mut>`            (C: non-null `T *`)
+#   run       `Run<T>` or `Run<T, Const>` (C: pointer and count)
+native_arg_kinds = {
+    "ufbx_open_file": {"stream": "mut_view", "opts": "opt_view"},
+    "ufbx_open_file_ctx": {"stream": "mut_view", "opts": "opt_view"},
+    "ufbx_open_memory": {"stream": "mut_view", "data": "run", "opts": "opt_view"},
+    "ufbx_open_memory_ctx": {"stream": "mut_view", "data": "run", "opts": "opt_view"},
+    "ufbx_load_memory": {"data": "run", "opts": "opt_view"},
+    "ufbx_load_file": {"opts": "opt_view"},
+    "ufbx_load_file_len": {"opts": "opt_view"},
+    "ufbx_load_stdio": {"opts": "opt_view"},
+    "ufbx_load_stdio_prefix": {"prefix": "run", "opts": "opt_view"},
+    "ufbx_load_stream": {"stream": "view", "opts": "opt_view"},
+    "ufbx_load_stream_prefix": {"stream": "view", "prefix": "run", "opts": "opt_view"},
+    "ufbx_evaluate_scene": {"opts": "opt_view"},
+    "ufbx_create_anim": {"scene": "opt_view", "opts": "opt_view"},
+    "ufbx_bake_anim": {"scene": "opt_view", "anim": "opt_view", "opts": "opt_view"},
+    "ufbx_tessellate_nurbs_curve": {"curve": "opt_view", "opts": "opt_view"},
+    "ufbx_tessellate_nurbs_surface": {"surface": "opt_view", "opts": "opt_view"},
+    "ufbx_subdivide_mesh": {"opts": "opt_view"},
+    "ufbx_load_geometry_cache": {"opts": "opt_view"},
+    "ufbx_load_geometry_cache_len": {"opts": "opt_view"},
+    "ufbx_read_geometry_cache_real": {"frame": "opt_view", "data": "run", "opts": "opt_view"},
+    "ufbx_read_geometry_cache_vec3": {"frame": "opt_view", "data": "run", "opts": "opt_view"},
+    "ufbx_sample_geometry_cache_real": {"channel": "opt_view", "data": "run", "opts": "opt_view"},
+    "ufbx_sample_geometry_cache_vec3": {"channel": "opt_view", "data": "run", "opts": "opt_view"},
+    "ufbx_generate_indices": {"streams": "run", "indices": "run", "allocator": "opt_view"},
+}
+
+def emit_native_arg(args: List[str], ra: RustArgument, kind: str):
+    view = "crate::native::view::View"
+    const = "crate::native::view::Const"
+    if kind == "view":
+        args.append(f"{view}::<_, {const}>::from_ref({ra.name})")
+    elif kind == "opt_view":
+        args.append(f"Some({view}::<_, {const}>::from_ref({ra.name}))")
+    elif kind == "mut_view":
+        args.append(f"{view}::from_mut({ra.name})")
+    elif ra.is_const:
+        args.append(f"crate::native::view::Run::<_, {const}>::from_slice({ra.name})")
+    else:
+        args.append(f"crate::native::view::Run::from_mut_slice({ra.name})")
+
 def emit_arg_pass(args: List[str], ra: RustArgument):
     if ra.kind == "string":
         if ra.is_const:
@@ -2873,7 +2921,7 @@ def emit_function(rf: RustFunction, non_raw: bool = False):
     # wrapper's arg_pass mirrors the same C-ABI signature the native fn was
     # forwarded, so it is a valid direct call; a mismatch fails the build.
     fwd = capi_forward.get(rf.ir.name)
-    if rf.ir.name in result_shaped_natives and fwd is None:
+    if (rf.ir.name in result_shaped_natives or rf.ir.name in native_arg_kinds) and fwd is None:
         # Result-shaped shims are match-shaped (they own the C slot writes), so
         # the purity parser skips them; route the wrapper straight to the
         # native impl, which is what carries the `Result`.
@@ -2913,6 +2961,8 @@ def emit_function(rf: RustFunction, non_raw: bool = False):
         # `&[u8]` — the safe wrapper's `&str` maps to it via `as_bytes()`.
         if fwd and arg.kind == "string" and arg.name in fwd[2]:
             arg_pass.append(f"{arg.name}.as_bytes()")
+        elif fwd and arg.name in native_arg_kinds.get(rf.ir.name, {}):
+            emit_native_arg(arg_pass, arg, native_arg_kinds[rf.ir.name][arg.name])
         else:
             emit_arg_pass(arg_pass, arg)
 

@@ -22,7 +22,7 @@ use crate::native::api::EMPTY_STRING;
 use crate::native::buf::{buf_free, Buf, BufView};
 use crate::native::error::{c_strcmp, ufbxi_check_err, ufbxi_check_err_msg, ufbxi_fail_err, Fail};
 use crate::native::platform::{ufbx_assert, IS_REGRESSION};
-use crate::native::view::{view_raw_mut, view_read, view_write};
+use crate::native::view::{view_read, view_write};
 use crate::native::view::{Run, SliceViewIter, View};
 use crate::prelude::{String, StringView};
 
@@ -187,12 +187,6 @@ impl XmlContext {
     #[inline(always)]
     pub(crate) fn tmp_stack_view(&self) -> &crate::native::buf::BufView {
         view_project_mut!(self, tmp_stack)
-    }
-
-    // `error` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn error_mut_ptr(&self) -> *mut Error {
-        view_raw_mut!(self, error)
     }
 
     // `error` — anchored VIEW handle; accessors on `ErrorView`. Routes the
@@ -852,55 +846,39 @@ pub(crate) fn xml_parse_root(xc: &XmlContext) -> Result<(), Fail> {
 }
 
 // ufbx.c:7607-7613 `ufbxi_xml_load_opts`
-#[repr(C)]
-pub(crate) struct XmlLoadOpts {
-    pub ator: *mut Allocator,
+// `prefix` and `prefix_length` are one run.
+pub(crate) struct XmlLoadOpts<'a> {
+    pub ator: &'a AllocatorView,
     pub read_fn: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> usize>,
     pub read_user: *mut c_void,
-    pub prefix: *const u8,
-    pub prefix_length: usize,
-}
-
-crate::native::zeroed::zeroable_struct! {
-    XmlLoadOpts { ator, read_fn, read_user, prefix, prefix_length }
+    pub prefix: Run<'a, u8, Const>,
 }
 
 // ufbx.c:7615-7649 `ufbxi_load_xml`
-///
-/// # Safety
-///
-/// `opts` must point to a live, initialized `XmlLoadOpts` and `error` must be
-/// null or writable for one initialized `Error`. `(*opts).ator` must be
-/// non-null, retain write-capable provenance, and address the allocator that
-/// owns this parse for the whole operation. On success that allocator must
-/// remain live and unmoved until the returned document is passed to
-/// `free_xml()`, because the document owns the transferred result buffer.
+// The document lives in memory of `opts.ator` until `free_xml`.
 #[inline(never)]
-pub(crate) unsafe fn load_xml(opts: *mut XmlLoadOpts, error: *mut Error) -> *mut XmlDocument {
+pub(crate) fn load_xml<'a>(
+    opts: &XmlLoadOpts<'a>,
+    error: Option<&crate::native::error::ErrorView>,
+) -> Option<&'a View<XmlDocument>> {
     // C: `ufbxi_xml_context xc = { UFBX_ERROR_NONE };` — the aggregate
     // initializer zeroes the whole (4 KiB) context.
     let xc: XmlContext = crate::native::zeroed::zeroed();
-    // SAFETY: `opts` points at a live `XmlLoadOpts` the caller owns for the
-    // duration of the call.
-    let opts: &XmlLoadOpts = unsafe { &*opts };
-    // SAFETY: the allocator meets this function's non-null, write-provenance, and
-    // lifetime contract, including remaining live until `free_xml()` on success.
-    // Both buffers are empty here; tmp is freed before return, while result and
-    // the same allocator lifetime are transferred to the returned document.
+    let ator = opts.ator.get();
+    // SAFETY: the allocator outlives `xc`, whose scratch buffer is freed below; the
+    // result buffer moves into the returned document, which is bound to `'a` as well.
     unsafe {
-        xc.set_ator(opts.ator);
-        xc.tmp_stack_view().set_ator(opts.ator);
-        xc.result_view().set_ator(opts.ator);
+        xc.set_ator(ator);
+        xc.tmp_stack_view().set_ator(ator);
+        xc.result_view().set_ator(ator);
     }
     xc.set_read_fn(opts.read_fn);
     xc.set_read_user(opts.read_user);
 
     xc.result_view().set_unordered(true);
 
-    if opts.prefix_length > 0 {
-        // SAFETY: `prefix`/`prefix_length` describe one caller-owned run,
-        // non-empty per the check above and live for the parse.
-        xc.set_window(unsafe { Run::from_const_raw_parts(opts.prefix, opts.prefix_length) });
+    if opts.prefix.len() > 0 {
+        xc.set_window(opts.prefix);
     } else {
         xml_refill(&xc);
     }
@@ -911,30 +889,28 @@ pub(crate) unsafe fn load_xml(opts: *mut XmlLoadOpts, error: *mut Error) -> *mut
     xc.tok().free(xc.ator_view());
 
     if ok {
-        xc.doc()
+        // SAFETY: a parsed root ends by storing the document, which lives in the
+        // result buffer it took over.
+        unsafe { View::<XmlDocument>::from_ptr_opt(xc.doc()) }
     } else {
         buf_free(xc.result_view());
-        if !error.is_null() {
-            // SAFETY: `error` is the caller's live, writable `Error` slot
-            // (checked non-null); the source is xc's own error field, copied
-            // bitwise as C does with struct assignment.
-            unsafe { core::ptr::write(error, core::ptr::read(xc.error_mut_ptr())) };
+        if let Some(error) = error {
+            error.write_value(xc.error_view().copied());
         }
 
-        core::ptr::null_mut()
+        None
     }
 }
 
 // ufbx.c:7651-7655 `ufbxi_free_xml`
+///
+/// # Safety
+/// `doc` came from `load_xml` and is not used, nor freed again, after this call.
 #[inline(never)]
-pub(crate) unsafe fn free_xml(doc: *mut XmlDocument) {
+pub(crate) unsafe fn free_xml(doc: &View<XmlDocument>) {
     // Move the buf to the stack before freeing: `doc` itself is allocated from
     // this very buffer (C copies by struct assignment; `Buf` is not `Copy`).
-    // SAFETY: `doc` is a live document `load_xml` returned (fn raw-param
-    // contract); the bitwise read moves the owning `Buf` to the stack, and the
-    // stale field dies with the storage this call frees.
-    let mut buf: Buf = unsafe { core::ptr::read(&raw const (*doc).buf) };
-    // `buf` is that live stack copy, the sole owner of the chunk list.
+    let mut buf: Buf = view_read!(doc, buf);
     buf_free(BufView::from_mut(&mut buf));
 }
 

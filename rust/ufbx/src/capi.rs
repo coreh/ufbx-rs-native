@@ -68,7 +68,14 @@ pub unsafe extern "C" fn ufbx_open_file(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::open_file(stream, path, path_len, opts) } {
+    match unsafe {
+        crate::native::api::open_file(
+            crate::prelude::RawStreamView::from_ptr(stream),
+            path,
+            path_len,
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(()) => {
             if !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -101,7 +108,15 @@ pub unsafe extern "C" fn ufbx_open_file_ctx(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::open_file_ctx(stream, ctx, path, path_len, opts) } {
+    match unsafe {
+        crate::native::api::open_file_ctx(
+            crate::prelude::RawStreamView::from_ptr(stream),
+            ctx,
+            path,
+            path_len,
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(()) => {
             if !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -133,7 +148,13 @@ pub unsafe extern "C" fn ufbx_open_memory(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::open_memory(stream, data, data_size, opts) } {
+    match unsafe {
+        crate::native::api::open_memory(
+            crate::prelude::RawStreamView::from_ptr(stream),
+            crate::native::view::Run::from_const_raw_parts(data as *const u8, data_size),
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(()) => {
             if !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -166,7 +187,14 @@ pub unsafe extern "C" fn ufbx_open_memory_ctx(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::open_memory_ctx(stream, ctx, data, data_size, opts) } {
+    match unsafe {
+        crate::native::api::open_memory_ctx(
+            crate::prelude::RawStreamView::from_ptr(stream),
+            ctx,
+            crate::native::view::Run::from_const_raw_parts(data as *const u8, data_size),
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(()) => {
             if !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -203,7 +231,12 @@ pub unsafe extern "C" fn ufbx_load_memory(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::load_memory(data, size, opts) } {
+    match unsafe {
+        crate::native::api::load_memory(
+            crate::native::view::Run::from_const_raw_parts(data as *const u8, size),
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -235,7 +268,7 @@ pub unsafe extern "C" fn ufbx_load_file(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::load_file(filename, opts) } {
+    match unsafe { crate::native::api::load_file(filename, crate::native::view::opt_view(opts)) } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -268,7 +301,13 @@ pub unsafe extern "C" fn ufbx_load_file_len(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::load_file_len(filename, filename_len, opts) } {
+    match unsafe {
+        crate::native::api::load_file_len(
+            filename,
+            filename_len,
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -300,7 +339,8 @@ pub unsafe extern "C" fn ufbx_load_stdio(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::load_stdio(file_void, opts) } {
+    match unsafe { crate::native::api::load_stdio(file_void, crate::native::view::opt_view(opts)) }
+    {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -334,7 +374,13 @@ pub unsafe extern "C" fn ufbx_load_stdio_prefix(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::load_stdio_prefix(file_void, prefix, prefix_size, opts) } {
+    match unsafe {
+        crate::native::api::load_stdio_prefix(
+            file_void,
+            crate::native::view::Run::from_const_raw_parts(prefix as *const u8, prefix_size),
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -366,7 +412,9 @@ pub unsafe extern "C" fn ufbx_load_stream(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::load_stream(stream, opts) } {
+    match unsafe {
+        crate::native::api::load_stream(crate::native::view::View::<crate::generated::RawStream, crate::native::view::Const>::from_ptr(stream), crate::native::view::opt_view(opts))
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -400,7 +448,9 @@ pub unsafe extern "C" fn ufbx_load_stream_prefix(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::load_stream_prefix(stream, prefix, prefix_size, opts) } {
+    match unsafe {
+        crate::native::api::load_stream_prefix(crate::native::view::View::<crate::generated::RawStream, crate::native::view::Const>::from_ptr(stream), crate::native::view::Run::from_const_raw_parts(prefix as *const u8, prefix_size), crate::native::view::opt_view(opts))
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -1032,7 +1082,9 @@ pub unsafe extern "C" fn ufbx_evaluate_props(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::evaluate_props(anim, element, time, buffer, buffer_size) }
+    unsafe {
+        crate::native::api::evaluate_props(crate::native::view::View::<crate::generated::Anim, crate::native::view::Const>::from_ptr(anim), crate::native::view::opt_view(element), time, crate::native::view::Run::from_raw_parts(buffer, buffer_size))
+    }
 }
 
 // ufbx.c:31105-31132 `ufbx_evaluate_props_flags` (impl: native/api.rs
@@ -1050,7 +1102,7 @@ pub unsafe extern "C" fn ufbx_evaluate_props_flags(
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
     unsafe {
-        crate::native::api::evaluate_props_flags(anim, element, time, buffer, buffer_size, flags)
+        crate::native::api::evaluate_props_flags(crate::native::view::View::<crate::generated::Anim, crate::native::view::Const>::from_ptr(anim), crate::native::view::opt_view(element), time, crate::native::view::Run::from_raw_parts(buffer, buffer_size), flags)
     }
 }
 
@@ -1180,7 +1232,9 @@ pub unsafe extern "C" fn ufbx_evaluate_scene(
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes — cleared on success, the fixed error on failure
     // (the entry's C write pattern, byte-exact).
-    match unsafe { crate::native::api::evaluate_scene(scene, anim, time, opts) } {
+    match unsafe {
+        crate::native::api::evaluate_scene(scene, anim, time, crate::native::view::opt_view(opts))
+    } {
         Ok(result) => {
             if !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -1210,7 +1264,12 @@ pub unsafe extern "C" fn ufbx_create_anim(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::create_anim(scene, opts) } {
+    match unsafe {
+        crate::native::api::create_anim(
+            crate::native::view::opt_view(scene),
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -1262,7 +1321,13 @@ pub unsafe extern "C" fn ufbx_bake_anim(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::bake_anim(scene, anim, opts) } {
+    match unsafe {
+        crate::native::api::bake_anim(
+            crate::native::view::opt_view(scene),
+            crate::native::view::opt_view(anim),
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -2015,7 +2080,12 @@ pub unsafe extern "C" fn ufbx_tessellate_nurbs_curve(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::tessellate_nurbs_curve(curve, opts) } {
+    match unsafe {
+        crate::native::api::tessellate_nurbs_curve(
+            crate::native::view::opt_view(curve),
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -2048,7 +2118,12 @@ pub unsafe extern "C" fn ufbx_tessellate_nurbs_surface(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::tessellate_nurbs_surface(surface, opts) } {
+    match unsafe {
+        crate::native::api::tessellate_nurbs_surface(
+            crate::native::view::opt_view(surface),
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -2303,7 +2378,9 @@ pub unsafe extern "C" fn ufbx_subdivide_mesh(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::subdivide_mesh(mesh, level, opts) } {
+    match unsafe {
+        crate::native::api::subdivide_mesh(mesh, level, crate::native::view::opt_view(opts))
+    } {
         Ok(result) => {
             // C clears the slot only when a real subdivision ran; the
             // `level == 0` passthrough returns the INPUT mesh with the slot
@@ -2355,7 +2432,9 @@ pub unsafe extern "C" fn ufbx_load_geometry_cache(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::load_geometry_cache(filename, opts) } {
+    match unsafe {
+        crate::native::api::load_geometry_cache(filename, crate::native::view::opt_view(opts))
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -2387,7 +2466,13 @@ pub unsafe extern "C" fn ufbx_load_geometry_cache_len(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
-    match unsafe { crate::native::api::load_geometry_cache_len(filename, filename_len, opts) } {
+    match unsafe {
+        crate::native::api::load_geometry_cache_len(
+            filename,
+            filename_len,
+            crate::native::view::opt_view(opts),
+        )
+    } {
         Ok(result) => {
             if !result.is_null() && !error.is_null() {
                 // SAFETY: `error` is non-null (checked) and the caller's live
@@ -2440,7 +2525,13 @@ pub unsafe extern "C" fn ufbx_read_geometry_cache_real(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::read_geometry_cache_real(frame, data, num_data, opts) }
+    unsafe {
+        crate::native::api::read_geometry_cache_real(
+            crate::native::view::opt_view(frame),
+            crate::native::view::Run::from_raw_parts(data, num_data),
+            crate::native::view::opt_view(opts),
+        )
+    }
 }
 
 // ufbx.c:32988-33058 `ufbx_sample_geometry_cache_real` (impl: native/api.rs
@@ -2456,7 +2547,14 @@ pub unsafe extern "C" fn ufbx_sample_geometry_cache_real(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::sample_geometry_cache_real(channel, time, data, num_data, opts) }
+    unsafe {
+        crate::native::api::sample_geometry_cache_real(
+            crate::native::view::opt_view(channel),
+            time,
+            crate::native::view::Run::from_raw_parts(data, num_data),
+            crate::native::view::opt_view(opts),
+        )
+    }
 }
 
 // ufbx.c:33060-33070 `ufbx_read_geometry_cache_vec3` (impl: native/api.rs
@@ -2471,7 +2569,13 @@ pub unsafe extern "C" fn ufbx_read_geometry_cache_vec3(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::read_geometry_cache_vec3(frame, data, num_data, opts) }
+    unsafe {
+        crate::native::api::read_geometry_cache_vec3(
+            crate::native::view::opt_view(frame),
+            crate::native::view::Run::from_raw_parts(data, num_data),
+            crate::native::view::opt_view(opts),
+        )
+    }
 }
 
 // ufbx.c:33072-33082 `ufbx_sample_geometry_cache_vec3` (impl: native/api.rs
@@ -2487,7 +2591,14 @@ pub unsafe extern "C" fn ufbx_sample_geometry_cache_vec3(
     // SAFETY: an ABI shim; the raw-pointer arguments carry this `unsafe fn`'s
     // own raw-pointer contract and are forwarded unchanged to the native impl,
     // whose contract is identical.
-    unsafe { crate::native::api::sample_geometry_cache_vec3(channel, time, data, num_data, opts) }
+    unsafe {
+        crate::native::api::sample_geometry_cache_vec3(
+            crate::native::view::opt_view(channel),
+            time,
+            crate::native::view::Run::from_raw_parts(data, num_data),
+            crate::native::view::opt_view(opts),
+        )
+    }
 }
 
 // ufbx.c:33084-33091 `ufbx_dom_find_len` (impl: native/api.rs `dom_find_len`)
@@ -2525,7 +2636,11 @@ pub unsafe extern "C" fn ufbx_generate_indices(
     // own raw-pointer contract. The native impl is `Result`-shaped; this shim
     // owns the C slot writes (PORTING.md "Trailing `ufbx_error *error`").
     match unsafe {
-        crate::native::api::generate_indices(streams, num_streams, indices, num_indices, allocator)
+        crate::native::api::generate_indices(
+            crate::native::view::Run::from_const_raw_parts(streams, num_streams),
+            crate::native::view::Run::from_raw_parts(indices, num_indices),
+            crate::native::view::opt_view(allocator),
+        )
     } {
         Ok(result) => {
             if !error.is_null() {

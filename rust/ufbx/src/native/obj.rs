@@ -2019,8 +2019,7 @@ pub(crate) fn obj_load_mtl(uc: &Context) -> Result<(), Fail> {
 
     if uc.opts_view().obj_mtl_data_view().size() > 0 {
         let mtl_data = uc.opts_view().obj_mtl_data_view();
-        // SAFETY: `mtl_data` describes one caller-owned byte run that outlives the load.
-        uc.set_window(unsafe { Run::from_const_raw_parts(mtl_data.data(), mtl_data.size()) });
+        uc.set_window(mtl_data.run());
         obj_parse_mtl(uc)?;
         return Ok(());
     }
@@ -2034,14 +2033,7 @@ pub(crate) fn obj_load_mtl(uc: &Context) -> Result<(), Fail> {
 
     if uc.opts_view().open_file_cb_view().fn_().is_some() {
         if uc.opts_view().obj_mtl_path_view().length() > 0 {
-            // SAFETY: the user's `obj_mtl_path` option, vouched for by the caller of the
-            // public entry point as a NUL-terminated string.
-            let mtl_path: String = unsafe {
-                String::new_c(
-                    uc.opts_view().obj_mtl_path_view().data(),
-                    uc.opts_view().obj_mtl_path_view().length(),
-                )
-            };
+            let mtl_path: String = uc.opts_view().obj_mtl_path_view().string();
             has_stream = open_file::<_, Mut>(
                 uc.opts_view().open_file_cb_view(),
                 crate::prelude::RawStreamView::from_mut(&mut stream),

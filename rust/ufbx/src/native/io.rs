@@ -434,7 +434,7 @@ impl FileContext {
 pub(crate) unsafe fn begin_file_context(
     fc: &FileContext,
     ctx: OpenFileContext,
-    ator_opts: *const RawAllocatorOpts,
+    ator_opts: Option<&View<RawAllocatorOpts, Const>>,
 ) {
     // SAFETY: `fc.get()` addresses the `MaybeUninit<InnerFileContext>` cell the
     // `&FileContext` borrow keeps alive, so exactly `size_of::<InnerFileContext>()`
@@ -453,15 +453,6 @@ pub(crate) unsafe fn begin_file_context(
             fc.ator_view().set_error(fc.error_mut_ptr());
         }
     } else {
-        // SAFETY: a non-null `ator_opts` is the caller's live, initialized
-        // `RawAllocatorOpts` (the contract of this `unsafe fn`), written
-        // nowhere while the read-only view is held; null is C's NULL, which
-        // `init_ator` answers with the zeroed defaults.
-        let ator_opts = if ator_opts.is_null() {
-            None
-        } else {
-            Some(unsafe { View::<RawAllocatorOpts, Const>::from_ptr(ator_opts) })
-        };
         // SAFETY: `fc`'s allocator reports into `fc`'s own error slot, which
         // lives in the same context and so outlives every use of it.
         unsafe {
@@ -472,7 +463,7 @@ pub(crate) unsafe fn begin_file_context(
 
 // ufbx.c:6961-6976 `ufbxi_end_file_context`
 #[inline(never)]
-pub(crate) unsafe fn end_file_context(fc: &FileContext, ok: bool) -> Result<(), Error> {
+pub(crate) fn end_file_context(fc: &FileContext, ok: bool) -> Result<(), Error> {
     // SAFETY: a non-null `parent_ator` is the live allocator `begin_file_context` or
     // `open_memory_ctx` published, which takes the updated state back; otherwise the
     // context's own allocator is freed, once.
@@ -1213,14 +1204,7 @@ mod tests {
         consume_bytes(context, 0);
         assert!(uc.data.is_null());
 
-        // `read_to` progress accounting expects the cursor pair to share one
-        // live allocation even when the remaining window is empty.
-        // SAFETY: an empty window (both sizes are zero) over a live static
-        // byte.
-        unsafe {
-            context.set_data(LIVE_BASE.as_ptr());
-            context.set_data_begin(LIVE_BASE.as_ptr() as *mut u8);
-        }
+        context.set_window(Run::from_slice(&LIVE_BASE[..0]));
 
         assert!(read_to(context, Run::empty()).is_ok());
         assert_eq!(uc.data, LIVE_BASE.as_ptr());

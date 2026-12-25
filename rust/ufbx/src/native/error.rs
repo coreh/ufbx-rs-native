@@ -1204,8 +1204,9 @@ pub(crate) fn uninitialized_options_value() -> Error {
 macro_rules! ufbxi_check_opts_res {
     ($m_opts:expr) => {{
         let m_opts = $m_opts;
-        if !m_opts.is_null() {
-            let opts_cleared_to_zero = (*m_opts)._begin_zero | (*m_opts)._end_zero;
+        if let Some(m_opts) = m_opts {
+            let opts_cleared_to_zero = $crate::native::view::view_read_shared!(m_opts, _begin_zero)
+                | $crate::native::view::view_read_shared!(m_opts, _end_zero);
             $crate::native::platform::ufbx_assert!(opts_cleared_to_zero == 0);
             if opts_cleared_to_zero != 0 {
                 return Err($crate::native::error::uninitialized_options_value());
@@ -1219,8 +1220,9 @@ pub(crate) use ufbxi_check_opts_res;
 macro_rules! ufbxi_check_opts_ptr {
     ($m_type:ty, $m_opts:expr, $m_error:expr) => {{
         let m_opts = $m_opts;
-        if !m_opts.is_null() {
-            let opts_cleared_to_zero = (*m_opts)._begin_zero | (*m_opts)._end_zero;
+        if let Some(m_opts) = m_opts {
+            let opts_cleared_to_zero = $crate::native::view::view_read_shared!(m_opts, _begin_zero)
+                | $crate::native::view::view_read_shared!(m_opts, _end_zero);
             $crate::native::platform::ufbx_assert!(opts_cleared_to_zero == 0);
             if opts_cleared_to_zero != 0 {
                 return $crate::native::error::uninitialized_options($m_error) as *mut $m_type;
@@ -1234,8 +1236,9 @@ pub(crate) use ufbxi_check_opts_ptr;
 macro_rules! ufbxi_check_opts_return {
     ($m_value:expr, $m_opts:expr, $m_error:expr) => {{
         let m_opts = $m_opts;
-        if !m_opts.is_null() {
-            let opts_cleared_to_zero = (*m_opts)._begin_zero | (*m_opts)._end_zero;
+        if let Some(m_opts) = m_opts {
+            let opts_cleared_to_zero = $crate::native::view::view_read_shared!(m_opts, _begin_zero)
+                | $crate::native::view::view_read_shared!(m_opts, _end_zero);
             $crate::native::platform::ufbx_assert!(opts_cleared_to_zero == 0);
             if opts_cleared_to_zero != 0 {
                 $crate::native::error::uninitialized_options($m_error);
@@ -1251,8 +1254,9 @@ pub(crate) use ufbxi_check_opts_return;
 macro_rules! ufbxi_check_opts_return_no_error {
     ($m_value:expr, $m_opts:expr) => {{
         let m_opts = $m_opts;
-        if !m_opts.is_null() {
-            let opts_cleared_to_zero = (*m_opts)._begin_zero | (*m_opts)._end_zero;
+        if let Some(m_opts) = m_opts {
+            let opts_cleared_to_zero = $crate::native::view::view_read_shared!(m_opts, _begin_zero)
+                | $crate::native::view::view_read_shared!(m_opts, _end_zero);
             if opts_cleared_to_zero != 0 {
                 return $m_value;
             }

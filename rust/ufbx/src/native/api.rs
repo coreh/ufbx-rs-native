@@ -256,9 +256,7 @@ pub(crate) unsafe fn release_ref(mut refcount: *mut Refcount) {
         buf.ator = &raw mut ator;
         // `buf` is the just-moved `Buf`, now owning its stack `ator`.
         buf_free(BufView::from_mut(&mut buf));
-        // SAFETY: `ator` is this frame's live, unmoved stack copy of the
-        // refcount's allocator, torn down exactly once here.
-        unsafe { free_ator(AllocatorView::from_mut(&mut ator)) };
+        free_ator(AllocatorView::from_mut(&mut ator));
 
         refcount = parent;
     }
@@ -465,15 +463,24 @@ pub unsafe extern "C" fn default_open_file(
                   // describe the caller's path buffer.
                   // C passes a NULL error slot — the callback only reports success; the
                   // `Result`'s error value is dropped, matching the null-slot no-write.
-    unsafe { open_file_ctx(stream, (*info).context, path, path_len, core::ptr::null()) }.is_ok()
+    unsafe {
+        open_file_ctx(
+            crate::prelude::RawStreamView::from_ptr(stream),
+            (*info).context,
+            path,
+            path_len,
+            None,
+        )
+    }
+    .is_ok()
 }
 
 // ufbx.c:30521-30524 `ufbx_open_file`
 pub(crate) unsafe fn open_file(
-    stream: *mut RawStream,
+    stream: &crate::prelude::RawStreamView,
     path: *const u8,
     path_len: usize,
-    opts: *const RawOpenFileOpts,
+    opts: Option<&View<RawOpenFileOpts, Const>>,
 ) -> Result<(), Error> {
     // SAFETY: the pointers are this `unsafe fn`'s own params — `stream` the live
     // out-stream, `path`/`path_len` the caller's path buffer, `opts` null-or-live
@@ -483,17 +490,17 @@ pub(crate) unsafe fn open_file(
 
 // ufbx.c:30526-30544 `ufbx_open_file_ctx`
 pub(crate) unsafe fn open_file_ctx(
-    stream: *mut RawStream,
+    stream: &crate::prelude::RawStreamView,
     ctx: OpenFileContext,
     path: *const u8,
     mut path_len: usize,
-    opts: *const RawOpenFileOpts,
+    opts: Option<&View<RawOpenFileOpts, Const>>,
 ) -> Result<(), Error> {
     // C: `ufbxi_file_context fc; // ufbxi_uninit`
     let fc = FileContext(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
     // SAFETY: `fc` is the freshly created file context; `ctx` is the caller's
     // open-file context handle, null-or-valid per this fn's contract.
-    unsafe { begin_file_context(&fc, ctx, core::ptr::null()) };
+    unsafe { begin_file_context(&fc, ctx, None) };
     if path_len == usize::MAX {
         // SAFETY: when `path_len == usize::MAX` the caller declares `path`
         // NUL-terminated (the C sentinel), so `strlen` walks to its terminator.
@@ -507,66 +514,52 @@ pub(crate) unsafe fn open_file_ctx(
         // for its own flag only when non-null) is null-or-live per the contract.
         stdio_open(
             &fc,
-            crate::prelude::RawStreamView::from_ptr(stream),
+            stream,
             path,
             path_len,
-            if !opts.is_null() {
-                (*opts).filename_null_terminated
-            } else {
-                false
-            },
+            opts.is_some_and(|opts| opts.copied().filename_null_terminated),
         )
     };
-    // SAFETY: `fc` is the live file context.
-    unsafe { end_file_context(&fc, ok) }
+    end_file_context(&fc, ok)
 }
 
 // ufbx.c:30546-30549 `ufbx_open_memory`
 pub(crate) unsafe fn open_memory(
-    stream: *mut RawStream,
-    data: *const c_void,
-    data_size: usize,
-    opts: *const RawOpenMemoryOpts,
+    stream: &crate::prelude::RawStreamView,
+    data: Run<'_, u8, Const>,
+    opts: Option<&View<RawOpenMemoryOpts, Const>>,
 ) -> Result<(), Error> {
     // SAFETY: the pointers are this `unsafe fn`'s own params — `stream` the live
     // out-stream, `data`/`data_size` the caller's memory block, `opts` null-or-live
     // — forwarded unchanged to `open_memory_ctx`.
-    unsafe { open_memory_ctx(stream, 0 as OpenFileContext, data, data_size, opts) }
+    unsafe { open_memory_ctx(stream, 0 as OpenFileContext, data, opts) }
 }
 
 // ufbx.c:30551-30604 `ufbx_open_memory_ctx`
 pub(crate) unsafe fn open_memory_ctx(
-    stream: *mut RawStream,
+    stream: &crate::prelude::RawStreamView,
     ctx: OpenFileContext,
-    data: *const c_void,
-    data_size: usize,
-    opts: *const RawOpenMemoryOpts,
+    data: Run<'_, u8, Const>,
+    opts: Option<&View<RawOpenMemoryOpts, Const>>,
 ) -> Result<(), Error> {
     // C: a zeroed `local_opts` stands in for a NULL `opts`.
-    let local_opts: RawOpenMemoryOpts = crate::native::zeroed::zeroed(); // ufbxi_uninit
-                                                                         // SAFETY: a non-null `opts` is the caller's live options struct.
-    let opts_ref: &RawOpenMemoryOpts = unsafe { opts.as_ref() }.unwrap_or(&local_opts);
+    let opts_ref: RawOpenMemoryOpts =
+        opts.map_or_else(crate::native::zeroed::zeroed, |opts| opts.copied()); // ufbxi_uninit
     ufbx_assert!(opts_ref._begin_zero == 0 && opts_ref._end_zero == 0);
 
     // C: `ufbxi_file_context fc; // ufbxi_uninit`
     let fc = FileContext(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
-    // SAFETY: `fc` is the fresh file context and `ctx` is the caller's handle,
-    // both per this `unsafe fn`'s contract. The allocator argument is C's
-    // `&opts->allocator`: a raw field address taken through the shared `opts_ref`
-    // borrow, which `begin_file_context` only reads from (it forms a
-    // `View<RawAllocatorOpts, Const>` over it and never retains it).
-    unsafe { begin_file_context(&fc, ctx, &raw const opts_ref.allocator) };
+    // SAFETY: `ctx` is the caller's handle (fn contract).
+    unsafe { begin_file_context(&fc, ctx, Some(View::from_ref(&opts_ref.allocator))) };
 
-    let copy_size: usize = if opts_ref.no_copy { 0 } else { data_size };
+    let copy_size: usize = if opts_ref.no_copy { 0 } else { data.len() };
 
     // Align the allocation size to 8 bytes to make sure the header is aligned.
     let self_size: usize = align_to_mask(size_of::<MemoryStream>().wrapping_add(copy_size), 7);
 
     let memory: *mut u8 = alloc::<u8>(fc.ator_view(), self_size);
     if memory.is_null() {
-        // SAFETY: `fc` is the live file context; `end_file_context(false)`
-        // yields the fixed `Err` this path returns.
-        return unsafe { end_file_context(&fc, false) };
+        return end_file_context(&fc, false);
     }
 
     // SAFETY: the `self_size` bytes just allocated hold a `MemoryStream` header and its
@@ -575,18 +568,18 @@ pub(crate) unsafe fn open_memory_ctx(
         core::ptr::write_bytes(memory, 0, size_of::<MemoryStream>());
         View::<MemoryStream>::from_ptr(memory as *mut MemoryStream)
     };
-    mem.set_size(data_size);
+    mem.set_size(data.len());
     mem.set_self_size(self_size);
     mem.set_close_cb(opts_ref.close_cb);
 
     if opts_ref.no_copy {
-        mem.set_data(data);
+        mem.set_data(data.as_ptr() as *const c_void);
     } else {
-        // SAFETY: `data` is the caller's `data_size` readable bytes, and as many follow the
-        // header in the allocation (`copy_size == data_size` on this path).
+        // SAFETY: `data` is the caller's `data.len()` readable bytes, and as many follow the
+        // header in the allocation (`copy_size == data.len()` on this path).
         unsafe {
             let data_copy: *mut u8 = memory.add(size_of::<MemoryStream>());
-            core::ptr::copy_nonoverlapping(data as *const u8, data_copy, data_size);
+            core::ptr::copy_nonoverlapping(data.as_ptr(), data_copy, data.len());
             mem.set_data(data_copy as *const c_void);
         }
     }
@@ -600,8 +593,6 @@ pub(crate) unsafe fn open_memory_ctx(
         unsafe { fc.set_parent_ator(mem.local_ator_view().get()) };
     }
 
-    // SAFETY: `stream` is the caller's writable stream slot.
-    let stream = unsafe { crate::prelude::RawStreamView::from_ptr(stream) };
     stream.write_value(RawStream {
         read_fn: Some(memory_read),
         skip_fn: Some(memory_skip),
@@ -610,8 +601,7 @@ pub(crate) unsafe fn open_memory_ctx(
         user: memory as *mut c_void,
     });
 
-    // SAFETY: `fc` is the live file context.
-    unsafe { end_file_context(&fc, true) }
+    end_file_context(&fc, true)
 }
 
 // ufbx.c:30606-30609 `ufbx_is_thread_safe`
@@ -620,33 +610,24 @@ pub(crate) fn is_thread_safe() -> bool {
 }
 
 // ufbx.c:30611-30620 `ufbx_load_memory`
-pub(crate) unsafe fn load_memory(
-    data: *const c_void,
-    size: usize,
-    opts: *const RawLoadOpts,
+pub(crate) fn load_memory(
+    data: Run<'_, u8, Const>,
+    opts: Option<&View<RawLoadOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
-    // SAFETY: `opts` is null-or-live per this fn's contract; the macro reads its
-    // sentinel fields only when non-null.
-    unsafe { ufbxi_check_opts_res!(opts) };
+    ufbxi_check_opts_res!(opts);
     // C: `ufbxi_context uc; // ufbxi_uninit` + `memset(&uc, 0, sizeof(ufbxi_context));`
     let uc_storage = Context(core::cell::UnsafeCell::new(MaybeUninit::uninit())); // ufbxi_uninit
     let uc: &Context = &uc_storage;
     uc.set_zero();
-    // C: `uc.data_begin = uc.data = (const char *)data;`
-    // SAFETY: the window is the caller's `size` readable bytes at `data` (this
-    // fn's raw-pointer contract), live for the whole load; `yield_size` is
-    // zero in the freshly zeroed context.
-    uc.set_window(unsafe { Run::from_const_raw_parts(data as *const u8, size) });
-    uc.set_progress_bytes_total(size as u64);
-    // SAFETY: `uc` is the initialized context; `opts` is null-or-live (sentinels
-    // validated by the macro when non-null; `evaluate::load` zero-fills on null).
-    unsafe { evaluate::load(uc, opts) }
+    uc.set_window(data);
+    uc.set_progress_bytes_total(data.len() as u64);
+    evaluate::load(uc, opts)
 }
 
 // ufbx.c:30622-30625 `ufbx_load_file`
 pub(crate) unsafe fn load_file(
     filename: *const u8,
-    opts: *const RawLoadOpts,
+    opts: Option<&View<RawLoadOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
     // SAFETY: `filename` is the caller's NUL-terminated path (the `usize::MAX`
     // length sentinel), and `opts` is null-or-live per this fn's contract,
@@ -658,38 +639,33 @@ pub(crate) unsafe fn load_file(
 pub(crate) unsafe fn load_file_len(
     filename: *const u8,
     filename_len: usize,
-    opts: *const RawLoadOpts,
+    opts: Option<&View<RawLoadOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
-    // SAFETY: `opts` is null-or-live per this fn's contract; the macro reads its
-    // sentinel fields only when non-null.
-    unsafe { ufbxi_check_opts_res!(opts) };
+    ufbxi_check_opts_res!(opts);
     let uc_storage = Context(core::cell::UnsafeCell::new(MaybeUninit::uninit())); // ufbxi_uninit
     let uc: &Context = &uc_storage;
     uc.set_zero();
     uc.set_deferred_load(true);
-    uc.set_load_filename(filename);
-    uc.set_load_filename_len(filename_len);
-    // SAFETY: `uc` is the initialized context; `opts` is null-or-live (sentinels
-    // validated by the macro when non-null; `evaluate::load` zero-fills on null).
-    unsafe { evaluate::load(uc, opts) }
+    // SAFETY: the caller's filename, which outlives this load (fn contract).
+    unsafe { uc.set_load_filename(filename, filename_len) };
+    evaluate::load(uc, opts)
 }
 
 // ufbx.c:30638-30641 `ufbx_load_stdio`
 pub(crate) unsafe fn load_stdio(
     file_void: *mut c_void,
-    opts: *const RawLoadOpts,
+    opts: Option<&View<RawLoadOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
     // SAFETY: `file_void` is the caller's `FILE*` handle and `opts` is
     // null-or-live per this fn's contract, forwarded unchanged.
-    unsafe { load_stdio_prefix(file_void, core::ptr::null(), 0, opts) }
+    unsafe { load_stdio_prefix(file_void, Run::from_slice(&[]), opts) }
 }
 
 // ufbx.c:30643-30663 `ufbx_load_stdio_prefix`
 pub(crate) unsafe fn load_stdio_prefix(
     file_void: *mut c_void,
-    prefix: *const c_void,
-    prefix_size: usize,
-    opts: *const RawLoadOpts,
+    prefix: Run<'_, u8, Const>,
+    opts: Option<&View<RawLoadOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
     // C: `#if !defined(UFBX_NO_STDIO)` — always taken (no matching feature);
     // the disabled `#else` arm reports `"UFBX_NO_STDIO", "Feature disabled"`
@@ -710,43 +686,28 @@ pub(crate) unsafe fn load_stdio_prefix(
             false,
         )
     };
-    // SAFETY: `stream` is the just-initialized stdio stream, `prefix`/
-    // `prefix_size` describe the caller's optional prefix block, and `opts` is
-    // null-or-live per this fn's contract.
-    unsafe { load_stream_prefix(&stream, prefix, prefix_size, opts) }
+    load_stream_prefix(View::from_ref(&stream), prefix, opts)
 }
 
 // ufbx.c:30665-30668 `ufbx_load_stream`
-pub(crate) unsafe fn load_stream(
-    stream: *const RawStream,
-    opts: *const RawLoadOpts,
+pub(crate) fn load_stream(
+    stream: &View<RawStream, Const>,
+    opts: Option<&View<RawLoadOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
-    // SAFETY: `stream` is the caller's live stream and `opts` is null-or-live
-    // per this fn's contract, forwarded unchanged.
-    unsafe { load_stream_prefix(stream, core::ptr::null(), 0, opts) }
+    load_stream_prefix(stream, Run::from_slice(&[]), opts)
 }
 
 // ufbx.c:30670-30685 `ufbx_load_stream_prefix`
-pub(crate) unsafe fn load_stream_prefix(
-    stream: *const RawStream,
-    prefix: *const c_void,
-    prefix_size: usize,
-    opts: *const RawLoadOpts,
+pub(crate) fn load_stream_prefix(
+    stream: &View<RawStream, Const>,
+    prefix: Run<'_, u8, Const>,
+    opts: Option<&View<RawLoadOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
-    // SAFETY: `opts` is null-or-live per this fn's contract; the macro reads its
-    // sentinel fields only when non-null.
-    unsafe { ufbxi_check_opts_res!(opts) };
+    ufbxi_check_opts_res!(opts);
     let uc_storage = Context(core::cell::UnsafeCell::new(MaybeUninit::uninit())); // ufbxi_uninit
     let uc: &Context = &uc_storage;
     uc.set_zero();
-    // C: `uc.data_begin = uc.data = (const char *)prefix;`
-    // SAFETY: the window is the stream's `prefix_size` readable prefix bytes
-    // (the `ufbx_stream` contract), live for the whole load; `yield_size` is
-    // zero in the freshly zeroed context.
-    uc.set_window(unsafe { Run::from_const_raw_parts(prefix as *const u8, prefix_size) });
-    // SAFETY: `stream` points at the caller's live `RawStream`; each read takes
-    // one of its own callback/user fields.
-    let stream: &View<RawStream, Const> = unsafe { View::<RawStream, Const>::from_ptr(stream) };
+    uc.set_window(prefix);
     let stream: RawStream = stream.copied();
     uc.set_read_fn(stream.read_fn);
     uc.set_skip_fn(stream.skip_fn);
@@ -754,9 +715,7 @@ pub(crate) unsafe fn load_stream_prefix(
     uc.set_close_fn(stream.close_fn);
     uc.set_read_user(stream.user);
 
-    // SAFETY: `uc` is the initialized context; `opts` is null-or-live (sentinels
-    // validated by the macro when non-null; `evaluate::load` zero-fills on null).
-    unsafe { evaluate::load(uc, opts) }
+    evaluate::load(uc, opts)
 }
 
 // ufbx.c:30687-30695 `ufbx_free_scene`
@@ -1530,44 +1489,29 @@ pub(crate) fn evaluate_prop_flags_len(
 
 // ufbx.c:31100-31103 `ufbx_evaluate_props`
 #[inline(never)]
-pub(crate) unsafe fn evaluate_props(
-    anim: *const Anim,
-    element: *const Element,
+pub(crate) fn evaluate_props(
+    anim: &View<Anim, Const>,
+    element: Option<&View<Element, Const>>,
     time: f64,
-    buffer: *mut Prop,
-    buffer_size: usize,
+    buffer: Run<'_, Prop>,
 ) -> Props {
-    // SAFETY: the pointers are this `unsafe fn`'s own params — `anim`/`element`
-    // live, `buffer`/`buffer_size` the caller's output array — forwarded
-    // unchanged to `evaluate_props_flags`.
-    unsafe { evaluate_props_flags(anim, element, time, buffer, buffer_size, 0) }
+    evaluate_props_flags(anim, element, time, buffer, 0)
 }
 
 // ufbx.c:31105-31132 `ufbx_evaluate_props_flags` — the raw ABI pair becomes a run.
 #[inline(never)]
-pub(crate) unsafe fn evaluate_props_flags(
-    anim: *const Anim,
-    element: *const Element,
+pub(crate) fn evaluate_props_flags(
+    anim: &View<Anim, Const>,
+    element: Option<&View<Element, Const>>,
     time: f64,
-    buffer: *mut Prop,
-    buffer_size: usize,
+    buffer: Run<'_, Prop>,
     flags: u32,
 ) -> Props {
     // C: `if (!element) return ret;` with `ufbx_props ret = { NULL };`
-    if element.is_null() {
+    let Some(element) = element else {
         return crate::native::zeroed::zeroed();
-    }
-    // SAFETY: `anim`/`element` are live and `buffer` is a writable array of
-    // `buffer_size` props, by the public contract.
-    unsafe {
-        evaluate_props_flags_run(
-            View::<Anim, Const>::from_ptr(anim),
-            View::<Element, Const>::from_ptr(element),
-            time,
-            Run::from_raw_parts(buffer, buffer_size),
-            flags,
-        )
-    }
+    };
+    evaluate_props_flags_run(anim, element, time, buffer, flags)
 }
 
 // ufbx.c:31105-31132 `ufbx_evaluate_props_flags`
@@ -1885,8 +1829,9 @@ pub(crate) fn evaluate_blend_weight_flags<M: Mode>(
     let prop_names: [&'static [u8]; NUM_PROP_NAMES] = [&sp::DeformPercent];
 
     // C: `ufbx_prop buf[ufbxi_arraycount(prop_names)]; // ufbxi_uninit`
-    let mut buf = [const { MaybeUninit::<Prop>::uninit() }; NUM_PROP_NAMES]; // SAFETY: the view params are live, and nothing is written through them while the
-                                                                             // read-only views are held.
+    let mut buf = [const { MaybeUninit::<Prop>::uninit() }; NUM_PROP_NAMES];
+    // SAFETY: the view params are live, and nothing is written through them while the
+    // read-only views are held.
     let (anim, element) = unsafe {
         (
             View::<Anim, Const>::from_ptr(anim.as_ptr()),
@@ -1922,11 +1867,9 @@ pub(crate) unsafe fn evaluate_scene(
     scene: *const Scene,
     anim: *const Anim,
     time: f64,
-    opts: *const RawEvaluateOpts,
+    opts: Option<&View<RawEvaluateOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
-    // SAFETY: `opts` is null-or-live per this fn's contract; the macro reads its
-    // sentinel fields only when non-null.
-    unsafe { ufbxi_check_opts_res!(opts) };
+    ufbxi_check_opts_res!(opts);
     // C: `ufbxi_eval_context ec = { 0 };`
     let ec = evaluate::EvalContext(core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
     // SAFETY: `&ec` is the fresh zeroed eval context; `scene` is live and `anim`
@@ -1940,11 +1883,9 @@ pub(crate) unsafe fn evaluate_scene(
     scene: *const Scene,
     anim: *const Anim,
     time: f64,
-    opts: *const RawEvaluateOpts,
+    opts: Option<&View<RawEvaluateOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
-    // SAFETY: `opts` is null-or-live per this fn's contract; the macro reads its
-    // sentinel fields only when non-null.
-    unsafe { ufbxi_check_opts_res!(opts) };
+    ufbxi_check_opts_res!(opts);
     // C: `scene`/`anim`/`time` are unreferenced in the `#else` arm.
     let _ = (scene, anim, time);
     // C zero-fills the caller slot then formats into it; the `Result` shape
@@ -1973,31 +1914,23 @@ pub(crate) unsafe fn evaluate_scene(
 /// `prop_name`/`value_str` must be either `data` readable for `length` bytes or
 /// `length == SIZE_MAX` with `data` NUL-terminated — ufbx.c:26588 `strlen`s the
 /// latter case even though ufbx.h:5000-5012 documents no sentinel there.
-pub(crate) unsafe fn create_anim(
-    scene: *const Scene,
-    opts: *const RawAnimOpts,
+pub(crate) fn create_anim(
+    scene: Option<&View<Scene, Const>>,
+    opts: Option<&View<RawAnimOpts, Const>>,
 ) -> Result<*mut Anim, Error> {
-    // SAFETY: `opts` is null-or-live per this fn's contract; the macro reads its
-    // sentinel fields only when non-null.
-    unsafe { ufbxi_check_opts_res!(opts) };
-    ufbx_assert!(!scene.is_null());
+    ufbxi_check_opts_res!(opts);
+    ufbx_assert!(scene.is_some());
 
     // C: `ufbxi_create_anim_context ac = { UFBX_ERROR_NONE };`
     let ac =
         evaluate::CreateAnimContext(core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
-    // SAFETY: `opts` is null or the caller's live opts (`ac->opts = *opts;`), and `scene`
-    // is non-null (asserted) and the caller's live scene, not written meanwhile.
-    unsafe {
-        if !opts.is_null() {
-            core::ptr::copy_nonoverlapping(opts, ac.opts_mut_ptr(), 1);
-        }
-        ac.set_scene(View::<Scene, Const>::from_ptr(scene));
+    // C: `ac.opts = *opts;`
+    if let Some(opts) = opts {
+        ac.opts_view().write_value(opts.copied());
     }
+    ac.set_scene(scene.unwrap());
 
-    // C: `int ok = ufbxi_create_anim_imp(&ac);` — on success the `FinishedImp`
-    // carries the finished imp to the return below.
-    // SAFETY: the option lists are the caller's, valid by this fn's contract.
-    let result = unsafe { evaluate::create_anim_imp(&ac) };
+    let result = evaluate::create_anim_imp(&ac);
 
     if let Ok(finished_imp) = result {
         // C: `return &ac->imp->anim;` — commit the finished imp across the ABI.
@@ -2015,9 +1948,7 @@ pub(crate) unsafe fn create_anim(
             Some(fixed_view),
         );
         buf_free(ac.result_view());
-        // SAFETY: `ac.ator_result_view()` is the context's own result
-        // allocator, torn down exactly once here.
-        unsafe { free_ator(ac.ator_result_view()) };
+        free_ator(ac.ator_result_view());
         Err(fixed)
     }
 }
@@ -2072,38 +2003,22 @@ pub(crate) unsafe fn retain_anim(anim: *mut Anim) {
 // (so both arms run it) while `ufbxi_check_opts_ptr` sits INSIDE the enabled
 // arm — do not hoist it.
 #[cfg(feature = "baking")]
-pub(crate) unsafe fn bake_anim(
-    scene: *const Scene,
-    anim: *const Anim,
-    opts: *const RawBakeOpts,
+pub(crate) fn bake_anim(
+    scene: Option<&View<Scene, Const>>,
+    anim: Option<&View<Anim, Const>>,
+    opts: Option<&View<RawBakeOpts, Const>>,
 ) -> Result<*mut BakedAnim, Error> {
-    ufbx_assert!(!scene.is_null());
-    // SAFETY: `opts` is null-or-live per this fn's contract; the macro reads its
-    // sentinel fields only when non-null.
-    unsafe { ufbxi_check_opts_res!(opts) };
-    // SAFETY: `scene` is non-null (asserted) and points at a live `Scene`, and `anim` is
-    // null or a live `Anim` of it — the raw-pointer contract of this `unsafe fn`. Neither
-    // is written while baking.
-    let (scene, anim) = unsafe {
-        (
-            View::<Scene, Const>::from_ptr(scene),
-            (!anim.is_null()).then(|| View::<Anim, Const>::from_ptr(anim)),
-        )
-    };
+    ufbx_assert!(scene.is_some());
+    ufbxi_check_opts_res!(opts);
+    let scene = scene.unwrap();
     // C: `if (!anim) anim = scene->anim;` — that can be NULL too, as the push of the
     // default anim is not checked at load. C would read through it; here it panics.
     let anim = anim.unwrap_or_else(|| scene.anim_opt().unwrap().view());
 
     // C: `ufbxi_bake_context bc = { UFBX_ERROR_NONE };`
     let bc = evaluate::BakeContext(core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
-    if !opts.is_null() {
-        // C: `bc->opts = *opts;` (struct assignment)
-        // SAFETY: `opts` is non-null (checked) and the caller's live opts;
-        // `bc.opts_mut_ptr()` is the context's own opts slot — distinct
-        // allocations, so the single-element copy is non-overlapping.
-        unsafe {
-            core::ptr::copy_nonoverlapping(opts, bc.opts_mut_ptr(), 1);
-        }
+    if let Some(opts) = opts {
+        bc.opts_view().write_value(opts.copied());
     }
 
     bc.set_scene(scene);
@@ -2121,8 +2036,7 @@ pub(crate) unsafe fn bake_anim(
     buf_free(bc.tmp_bake_stack_view());
     // C: `ufbxi_free(&bc->ator_tmp, char, bc->tmp_arr, bc->tmp_arr_size);`
     bc.tmp_arr().free(bc.ator_tmp_view());
-    // SAFETY: the allocator goes last, after everything it allocated.
-    unsafe { free_ator(bc.ator_tmp_view()) };
+    free_ator(bc.ator_tmp_view());
 
     if ok.is_ok() {
         let imp: *mut BakedAnimImp = bc.imp();
@@ -2137,20 +2051,18 @@ pub(crate) unsafe fn bake_anim(
         let fixed_view = crate::native::error::ErrorView::from_mut(&mut fixed);
         fix_error_type(bc.error_view(), b"Failed to bake anim\0", Some(fixed_view));
         buf_free(bc.result_view());
-        // SAFETY: `bc.ator_result_view()` is the context's own result
-        // allocator, torn down exactly once here.
-        unsafe { free_ator(bc.ator_result_view()) };
+        free_ator(bc.ator_result_view());
         Err(fixed)
     }
 }
 
 #[cfg(not(feature = "baking"))]
-pub(crate) unsafe fn bake_anim(
-    scene: *const Scene,
-    anim: *const Anim,
-    opts: *const RawBakeOpts,
+pub(crate) fn bake_anim(
+    scene: Option<&View<Scene, Const>>,
+    anim: Option<&View<Anim, Const>>,
+    opts: Option<&View<RawBakeOpts, Const>>,
 ) -> Result<*mut BakedAnim, Error> {
-    ufbx_assert!(!scene.is_null());
+    ufbx_assert!(scene.is_some());
     // C: `anim`/`opts` are unreferenced in the `#else` arm.
     let _ = (anim, opts);
     // C zero-fills the caller slot then formats into it; the `Result` shape
@@ -3854,28 +3766,22 @@ pub(crate) fn evaluate_nurbs_surface(
 // fork (no shared prologue), so each arm is a separate cfg'd fn — the same
 // split `ufbxi_obj_load` uses in `native::obj`.
 #[cfg(feature = "tessellation")]
-pub(crate) unsafe fn tessellate_nurbs_curve(
-    curve: *const NurbsCurve,
-    opts: *const RawTessellateCurveOpts,
+pub(crate) fn tessellate_nurbs_curve(
+    curve: Option<&View<NurbsCurve, Const>>,
+    opts: Option<&View<RawTessellateCurveOpts, Const>>,
 ) -> Result<*mut LineCurve, Error> {
-    // SAFETY: `opts` is this fn's raw-pointer param; the macro reads its
-    // `_begin_zero`/`_end_zero` guard fields only after a null check.
-    unsafe { ufbxi_check_opts_res!(opts) };
-    ufbx_assert!(!curve.is_null());
-    if curve.is_null() {
+    ufbxi_check_opts_res!(opts);
+    ufbx_assert!(curve.is_some());
+    let Some(curve) = curve else {
         // C's silent NULL: no slot write on this path — the shim clears the
         // caller slot only for an `Ok` with a non-null payload.
         return Ok(core::ptr::null_mut());
-    }
+    };
 
     // C: `ufbxi_tessellate_curve_context tc = { UFBX_ERROR_NONE };`
     let tc = TessellateCurveContext(core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
-    if !opts.is_null() {
-        // C: `tc->opts = *opts` — struct assignment (memcpy).
-        // SAFETY: `opts` is non-null here and points at a live
-        // `RawTessellateCurveOpts` per this fn's contract; `opts_mut_ptr()`
-        // addresses `tc`'s own owned opts storage, a distinct allocation.
-        unsafe { core::ptr::copy_nonoverlapping(opts, tc.opts_mut_ptr(), 1) };
+    if let Some(opts) = opts {
+        tc.opts_view().write_value(opts.copied());
     }
 
     tc.set_curve(curve);
@@ -3884,9 +3790,7 @@ pub(crate) unsafe fn tessellate_nurbs_curve(
     // `FinishedImp` carries the finished imp through the teardown to the return.
     let result = tessellate_nurbs_curve_imp(&tc);
 
-    // SAFETY: `ator_tmp_view()` addresses `tc`'s own temp allocator, torn down
-    // exactly once here.
-    unsafe { free_ator(tc.ator_tmp_view()) };
+    free_ator(tc.ator_tmp_view());
 
     if let Ok(finished_imp) = result {
         // C: `return &tc->imp->curve;` — commit the finished imp across the ABI. (The
@@ -3899,9 +3803,7 @@ pub(crate) unsafe fn tessellate_nurbs_curve(
         let fixed_view = crate::native::error::ErrorView::from_mut(&mut fixed);
         fix_error_type(tc.error_view(), b"Failed to tessellate\0", Some(fixed_view));
         buf_free(tc.result_view());
-        // SAFETY: `ator_result_view()` addresses `tc`'s own result allocator,
-        // torn down exactly once here.
-        unsafe { free_ator(tc.ator_result_view()) };
+        free_ator(tc.ator_result_view());
         Err(fixed)
     }
 }
@@ -3910,9 +3812,9 @@ pub(crate) unsafe fn tessellate_nurbs_curve(
 // disabled). That arm is C parity (a build without `feature = "tessellation"`
 // reports `UFBX_ERROR_FEATURE_DISABLED`), NOT a stub.
 #[cfg(not(feature = "tessellation"))]
-pub(crate) unsafe fn tessellate_nurbs_curve(
-    curve: *const crate::generated::NurbsCurve,
-    opts: *const crate::generated::RawTessellateCurveOpts,
+pub(crate) fn tessellate_nurbs_curve(
+    curve: Option<&View<crate::generated::NurbsCurve, Const>>,
+    opts: Option<&View<crate::generated::RawTessellateCurveOpts, Const>>,
 ) -> Result<*mut crate::generated::LineCurve, Error> {
     // C: `curve`/`opts` are unreferenced in the `#else` arm.
     let _ = (curve, opts);
@@ -3937,29 +3839,23 @@ pub(crate) unsafe fn tessellate_nurbs_curve(
 // above. C-parity notes: `ufbx_assert(surface)` sits BEFORE
 // `ufbxi_check_opts_ptr` here (the curve variant has the opposite order).
 #[cfg(feature = "tessellation")]
-pub(crate) unsafe fn tessellate_nurbs_surface(
-    surface: *const NurbsSurface,
-    opts: *const RawTessellateSurfaceOpts,
+pub(crate) fn tessellate_nurbs_surface(
+    surface: Option<&View<NurbsSurface, Const>>,
+    opts: Option<&View<RawTessellateSurfaceOpts, Const>>,
 ) -> Result<*mut Mesh, Error> {
-    ufbx_assert!(!surface.is_null());
-    // SAFETY: `opts` is this fn's raw-pointer param; the macro reads its
-    // `_begin_zero`/`_end_zero` guard fields only after a null check.
-    unsafe { ufbxi_check_opts_res!(opts) };
-    if surface.is_null() {
+    ufbx_assert!(surface.is_some());
+    ufbxi_check_opts_res!(opts);
+    let Some(surface) = surface else {
         // C's silent NULL: no slot write on this path — the shim clears the
         // caller slot only for an `Ok` with a non-null payload.
         return Ok(core::ptr::null_mut());
-    }
+    };
 
     // C: `ufbxi_tessellate_surface_context tc = { UFBX_ERROR_NONE };`
     let tc =
         TessellateSurfaceContext(core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
-    if !opts.is_null() {
-        // C: `tc->opts = *opts` — struct assignment (memcpy).
-        // SAFETY: `opts` is non-null here and points at a live
-        // `RawTessellateSurfaceOpts` per this fn's contract; `opts_mut_ptr()`
-        // addresses `tc`'s own owned opts storage, a distinct allocation.
-        unsafe { core::ptr::copy_nonoverlapping(opts, tc.opts_mut_ptr(), 1) };
+    if let Some(opts) = opts {
+        tc.opts_view().write_value(opts.copied());
     }
 
     tc.set_surface(surface);
@@ -3971,9 +3867,7 @@ pub(crate) unsafe fn tessellate_nurbs_surface(
     // These accessors address `tc`'s own temp buffer and position map.
     buf_free(tc.tmp_view());
     map_free(tc.position_map_view());
-    // SAFETY: `ator_tmp_view()` addresses `tc`'s own temp allocator, torn down
-    // exactly once here.
-    unsafe { free_ator(tc.ator_tmp_view()) };
+    free_ator(tc.ator_tmp_view());
 
     if let Ok(finished_imp) = result {
         // C: `return &tc->imp->mesh;` — commit the finished imp across the ABI. (The
@@ -3986,9 +3880,7 @@ pub(crate) unsafe fn tessellate_nurbs_surface(
         let fixed_view = crate::native::error::ErrorView::from_mut(&mut fixed);
         fix_error_type(tc.error_view(), b"Failed to tessellate\0", Some(fixed_view));
         buf_free(tc.result_view());
-        // SAFETY: `ator_result_view()` addresses `tc`'s own result allocator,
-        // torn down exactly once here.
-        unsafe { free_ator(tc.ator_result_view()) };
+        free_ator(tc.ator_result_view());
         Err(fixed)
     }
 }
@@ -3997,9 +3889,9 @@ pub(crate) unsafe fn tessellate_nurbs_surface(
 // disabled). C-parity note: this arm has NO `ufbxi_fmt_err_info` call (unlike
 // `ufbx_tessellate_nurbs_curve` above) — do not add one.
 #[cfg(not(feature = "tessellation"))]
-pub(crate) unsafe fn tessellate_nurbs_surface(
-    surface: *const crate::generated::NurbsSurface,
-    opts: *const crate::generated::RawTessellateSurfaceOpts,
+pub(crate) fn tessellate_nurbs_surface(
+    surface: Option<&View<crate::generated::NurbsSurface, Const>>,
+    opts: Option<&View<crate::generated::RawTessellateSurfaceOpts, Const>>,
 ) -> Result<*mut Mesh, Error> {
     // C: `surface`/`opts` are unreferenced in the `#else` arm.
     let _ = (surface, opts);
@@ -4689,11 +4581,9 @@ pub(crate) fn compute_normals(
 pub(crate) unsafe fn subdivide_mesh(
     mesh: *const Mesh,
     level: usize,
-    opts: *const crate::generated::RawSubdivideOpts,
+    opts: Option<&View<crate::generated::RawSubdivideOpts, Const>>,
 ) -> Result<*mut Mesh, Error> {
-    // SAFETY: `opts` is this fn's raw-pointer param; the macro reads its
-    // `_begin_zero`/`_end_zero` guard fields only after a null check.
-    unsafe { ufbxi_check_opts_res!(opts) };
+    ufbxi_check_opts_res!(opts);
     if mesh.is_null() {
         // C's silent NULL: no slot write — the shim clears the caller slot
         // only for an `Ok` with a payload that is not the input pointer.
@@ -4705,8 +4595,7 @@ pub(crate) unsafe fn subdivide_mesh(
         // the input pointer.
         return Ok(mesh as *mut Mesh);
     }
-    // SAFETY: `mesh`/`opts` are this fn's raw-pointer params, forwarded
-    // unchanged under the same contract to the subdivision implementation.
+    // SAFETY: fn contract: a non-null `mesh` is a live mesh of this library.
     unsafe { crate::native::subdivision::subdivide_mesh(mesh, level, opts) }
 }
 
@@ -4773,7 +4662,7 @@ pub(crate) unsafe fn retain_mesh(mesh: *mut Mesh) {
 // ufbx.c:32776-32782 `ufbx_load_geometry_cache`
 pub(crate) unsafe fn load_geometry_cache(
     filename: *const u8,
-    opts: *const RawGeometryCacheOpts,
+    opts: Option<&View<RawGeometryCacheOpts, Const>>,
 ) -> Result<*mut GeometryCache, Error> {
     // SAFETY: `filename` is this fn's raw-pointer param (a NUL-terminated C
     // string per contract); `strlen` measures it and both are forwarded to
@@ -4789,17 +4678,13 @@ pub(crate) unsafe fn load_geometry_cache(
 pub(crate) unsafe fn load_geometry_cache_len(
     filename: *const u8,
     filename_len: usize,
-    opts: *const RawGeometryCacheOpts,
+    opts: Option<&View<RawGeometryCacheOpts, Const>>,
 ) -> Result<*mut GeometryCache, Error> {
-    // SAFETY: `opts` is this fn's raw-pointer param; the macro reads its
-    // `_begin_zero`/`_end_zero` guard fields only after a null check.
-    unsafe { ufbxi_check_opts_res!(opts) };
+    ufbxi_check_opts_res!(opts);
     // SAFETY: `filename` is readable for `filename_len` bytes and outlives the
     // load — this fn's raw-pointer contract.
     let str_: String = unsafe { safe_string(filename, filename_len) };
-    // SAFETY: `opts`/`error` are this fn's raw-pointer params, forwarded
-    // unchanged under the same contract to the cache loader.
-    unsafe { crate::native::cache::load_geometry_cache(str_, opts) }
+    crate::native::cache::load_geometry_cache(str_, opts)
 }
 
 // ufbx.c:32793-32802 `ufbx_free_geometry_cache`
@@ -4864,38 +4749,27 @@ crate::native::zeroed::zeroable_struct! {
 
 // ufbx.c:32823-32986 `ufbx_read_geometry_cache_real`
 #[inline(never)]
-pub(crate) unsafe fn read_geometry_cache_real(
-    frame: *const CacheFrame,
-    data: *mut Real,
-    count: usize,
-    user_opts: *const RawGeometryCacheDataOpts,
+pub(crate) fn read_geometry_cache_real(
+    frame: Option<&View<CacheFrame, Const>>,
+    data: Run<'_, Real>,
+    user_opts: Option<&View<RawGeometryCacheDataOpts, Const>>,
 ) -> usize {
     #[cfg(feature = "geometry-cache")]
     {
-        // SAFETY: `user_opts` is the caller's options pointer (NULL or a live
-        // struct), as the check macro requires.
-        unsafe { ufbxi_check_opts_return_no_error!(0usize, user_opts) };
-        if frame.is_null() || count == 0 {
+        ufbxi_check_opts_return_no_error!(0usize, user_opts);
+        let Some(frame) = frame.filter(|_| data.len() > 0) else {
             return 0;
-        }
-        ufbx_assert!(!data.is_null());
-        if data.is_null() {
-            return 0;
-        }
+        };
+        ufbx_assert!(!data.as_ptr().is_null());
 
-        // SAFETY: the caller's live frame and options, and `count` writable reals.
-        unsafe {
-            let zero_opts: RawGeometryCacheDataOpts = crate::native::zeroed::zeroed();
-            read_geometry_cache_real_run(
-                &*frame,
-                Run::from_raw_parts(data, count),
-                user_opts.as_ref().unwrap_or(&zero_opts),
-            )
-        }
+        // C: a zeroed `ufbx_geometry_cache_data_opts` stands in for a NULL `user_opts`.
+        let opts: RawGeometryCacheDataOpts =
+            user_opts.map_or_else(crate::native::zeroed::zeroed, |opts| opts.copied());
+        read_geometry_cache_real_run(frame, data, &opts)
     }
     #[cfg(not(feature = "geometry-cache"))]
     {
-        let _ = (frame, data, count, user_opts);
+        let _ = (frame, data, user_opts);
         0
     }
 }
@@ -4903,7 +4777,7 @@ pub(crate) unsafe fn read_geometry_cache_real(
 /// `ufbx_read_geometry_cache_real` past its argument checks.
 #[cfg(feature = "geometry-cache")]
 fn read_geometry_cache_real_run(
-    frame: &CacheFrame,
+    frame: &View<CacheFrame, Const>,
     data: Run<'_, Real>,
     opts: &RawGeometryCacheDataOpts,
 ) -> usize {
@@ -4924,23 +4798,23 @@ fn read_geometry_cache_real_run(
     // enum cannot hold an out-of-range value). `frame->data_count * 3` is
     // `uint32_t` arithmetic (wraps at 2^32) before widening to `size_t`.
     let mut src_count: usize;
-    match frame.data_format {
+    match frame.data_format() {
         CacheDataFormat::Unknown => src_count = 0,
-        CacheDataFormat::RealFloat => src_count = frame.data_count as usize,
-        CacheDataFormat::Vec3Float => src_count = frame.data_count.wrapping_mul(3) as usize,
+        CacheDataFormat::RealFloat => src_count = frame.data_count() as usize,
+        CacheDataFormat::Vec3Float => src_count = frame.data_count().wrapping_mul(3) as usize,
         CacheDataFormat::RealDouble => {
-            src_count = frame.data_count as usize;
+            src_count = frame.data_count() as usize;
             use_double = true;
         }
         CacheDataFormat::Vec3Double => {
-            src_count = frame.data_count.wrapping_mul(3) as usize;
+            src_count = frame.data_count().wrapping_mul(3) as usize;
             use_double = true;
         }
     }
 
     // C: `bool src_big_endian = false;` then the switch assigns / returns.
     let src_big_endian: bool;
-    match frame.data_encoding {
+    match frame.data_encoding() {
         CacheDataEncoding::Unknown => return 0,
         CacheDataEncoding::LittleEndian => src_big_endian = false,
         CacheDataEncoding::BigEndian => src_big_endian = true,
@@ -4964,7 +4838,7 @@ fn read_geometry_cache_real_run(
     if !crate::native::read::open_file::<Const, Mut>(
         View::<_, Const>::from_ref(&open_file_cb),
         stream,
-        frame.filename,
+        frame.filename(),
         None,
         None,
         OpenFileType::GeometryCache,
@@ -4973,7 +4847,7 @@ fn read_geometry_cache_real_run(
     }
 
     // Skip to the correct point in the file
-    let mut offset: u64 = frame.data_offset;
+    let mut offset: u64 = frame.data_offset();
     if stream.skip_fn().is_some() {
         while offset > 0 {
             let to_skip = min64(offset, MAX_SKIP_SIZE as u64) as usize;
@@ -5002,7 +4876,7 @@ fn read_geometry_cache_real_run(
 
     // C advances `ufbx_real *dst`; `dst_pos` is that offset.
     let mut dst_pos: usize = 0;
-    let mut mirror_ix: usize = (frame.mirror_axis as usize).wrapping_sub(1);
+    let mut mirror_ix: usize = (frame.mirror_axis() as usize).wrapping_sub(1);
     // C: `ufbxi_geometry_cache_buffer buffer; // ufbxi_uninit` — zero-filled
     // here (Rust forbids `assume_init` on the float array); each element is
     // overwritten before it is read within `0..num_read`, so this is
@@ -5069,13 +4943,13 @@ fn read_geometry_cache_real_run(
         }
 
         if !opts.ignore_transform {
-            let scale: Real = frame.scale_factor;
+            let scale: Real = frame.scale_factor();
             if scale != 1.0 {
                 for i in 0..num_read {
                     buffer.dst[i] *= scale;
                 }
             }
-            if frame.mirror_axis as u32 != 0 {
+            if frame.mirror_axis() as u32 != 0 {
                 while mirror_ix < num_read {
                     buffer.dst[mirror_ix] = -buffer.dst[mirror_ix];
                     mirror_ix = mirror_ix.wrapping_add(3);
@@ -5113,55 +4987,35 @@ fn read_geometry_cache_real_run(
 
 // ufbx.c:32988-33058 `ufbx_sample_geometry_cache_real`
 #[inline(never)]
-pub(crate) unsafe fn sample_geometry_cache_real(
-    channel: *const CacheChannel,
+pub(crate) fn sample_geometry_cache_real(
+    channel: Option<&View<CacheChannel, Const>>,
     time: f64,
-    data: *mut Real,
-    count: usize,
-    user_opts: *const RawGeometryCacheDataOpts,
+    data: Run<'_, Real>,
+    user_opts: Option<&View<RawGeometryCacheDataOpts, Const>>,
 ) -> usize {
     #[cfg(feature = "geometry-cache")]
     {
-        // SAFETY: `user_opts` is this fn's raw-pointer param; the macro reads its
-        // `_begin_zero`/`_end_zero` guard fields only after a null check.
-        unsafe { ufbxi_check_opts_return_no_error!(0usize, user_opts) };
-        if channel.is_null() || count == 0 {
+        ufbxi_check_opts_return_no_error!(0usize, user_opts);
+        let Some(channel) = channel.filter(|_| data.len() > 0) else {
             return 0;
-        }
-        ufbx_assert!(!data.is_null());
-        if data.is_null() {
-            return 0;
-        }
-        // SAFETY: `channel` is non-null here (checked above) and points at a live
-        // `CacheChannel` per this fn's contract, so its own `frames` list field is
-        // readable: `frames.data` addresses `frames.count` contiguous, initialized
-        // `CacheFrame`s that stay alive and unmoved (result-arena storage) and are
-        // only read during this call. This is the single vouch for the whole
-        // `channel->frames` run; every index into it below is bounds-checked.
+        };
+        ufbx_assert!(!data.as_ptr().is_null());
         // C: `if (channel->frames.count == 0) return 0;`
-        let frames: &[CacheFrame] = unsafe {
-            crate::prelude::slice_from_ptr((*channel).frames.data, (*channel).frames.count)
-        };
-        if frames.is_empty() {
+        let frames = channel.frames_view();
+        if frames.count() == 0 {
             return 0;
         }
 
-        let mut opts: RawGeometryCacheDataOpts = if !user_opts.is_null() {
-            // SAFETY: `user_opts` is non-null here; read by value.
-            unsafe { core::ptr::read(user_opts) }
-        } else {
-            crate::native::zeroed::zeroed()
-        };
+        let mut opts: RawGeometryCacheDataOpts =
+            user_opts.map_or_else(crate::native::zeroed::zeroed, |opts| opts.copied());
 
-        // SAFETY: the caller's `count` writable reals.
-        let data: Run<'_, Real> = unsafe { Run::from_raw_parts(data, count) };
         let mut begin: usize = 0;
         // C: `size_t end = channel->frames.count;`
-        let mut end: usize = frames.len();
+        let mut end: usize = frames.count();
         while end - begin >= 8 {
             let mid = (begin + end) >> 1;
-            // `mid < end <= frames.len()`, so this index is inside the run.
-            if frames[mid].time < time {
+            // `mid < end <= frames.count()`, so this index is inside the run.
+            if frames.at(mid).time() < time {
                 begin = mid + 1;
             } else {
                 end = mid;
@@ -5170,11 +5024,11 @@ pub(crate) unsafe fn sample_geometry_cache_real(
 
         let eps: f64 = 0.00000001;
 
-        end = frames.len();
+        end = frames.count();
         while begin < end {
-            // `begin < end == frames.len()`, so this index is inside the run.
-            let next: &CacheFrame = &frames[begin];
-            if next.time < time {
+            // `begin < end == frames.count()`, so this index is inside the run.
+            let next: &View<CacheFrame, Const> = frames.at(begin);
+            if next.time() < time {
                 begin += 1;
                 continue;
             }
@@ -5185,18 +5039,18 @@ pub(crate) unsafe fn sample_geometry_cache_real(
             }
 
             // C: `frame - 1` — `begin >= 1` here, so the prior frame is in the run.
-            let prev: &CacheFrame = &frames[begin - 1];
+            let prev: &View<CacheFrame, Const> = frames.at(begin - 1);
 
             // Snap to exact frames if near
-            if math::fabs(next.time - time) < eps {
+            if math::fabs(next.time() - time) < eps {
                 return read_geometry_cache_real_run(next, data, &opts);
             }
-            if math::fabs(prev.time - time) < eps {
+            if math::fabs(prev.time() - time) < eps {
                 return read_geometry_cache_real_run(prev, data, &opts);
             }
 
-            let rcp_delta: f64 = 1.0 / (next.time - prev.time);
-            let t: f64 = (time - prev.time) * rcp_delta;
+            let rcp_delta: f64 = 1.0 / (next.time() - prev.time());
+            let t: f64 = (time - prev.time()) * rcp_delta;
 
             let original_weight: Real = if opts.use_weight { opts.weight } else { 1.0 };
 
@@ -5210,79 +5064,58 @@ pub(crate) unsafe fn sample_geometry_cache_real(
         }
 
         // Last frame
-        // `end == frames.len() >= 1` here, so this index is inside the run.
-        let last: &CacheFrame = &frames[end - 1];
+        // `end == frames.count() >= 1` here, so this index is inside the run.
+        let last: &View<CacheFrame, Const> = frames.at(end - 1);
         read_geometry_cache_real_run(last, data, &opts)
     }
     #[cfg(not(feature = "geometry-cache"))]
     {
-        let _ = (channel, time, data, count, user_opts);
+        let _ = (channel, time, data, user_opts);
         0
     }
 }
 
 // ufbx.c:33060-33070 `ufbx_read_geometry_cache_vec3`
 #[inline(never)]
-pub(crate) unsafe fn read_geometry_cache_vec3(
-    frame: *const CacheFrame,
-    data: *mut Vec3,
-    count: usize,
-    opts: *const RawGeometryCacheDataOpts,
+pub(crate) fn read_geometry_cache_vec3(
+    frame: Option<&View<CacheFrame, Const>>,
+    data: Run<'_, Vec3>,
+    opts: Option<&View<RawGeometryCacheDataOpts, Const>>,
 ) -> usize {
     #[cfg(feature = "geometry-cache")]
     {
-        if frame.is_null() || count == 0 {
+        let Some(frame) = frame.filter(|_| data.len() > 0) else {
             return 0;
-        }
-        ufbx_assert!(!data.is_null());
-        if data.is_null() {
-            return 0;
-        }
-        // SAFETY: `frame`/`data`/`opts` are this fn's raw-pointer params,
-        // forwarded unchanged (`data` reinterpreted as `Real`, 3 per `Vec3`).
-        (unsafe { read_geometry_cache_real(frame, data as *mut Real, count.wrapping_mul(3), opts) })
-            / 3
+        };
+        ufbx_assert!(!data.as_ptr().is_null());
+        read_geometry_cache_real(Some(frame), data.reals(), opts) / 3
     }
     #[cfg(not(feature = "geometry-cache"))]
     {
-        let _ = (frame, data, count, opts);
+        let _ = (frame, data, opts);
         0
     }
 }
 
 // ufbx.c:33072-33082 `ufbx_sample_geometry_cache_vec3`
 #[inline(never)]
-pub(crate) unsafe fn sample_geometry_cache_vec3(
-    channel: *const CacheChannel,
+pub(crate) fn sample_geometry_cache_vec3(
+    channel: Option<&View<CacheChannel, Const>>,
     time: f64,
-    data: *mut Vec3,
-    count: usize,
-    opts: *const RawGeometryCacheDataOpts,
+    data: Run<'_, Vec3>,
+    opts: Option<&View<RawGeometryCacheDataOpts, Const>>,
 ) -> usize {
     #[cfg(feature = "geometry-cache")]
     {
-        if channel.is_null() || count == 0 {
+        let Some(channel) = channel.filter(|_| data.len() > 0) else {
             return 0;
-        }
-        ufbx_assert!(!data.is_null());
-        if data.is_null() {
-            return 0;
-        }
-        // SAFETY: `channel`/`data`/`opts` are this fn's raw-pointer params,
-        // forwarded unchanged (`data` reinterpreted as `Real`, 3 per `Vec3`).
-        (unsafe {
-            sample_geometry_cache_real(
-                channel,
-                time,
-                data as *mut Real,
-                count.wrapping_mul(3),
-                opts,
-            )
-        }) / 3
+        };
+        ufbx_assert!(!data.as_ptr().is_null());
+        sample_geometry_cache_real(Some(channel), time, data.reals(), opts) / 3
     }
     #[cfg(not(feature = "geometry-cache"))]
     {
-        let _ = (channel, time, data, count, opts);
+        let _ = (channel, time, data, opts);
         0
     }
 }
@@ -5345,28 +5178,22 @@ pub(crate) fn dom_find_len<'a, M: Mode>(
 // ufbx.c:33093-33101 `ufbx_generate_indices` — delegates to
 // `ufbxi_generate_indices` (`// -- Utility`, `native/index_gen.rs`), which
 // carries the `UFBXI_FEATURE_INDEX_GENERATION` fork itself.
-pub(crate) unsafe fn generate_indices(
-    streams: *const RawVertexStream,
-    num_streams: usize,
-    indices: *mut u32,
-    num_indices: usize,
-    allocator: *const RawAllocatorOpts,
+pub(crate) fn generate_indices(
+    streams: Run<'_, RawVertexStream, Const>,
+    indices: Run<'_, u32>,
+    allocator: Option<&View<RawAllocatorOpts, Const>>,
 ) -> Result<usize, Error> {
     // C substitutes a zero-filled local slot when the caller passes NULL; the
     // `Result` shape always works in a local, carried by `Err` on failure (the
     // shim owns the caller-slot writes). The core's working error target stays
     // an always-present slot, exactly as in C.
     let mut error: Error = Error::default();
-    // SAFETY: `streams`/`indices`/`allocator` are this fn's raw-pointer params with
-    // their counts; the stream data is forwarded under the same contract.
-    let result = unsafe {
-        crate::native::index_gen::generate_indices(
-            Run::from_const_raw_parts(streams, num_streams),
-            Run::from_raw_parts(indices, num_indices),
-            (!allocator.is_null()).then(|| View::<RawAllocatorOpts, Const>::from_ptr(allocator)),
-            crate::native::error::ErrorView::from_mut(&mut error),
-        )
-    };
+    let result = crate::native::index_gen::generate_indices(
+        streams,
+        indices,
+        allocator,
+        crate::native::error::ErrorView::from_mut(&mut error),
+    );
     if error.type_ != ErrorType::None {
         // C returns the core's count here too, but the failure count is always
         // 0 (`result_vertices` is only assigned on the success arm).
@@ -6384,10 +6211,9 @@ mod tests {
             let data = *b"hello, memory stream";
             let mut stream = RawStream::default();
             assert!(open_memory(
-                &mut stream,
-                data.as_ptr() as *const c_void,
-                data.len(),
-                core::ptr::null(),
+                crate::prelude::RawStreamView::from_mut(&mut stream),
+                Run::from_slice(&data[..]),
+                None,
             )
             .is_ok());
 
@@ -6441,10 +6267,9 @@ mod tests {
             };
             let mut stream = RawStream::default();
             assert!(open_memory(
-                &mut stream,
-                data.as_ptr() as *const c_void,
-                data.len(),
-                &opts,
+                crate::prelude::RawStreamView::from_mut(&mut stream),
+                Run::from_slice(&data[..]),
+                Some(View::from_ref(&opts)),
             )
             .is_ok());
             // no_copy: the stream reads the caller's bytes in place.
@@ -6460,8 +6285,13 @@ mod tests {
         unsafe {
             let mut stream = RawStream::default();
             let path = b"definitely/not/a/real/file.fbx";
-            let error: Error =
-                open_file(&mut stream, path.as_ptr(), path.len(), core::ptr::null()).unwrap_err();
+            let error: Error = open_file(
+                crate::prelude::RawStreamView::from_mut(&mut stream),
+                path.as_ptr(),
+                path.len(),
+                None,
+            )
+            .unwrap_err();
             let desc =
                 core::slice::from_raw_parts(error.description.data, error.description.length);
             assert_eq!(desc, b"File not found");
@@ -6477,7 +6307,13 @@ mod tests {
             let expected = std::fs::read(&path).unwrap();
 
             let mut stream = RawStream::default();
-            assert!(open_file(&mut stream, path.as_ptr(), path.len(), core::ptr::null()).is_ok());
+            assert!(open_file(
+                crate::prelude::RawStreamView::from_mut(&mut stream),
+                path.as_ptr(),
+                path.len(),
+                None
+            )
+            .is_ok());
             assert_eq!(
                 (stream.size_fn.unwrap())(stream.user),
                 expected.len() as u64
@@ -7533,8 +7369,7 @@ mod tests {
     fn test_evaluate_scene_feature_disabled() {
         unsafe {
             let error: Error =
-                evaluate_scene(core::ptr::null(), core::ptr::null(), 0.0, core::ptr::null())
-                    .unwrap_err();
+                evaluate_scene(core::ptr::null(), core::ptr::null(), 0.0, None).unwrap_err();
             assert_feature_disabled(&error, "UFBX_ENABLE_SCENE_EVALUATION");
         }
     }
@@ -7547,7 +7382,7 @@ mod tests {
             // dereferences it — so a dangling non-null pointer is enough (and
             // `ufbx_scene` has non-null `Ref` fields, so it cannot be zeroed).
             let scene: *const Scene = core::ptr::NonNull::dangling().as_ptr();
-            let error: Error = bake_anim(scene, core::ptr::null(), core::ptr::null()).unwrap_err();
+            let error: Error = bake_anim(opt_view(scene), None, None).unwrap_err();
             assert_feature_disabled(&error, "UFBX_ENABLE_ANIMATION_BAKING");
         }
     }

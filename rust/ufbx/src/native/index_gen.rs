@@ -172,7 +172,7 @@ const LOCAL_PACKED_VERTEX_COUNT: usize = 64;
 #[cfg(feature = "index-gen")]
 #[allow(unused_assignments)]
 #[inline(never)]
-pub(crate) unsafe fn generate_indices(
+pub(crate) fn generate_indices(
     user_streams: Run<'_, RawVertexStream, Const>,
     indices: Run<'_, u32>,
     allocator: Option<&View<RawAllocatorOpts, Const>>,
@@ -325,12 +325,8 @@ pub(crate) unsafe fn generate_indices(
                 si += 1;
             }
 
-            // SAFETY: `packed_vertex` addresses `packed_size` readable bytes,
-            // all initialized — zeroed by the `write_bytes` above, with the
-            // stream loop overwriting the non-padding ranges each iteration.
-            let hash: u32 = hash_string(unsafe {
-                crate::prelude::slice_from_ptr(packed_vertex_write.as_ptr(), packed_size)
-            });
+            // Zeroed above, then packed: every byte is written.
+            let hash: u32 = hash_string(packed_vertex_write.bytes());
             // SAFETY: the map's item size is the `packed_size` it was grown with,
             // and the key addresses `packed_size` readable bytes.
             let mut entry: *mut c_void = unsafe {
@@ -424,9 +420,7 @@ pub(crate) unsafe fn generate_indices(
     // The map is freed through the allocator that owns its storage before that
     // allocator itself is torn down.
     map_free(MapView::from_mut(&mut map));
-    // SAFETY: `ator` is that same live, unmoved local allocator, torn down
-    // exactly once here.
-    unsafe { free_ator(ator_view) };
+    free_ator(ator_view);
 
     result_vertices
 }
@@ -434,7 +428,7 @@ pub(crate) unsafe fn generate_indices(
 // ufbx.c:30340-30348 `ufbxi_generate_indices` (`#else` branch — feature disabled)
 #[cfg(not(feature = "index-gen"))]
 #[inline(never)]
-pub(crate) unsafe fn generate_indices(
+pub(crate) fn generate_indices(
     user_streams: Run<'_, RawVertexStream, Const>,
     indices: Run<'_, u32>,
     allocator: Option<&View<RawAllocatorOpts, Const>>,
@@ -451,6 +445,7 @@ pub(crate) unsafe fn generate_indices(
 mod tests {
     use crate::generated::{Error, ErrorType, RawVertexStream, Vec3};
     use crate::native::api::generate_indices;
+    use crate::native::view::Run;
     use crate::prelude::Real;
 
     fn vec3(x: Real, y: Real, z: Real) -> Vec3 {
@@ -459,16 +454,7 @@ mod tests {
 
     // Every stream below points at a live local array of `vertex_count` vertices.
     fn generate(streams: &[RawVertexStream], indices: &mut [u32]) -> Result<usize, Error> {
-        // SAFETY: as stated above, for this module's own callers.
-        unsafe {
-            generate_indices(
-                streams.as_ptr(),
-                streams.len(),
-                indices.as_mut_ptr(),
-                indices.len(),
-                core::ptr::null(),
-            )
-        }
+        generate_indices(Run::from_slice(streams), Run::from_mut_slice(indices), None)
     }
 
     #[test]

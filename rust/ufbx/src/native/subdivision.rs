@@ -82,6 +82,14 @@ impl<M: Mode> View<SubdivideInput, M> {
     pub(crate) fn weight(&self) -> Real {
         view_read_shared!(self, weight)
     }
+
+    /// The `stride` bytes `data` addresses.
+    #[inline(always)]
+    pub(crate) fn value(&self, stride: usize) -> Run<'_, u8, Const> {
+        // SAFETY: `ufbxi_subdivide_layer()` only stores addresses of live values of its
+        // layer here, whose size is the `stride` of the sum function reading them.
+        unsafe { Run::from_const_raw_parts(self.data().cast::<u8>(), stride) }
+    }
 }
 
 #[cfg(feature = "subdivision")]
@@ -102,13 +110,15 @@ impl View<SubdivideInput> {
 // C passes function designators (`&ufbxi_subdivide_sum_vec3`) — fn pointers,
 // never closures (PORTING.md "Callbacks"). The `int` return is the C check
 // convention (0 = failure), kept verbatim so `ufbxi_check_err(sum_fn(...))`
-// ports 1:1.
+// ports 1:1. C's `void *user` is only ever the context, and is passed as such.
+//
+// # Safety
+// `output` is one value of the type the function sums, and so is each input's `data`.
 #[cfg(feature = "subdivision")]
-pub(crate) type SubdivideSumFn = unsafe extern "C" fn(
-    user: *mut c_void,
-    output: *mut c_void,
-    inputs: *const SubdivideInput,
-    num_inputs: usize,
+pub(crate) type SubdivideSumFn = unsafe fn(
+    user: &SubdivideContext,
+    output: Run<'_, u8>,
+    inputs: Run<'_, SubdivideInput, Const>,
 ) -> i32;
 
 // ufbx.c:28930-28944 `ufbxi_subdivide_layer_input`
@@ -117,11 +127,10 @@ pub(crate) type SubdivideSumFn = unsafe extern "C" fn(
 // indices are runs, so every index into them is bounds-checked.
 //
 // Invariant: `values` holds elements of the type `sum_fn` reads and writes,
-// `stride` bytes each, and `sum_user` is what `sum_fn` expects as its `user`.
+// `stride` bytes each.
 #[cfg(feature = "subdivision")]
 pub(crate) struct SubdivideLayerInput<'a> {
     pub sum_fn: Option<SubdivideSumFn>,
-    pub sum_user: *mut c_void,
 
     pub values: Run<'a, u8, Const>,
     pub stride: usize,
@@ -436,12 +445,6 @@ impl SubdivideContext {
         view_raw_mut!(self, src_mesh)
     }
 
-    // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn opts_mut_ptr(&self) -> *mut RawSubdivideOpts {
-        view_raw_mut!(self, opts)
-    }
-
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn error_mut_ptr(&self) -> *mut Error {
@@ -550,49 +553,34 @@ impl SubdivideContext {
 
 // ufbx.c:28989-29002 `ufbxi_subdivide_sum_vec2`
 #[cfg(feature = "subdivision")]
-pub(crate) unsafe extern "C" fn subdivide_sum_vec2(
-    user: *mut c_void,
-    output: *mut c_void,
-    inputs: *const SubdivideInput,
-    num_inputs: usize,
+pub(crate) fn subdivide_sum_vec2(
+    user: &SubdivideContext,
+    output: Run<'_, u8>,
+    inputs: Run<'_, SubdivideInput, Const>,
 ) -> i32 {
     let _ = user;
     let mut dst: Vec2 = Vec2 { x: 0.0, y: 0.0 };
-    // SAFETY: the callback contract supplies `num_inputs` initialized, aligned
-    // input records that stay stable and frozen through the walk, plus one
-    // stable, aligned and write-capable `Vec2` output slot. The record span and
-    // output slot are distinct.
-    let (inputs, output) = unsafe {
-        (
-            Run::<SubdivideInput, Const>::from_const_raw_parts(inputs, num_inputs),
-            Run::<Vec2>::from_raw_parts(output.cast::<Vec2>(), 1),
-        )
-    };
     // C: `ufbxi_nounroll for (size_t i = 0; i != num_inputs; i++)`
     let mut i: usize = 0;
-    while i != num_inputs {
+    while i != inputs.len() {
         let input = inputs.at(i);
         let weight = input.weight();
-        // SAFETY: each type-erased data pointer addresses one initialized,
-        // aligned `Vec2` that stays stable and frozen through this scoped copy
-        // because this is the registered Vec2 sum callback.
-        let src: Vec2 = unsafe { *input.data().cast::<Vec2>() };
+        let src: Vec2 = input.value(size_of::<Vec2>()).cast_reals().copied();
         dst.x += src.x * weight;
         dst.y += src.y * weight;
         i += 1;
     }
-    output.write_at(0, dst);
+    output.cast_reals().write_value(dst);
 
     1
 }
 
 // ufbx.c:29004-29018 `ufbxi_subdivide_sum_vec3`
 #[cfg(feature = "subdivision")]
-pub(crate) unsafe extern "C" fn subdivide_sum_vec3(
-    user: *mut c_void,
-    output: *mut c_void,
-    inputs: *const SubdivideInput,
-    num_inputs: usize,
+pub(crate) fn subdivide_sum_vec3(
+    user: &SubdivideContext,
+    output: Run<'_, u8>,
+    inputs: Run<'_, SubdivideInput, Const>,
 ) -> i32 {
     let _ = user;
     let mut dst: Vec3 = Vec3 {
@@ -600,42 +588,28 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vec3(
         y: 0.0,
         z: 0.0,
     };
-    // SAFETY: the callback contract supplies `num_inputs` initialized, aligned
-    // input records that stay stable and frozen through the walk, plus one
-    // stable, aligned and write-capable `Vec3` output slot. The record span and
-    // output slot are distinct.
-    let (inputs, output) = unsafe {
-        (
-            Run::<SubdivideInput, Const>::from_const_raw_parts(inputs, num_inputs),
-            Run::<Vec3>::from_raw_parts(output.cast::<Vec3>(), 1),
-        )
-    };
     // C: `ufbxi_nounroll for (size_t i = 0; i != num_inputs; i++)`
     let mut i: usize = 0;
-    while i != num_inputs {
+    while i != inputs.len() {
         let input = inputs.at(i);
         let weight = input.weight();
-        // SAFETY: each type-erased data pointer addresses one initialized,
-        // aligned `Vec3` that stays stable and frozen through this scoped copy
-        // because this is the registered Vec3 sum callback.
-        let src: Vec3 = unsafe { *input.data().cast::<Vec3>() };
+        let src: Vec3 = input.value(size_of::<Vec3>()).cast_reals().copied();
         dst.x += src.x * weight;
         dst.y += src.y * weight;
         dst.z += src.z * weight;
         i += 1;
     }
-    output.write_at(0, dst);
+    output.cast_reals().write_value(dst);
 
     1
 }
 
 // ufbx.c:29020-29035 `ufbxi_subdivide_sum_vec4`
 #[cfg(feature = "subdivision")]
-pub(crate) unsafe extern "C" fn subdivide_sum_vec4(
-    user: *mut c_void,
-    output: *mut c_void,
-    inputs: *const SubdivideInput,
-    num_inputs: usize,
+pub(crate) fn subdivide_sum_vec4(
+    user: &SubdivideContext,
+    output: Run<'_, u8>,
+    inputs: Run<'_, SubdivideInput, Const>,
 ) -> i32 {
     let _ = user;
     let mut dst: Vec4 = Vec4 {
@@ -644,32 +618,19 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vec4(
         z: 0.0,
         w: 0.0,
     };
-    // SAFETY: the callback contract supplies `num_inputs` initialized, aligned
-    // input records that stay stable and frozen through the walk, plus one
-    // stable, aligned and write-capable `Vec4` output slot. The record span and
-    // output slot are distinct.
-    let (inputs, output) = unsafe {
-        (
-            Run::<SubdivideInput, Const>::from_const_raw_parts(inputs, num_inputs),
-            Run::<Vec4>::from_raw_parts(output.cast::<Vec4>(), 1),
-        )
-    };
     // C: `ufbxi_nounroll for (size_t i = 0; i != num_inputs; i++)`
     let mut i: usize = 0;
-    while i != num_inputs {
+    while i != inputs.len() {
         let input = inputs.at(i);
         let weight = input.weight();
-        // SAFETY: each type-erased data pointer addresses one initialized,
-        // aligned `Vec4` that stays stable and frozen through this scoped copy
-        // because this is the registered Vec4 sum callback.
-        let src: Vec4 = unsafe { *input.data().cast::<Vec4>() };
+        let src: Vec4 = input.value(size_of::<Vec4>()).cast_reals().copied();
         dst.x += src.x * weight;
         dst.y += src.y * weight;
         dst.z += src.z * weight;
         dst.w += src.w * weight;
         i += 1;
     }
-    output.write_at(0, dst);
+    output.cast_reals().write_value(dst);
 
     1
 }
@@ -690,22 +651,14 @@ pub(crate) fn subdivision_weight_less(
 
 // ufbx.c:29046-29103 `ufbxi_subdivide_sum_vertex_weights`
 #[cfg(feature = "subdivision")]
-pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
-    user: *mut c_void,
-    output: *mut c_void,
-    inputs: *const SubdivideInput,
-    num_inputs: usize,
+pub(crate) unsafe fn subdivide_sum_vertex_weights(
+    sc: &SubdivideContext,
+    output: Run<'_, u8>,
+    inputs: Run<'_, SubdivideInput, Const>,
 ) -> i32 {
-    // SAFETY: the callback contract supplies a live `SubdivideContext` as `user`,
-    // `num_inputs` initialized input records that stay frozen through the walk, and
-    // one writable output slot distinct from them.
-    let (sc, inputs, output) = unsafe {
-        (
-            &*(user as *const SubdivideContext),
-            Run::<SubdivideInput, Const>::from_const_raw_parts(inputs, num_inputs),
-            View::<SubdivisionVertexWeights>::from_ptr(output.cast::<SubdivisionVertexWeights>()),
-        )
-    };
+    let num_inputs = inputs.len();
+    // SAFETY: `output` is one such record (fn contract).
+    let output = unsafe { View::<SubdivisionVertexWeights>::from_ptr(output.as_mut_ptr().cast()) };
     let vertex_weights = Run::from_list(sc.tmp_vertex_weights_view());
 
     let tmp_weights = Run::from_list(sc.tmp_weights_view());
@@ -715,13 +668,8 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
     let mut input_ix: usize = 0;
     while input_ix != num_inputs {
         let input = inputs.at(input_ix);
-        // SAFETY: this callback's untyped input data addresses one initialized,
-        // aligned `SubdivisionVertexWeights` that stays frozen for the call.
-        let src = unsafe {
-            View::<SubdivisionVertexWeights, Const>::from_ptr(
-                input.data().cast::<SubdivisionVertexWeights>(),
-            )
-        };
+        // SAFETY: every input's `data` is one such record (fn contract).
+        let src = unsafe { View::<SubdivisionVertexWeights, Const>::from_ptr(input.data().cast()) };
         let input_weight = input.weight();
         let src_weights = src.weights_view();
 
@@ -1002,21 +950,13 @@ pub(crate) fn subdivide_layer<'a>(
     // calling through a NULL slot is UB in C too. The port checks the slot: a
     // `None` here is a caller bug and is reported as a defined panic.
     let sum_fn: SubdivideSumFn = input.sum_fn.expect("subdivide layer sum_fn");
-    let sum_user: *mut c_void = input.sum_user;
     // C: `sum_fn(sum_user, dst, inputs, num_inputs)`
     let sum = |dst: Run<'_, u8>, inputs: Run<'_, SubdivideInput>| -> bool {
         // SAFETY: `dst` is one `stride`-byte value slot of this function's own value
         // runs, and every `inputs[].data` set below is the address of one live
         // `stride`-byte value of the input layer or of the already written face
         // values; `sum_fn` accepts both by the `SubdivideLayerInput` invariant.
-        unsafe {
-            sum_fn(
-                sum_user,
-                dst.as_mut_ptr() as *mut c_void,
-                inputs.as_ptr(),
-                inputs.len(),
-            ) != 0
-        }
+        unsafe { sum_fn(sc, dst, inputs.as_const()) != 0 }
     };
 
     // Mark unused indices as `UFBX_NO_INDEX` so we can patch non-manifold
@@ -1611,7 +1551,6 @@ pub(crate) fn subdivide_attrib(
     };
     let input = SubdivideLayerInput {
         sum_fn: REAL_SUM_FNS[attrib.value_reals() - 1],
-        sum_user: core::ptr::null_mut(),
         values,
         indices: Run::from_list(attrib.indices_view()).as_const(),
         stride,
@@ -1797,7 +1736,6 @@ pub(crate) fn subdivide_weights(
 
     let input = SubdivideLayerInput {
         sum_fn: Some(subdivide_sum_vertex_weights),
-        sum_user: (sc as *const SubdivideContext) as *mut c_void,
         values,
         indices: Run::from_list(sc.src_mesh_view().vertex_indices_view()).as_const(),
         stride: size_of::<SubdivisionVertexWeights>(),
@@ -2656,18 +2594,15 @@ pub(crate) fn subdivide_mesh_imp(
 pub(crate) unsafe fn subdivide_mesh(
     mesh: *const Mesh,
     level: usize,
-    user_opts: *const RawSubdivideOpts,
+    user_opts: Option<&View<RawSubdivideOpts, Const>>,
 ) -> Result<*mut Mesh, Error> {
     // C: `ufbxi_subdivide_context sc = { 0 };`
     // C: `ufbxi_subdivide_context sc = { 0 };`
     let sc = SubdivideContext(core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
     let sc = &sc;
-    if !user_opts.is_null() {
-        // C: `sc->opts = *user_opts;` — struct assignment (memcpy).
-        // SAFETY: `user_opts` is a non-null live `RawSubdivideOpts` (caller
-        // contract); `opts_mut_ptr()` is `sc`'s own distinct opts slot, so the
-        // one-element copy is non-overlapping.
-        unsafe { core::ptr::copy_nonoverlapping(user_opts, sc.opts_mut_ptr(), 1) };
+    // C: `sc->opts = *user_opts;` (struct copy)
+    if let Some(user_opts) = user_opts {
+        sc.opts_view().write_value(user_opts.copied());
     }
 
     sc.set_src_mesh_ptr(mesh as *mut Mesh);
@@ -2687,9 +2622,7 @@ pub(crate) unsafe fn subdivide_mesh(
     buf_free(sc.source_view());
 
     if let Ok(finished_imp) = result {
-        // SAFETY: `ator_tmp_view()` is `sc`'s own live temp allocator, torn
-        // down exactly once here.
-        unsafe { free_ator(sc.ator_tmp_view()) };
+        free_ator(sc.ator_tmp_view());
 
         // C: `return &sc->imp->mesh;` — commit the finished imp across the ABI.
         // (The success-path `clear_error` of the caller's slot lives in the
@@ -2702,12 +2635,8 @@ pub(crate) unsafe fn subdivide_mesh(
         let fixed_view = crate::native::error::ErrorView::from_mut(&mut fixed);
         fix_error_type(sc.error_view(), b"Failed to subdivide\0", Some(fixed_view));
         buf_free(sc.result_view());
-        // SAFETY: both allocators are `sc`'s own live temp/result allocators,
-        // torn down exactly once here.
-        unsafe {
-            free_ator(sc.ator_tmp_view());
-            free_ator(sc.ator_result_view());
-        }
+        free_ator(sc.ator_tmp_view());
+        free_ator(sc.ator_result_view());
         Err(fixed)
     }
 }
@@ -2718,7 +2647,7 @@ pub(crate) unsafe fn subdivide_mesh(
 pub(crate) unsafe fn subdivide_mesh(
     mesh: *const Mesh,
     level: usize,
-    user_opts: *const RawSubdivideOpts,
+    user_opts: Option<&crate::native::view::View<RawSubdivideOpts, crate::native::view::Const>>,
 ) -> Result<*mut Mesh, Error> {
     // C: `mesh`/`level`/`user_opts` are unreferenced in the `#else` arm.
     let _ = (mesh, level, user_opts);

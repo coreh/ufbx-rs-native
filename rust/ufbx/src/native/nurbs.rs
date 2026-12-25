@@ -48,9 +48,9 @@ use crate::native::error::Fail;
 use crate::native::error::{ufbxi_check_err, ufbxi_check_err_msg};
 #[cfg(feature = "tessellation")]
 use crate::native::hash::Map;
+use crate::native::parse::Refcount;
 #[cfg(feature = "tessellation")]
-use crate::native::parse::{finish_imp, FinishedImp, ImpHandle, ImpHeader, MeshImp, SceneImp};
-use crate::native::parse::{ImpRecover, Refcount};
+use crate::native::parse::{finish_imp, FinishedImp, ImpHandle, MeshImp, SceneImp};
 #[cfg(feature = "tessellation")]
 use crate::native::platform::ufbx_assert;
 #[cfg(feature = "tessellation")]
@@ -149,52 +149,19 @@ pub(crate) struct LineCurveImp {
 // ufbx.c:27885 `ufbx_static_assert(line_curve_imp_offset, offsetof(ufbxi_line_curve_imp, curve) == sizeof(ufbxi_refcount));`
 const _: () = assert!(core::mem::offset_of!(LineCurveImp, curve) == size_of::<Refcount>());
 
-// SAFETY: `#[repr(C)]` with `refcount` leading, `LINE_CURVE_IMP_MAGIC` is the
-// magic `ufbxi_get_imp(ufbxi_line_curve_imp, ...)` users check, `Payload` is
-// the public struct at the pinned offset, and `header_parts` projects the two
-// named fields of the passed `imp`. NOT gated, like the struct:
-// `ufbx_free_line_curve`/`ufbx_retain_line_curve` recover it unconditionally.
-unsafe impl ImpRecover for LineCurveImp {
-    type Payload = LineCurve;
-    const MAGIC: u32 = LINE_CURVE_IMP_MAGIC;
-
-    #[inline(always)]
-    unsafe fn header_parts(imp: *mut Self) -> (*mut Refcount, *mut u32) {
-        // SAFETY: the caller vouches `imp` addresses a live `LineCurveImp`, so
-        // these field projections stay inside that allocation.
-        unsafe { (&raw mut (*imp).refcount, &raw mut (*imp).magic) }
-    }
-}
-
-// SAFETY: `parts` projects the three named fields of the passed `imp` (layout
-// pinned by the `offset_of` assert above).
-#[cfg(feature = "tessellation")]
-unsafe impl ImpHeader for LineCurveImp {
-    #[inline(always)]
-    unsafe fn parts(imp: *mut Self) -> (*mut Refcount, *mut Self::Payload, *mut u32) {
-        // SAFETY: the caller vouches `imp` addresses a live `LineCurveImp`, so
-        // these field projections stay inside that allocation.
-        unsafe {
-            (
-                &raw mut (*imp).refcount,
-                &raw mut (*imp).curve,
-                &raw mut (*imp).magic,
-            )
-        }
-    }
-}
+crate::native::parse::imp_header!(LineCurveImp, LineCurve, LINE_CURVE_IMP_MAGIC, curve);
 
 // ufbx.c:27887 `#if UFBXI_FEATURE_TESSELLATION`
 
 // ufbx.c:27889-27905 `ufbxi_tessellate_curve_context`
 #[cfg(feature = "tessellation")]
 #[repr(C)]
-pub(crate) struct InnerTessellateCurveContext {
+pub(crate) struct InnerTessellateCurveContext<'a> {
     pub error: Error,
 
     pub opts: RawTessellateCurveOpts,
 
-    pub curve: *const NurbsCurve,
+    pub curve: Option<&'a View<NurbsCurve, Const>>,
 
     pub ator_tmp: Allocator,
     pub ator_result: Allocator,
@@ -286,14 +253,14 @@ impl<M: crate::native::view::Mode> View<crate::generated::RawTessellateSurfaceOp
 
 #[cfg(feature = "tessellation")]
 #[repr(transparent)]
-pub(crate) struct TessellateCurveContext(
-    pub(crate) core::cell::UnsafeCell<core::mem::MaybeUninit<InnerTessellateCurveContext>>,
+pub(crate) struct TessellateCurveContext<'a>(
+    pub(crate) core::cell::UnsafeCell<core::mem::MaybeUninit<InnerTessellateCurveContext<'a>>>,
 );
 
 #[cfg(feature = "tessellation")]
-impl TessellateCurveContext {
+impl<'a> TessellateCurveContext<'a> {
     #[inline(always)]
-    pub(crate) fn get(&self) -> *mut InnerTessellateCurveContext {
+    pub(crate) fn get(&self) -> *mut InnerTessellateCurveContext<'a> {
         self.0.get().cast()
     }
 
@@ -345,12 +312,6 @@ impl TessellateCurveContext {
         view_project_mut!(self, ator_tmp)
     }
 
-    // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn opts_mut_ptr(&self) -> *mut RawTessellateCurveOpts {
-        view_raw_mut!(self, opts)
-    }
-
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn error_mut_ptr(&self) -> *mut Error {
@@ -377,25 +338,25 @@ impl TessellateCurveContext {
 
     // `curve` — scalar value accessor.
     #[inline(always)]
-    pub(crate) fn curve(&self) -> *const NurbsCurve {
-        view_read!(self, curve)
+    pub(crate) fn curve(&self) -> &'a View<NurbsCurve, Const> {
+        view_read!(self, curve).unwrap()
     }
 
     #[inline(always)]
-    pub(crate) fn set_curve(&self, curve: *const NurbsCurve) {
-        view_write!(self, curve, curve)
+    pub(crate) fn set_curve(&self, curve: &'a View<NurbsCurve, Const>) {
+        view_write!(self, curve, Some(curve))
     }
 }
 
 // ufbx.c:27907-27926 `ufbxi_tessellate_surface_context`
 #[cfg(feature = "tessellation")]
 #[repr(C)]
-pub(crate) struct InnerTessellateSurfaceContext {
+pub(crate) struct InnerTessellateSurfaceContext<'a> {
     pub error: Error,
 
     pub opts: RawTessellateSurfaceOpts,
 
-    pub surface: *const NurbsSurface,
+    pub surface: Option<&'a View<NurbsSurface, Const>>,
 
     pub ator_tmp: Allocator,
     pub ator_result: Allocator,
@@ -417,14 +378,14 @@ pub(crate) struct InnerTessellateSurfaceContext {
 // `pub(crate)` — the sole construction site lives in `native::api`.
 #[cfg(feature = "tessellation")]
 #[repr(transparent)]
-pub(crate) struct TessellateSurfaceContext(
-    pub(crate) core::cell::UnsafeCell<core::mem::MaybeUninit<InnerTessellateSurfaceContext>>,
+pub(crate) struct TessellateSurfaceContext<'a>(
+    pub(crate) core::cell::UnsafeCell<core::mem::MaybeUninit<InnerTessellateSurfaceContext<'a>>>,
 );
 
 #[cfg(feature = "tessellation")]
-impl TessellateSurfaceContext {
+impl<'a> TessellateSurfaceContext<'a> {
     #[inline(always)]
-    pub(crate) fn get(&self) -> *mut InnerTessellateSurfaceContext {
+    pub(crate) fn get(&self) -> *mut InnerTessellateSurfaceContext<'a> {
         self.0.get().cast()
     }
 
@@ -494,12 +455,6 @@ impl TessellateSurfaceContext {
         view_project_mut!(self, ator_tmp)
     }
 
-    // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn opts_mut_ptr(&self) -> *mut RawTessellateSurfaceOpts {
-        view_raw_mut!(self, opts)
-    }
-
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn error_mut_ptr(&self) -> *mut Error {
@@ -526,13 +481,13 @@ impl TessellateSurfaceContext {
 
     // `surface` — scalar value accessor.
     #[inline(always)]
-    pub(crate) fn surface(&self) -> *const NurbsSurface {
-        view_read!(self, surface)
+    pub(crate) fn surface(&self) -> &'a View<NurbsSurface, Const> {
+        view_read!(self, surface).unwrap()
     }
 
     #[inline(always)]
-    pub(crate) fn set_surface(&self, surface: *const NurbsSurface) {
-        view_write!(self, surface, surface)
+    pub(crate) fn set_surface(&self, surface: &'a View<NurbsSurface, Const>) {
+        view_write!(self, surface, Some(surface))
     }
 }
 
@@ -548,10 +503,7 @@ pub(crate) fn tessellate_nurbs_curve_imp(
     }
     let num_sub: usize = tc.opts_view().span_subdivision();
 
-    let curve = tc.curve();
-    // SAFETY: the context was constructed around this live input curve, whose
-    // bytes remain read-only for the tessellation call.
-    let curve_view = unsafe { View::<NurbsCurve, Const>::from_ptr(curve) };
+    let curve_view = tc.curve();
     ufbxi_check_err_msg!(
         tc.error_view(),
         curve_view.basis().valid()
@@ -714,10 +666,7 @@ pub(crate) fn tessellate_nurbs_surface_imp(
     let sub_u: usize = tc.opts_view().span_subdivision_u();
     let sub_v: usize = tc.opts_view().span_subdivision_v();
 
-    let surface = tc.surface();
-    // SAFETY: the context was constructed around this live input surface,
-    // whose bytes remain read-only for the tessellation call.
-    let surface_view = unsafe { View::<NurbsSurface, Const>::from_ptr(surface) };
+    let surface_view = tc.surface();
     ufbxi_check_err_msg!(
         tc.error_view(),
         surface_view.basis_u().valid()

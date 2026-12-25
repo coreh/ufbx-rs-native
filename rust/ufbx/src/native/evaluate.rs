@@ -81,9 +81,9 @@ use crate::native::cache::{load_external_files, scale_units, transform_to_axes};
 #[cfg(not(feature = "skinning-eval"))]
 use crate::native::error::ufbxi_report_err_msg;
 use crate::native::error::{
-    c_strcmp, fix_error_type, set_err_info, strlen, ufbxi_check, ufbxi_check_err,
-    ufbxi_check_err_msg, ufbxi_check_msg, ufbxi_fail_err_msg, ufbxi_fail_msg, ufbxi_fmt_err_info,
-    utf8_valid_length, Fail, EMPTY_CHAR,
+    c_strcmp, fix_error_type, set_err_info, ufbxi_check, ufbxi_check_err, ufbxi_check_err_msg,
+    ufbxi_check_msg, ufbxi_fail_err_msg, ufbxi_fail_msg, ufbxi_fmt_err_info, utf8_valid_length,
+    Fail, EMPTY_CHAR,
 };
 use crate::native::float_parse::parse_double_init_flags;
 use crate::native::hash::map_free;
@@ -115,16 +115,14 @@ use crate::native::scene_process::{
 use crate::native::string_pool as sp;
 #[cfg(feature = "baking")]
 use crate::native::string_pool::lerp3;
-use crate::native::string_pool::{
-    push_string_place_str, str_equal, str_less, string_pool_temp_free, STRINGS,
-};
+use crate::native::string_pool::{str_equal, str_less, string_pool_temp_free, STRINGS};
 use crate::native::thread::{thread_pool_free, thread_pool_init, THREAD_GROUP_COUNT};
 use crate::native::view::Run;
 use crate::native::view::{view_project, view_raw_mut, view_read, view_read_shared, view_write};
 use crate::native::view::{Const, Mode, Mut, View};
 use crate::native::warnings::{pop_warnings, ufbxi_warnf};
 use crate::prelude::as_f64;
-#[cfg(feature = "baking")]
+#[cfg(any(feature = "baking", feature = "scene-eval"))]
 use crate::prelude::ListView;
 use crate::prelude::{List, OpenFileContext, RawStringView, Real, Ref, String, StringView};
 
@@ -272,20 +270,12 @@ pub(crate) fn evaluate_skinning(
                     || channel_view.interpretation() == CacheInterpretation::Points)
                     && !cached_position
                 {
-                    // SAFETY: `channel` is a live scene-owned cache channel,
-                    // `result_pos` addresses `num_vertices` writable `ufbx_vec3`
-                    // slots of the result allocation, and `cache_opts` is
-                    // derived from this fn's borrow of the caller's options —
-                    // `sample_geometry_cache_vec3`'s contract.
-                    let num_read: usize = unsafe {
-                        sample_geometry_cache_vec3(
-                            channel.ptr(),
-                            time,
-                            result_vertices.as_mut_ptr(),
-                            num_vertices,
-                            cache_opts,
-                        )
-                    };
+                    let num_read: usize = sample_geometry_cache_vec3(
+                        Some(channel.view()),
+                        time,
+                        result_vertices,
+                        Some(View::from_ref(cache_opts)),
+                    );
                     if num_read == num_vertices {
                         mesh.set_skinned_is_local(true);
                         cached_position = true;
@@ -303,19 +293,12 @@ pub(crate) fn evaluate_skinning(
                     normal_storage.write_at(0, ZERO_VEC3);
                     let normal_data = normal_storage.subrun(1, num_normals);
 
-                    // SAFETY: `channel` is a live scene-owned cache channel,
-                    // `normal_data` addresses `num_normals` writable `ufbx_vec3`
-                    // slots of the result allocation, and `cache_opts` is
-                    // derived from this fn's borrow of the caller's options.
-                    let num_read: usize = unsafe {
-                        sample_geometry_cache_vec3(
-                            channel.ptr(),
-                            time,
-                            normal_data.as_mut_ptr(),
-                            num_normals,
-                            cache_opts,
-                        )
-                    };
+                    let num_read: usize = sample_geometry_cache_vec3(
+                        Some(channel.view()),
+                        time,
+                        normal_data,
+                        Some(View::from_ref(cache_opts)),
+                    );
                     if num_read == num_normals {
                         cached_normals = true;
 
@@ -371,17 +354,9 @@ pub(crate) fn evaluate_skinning(
             }
         }
 
-        // SAFETY: the list keeps the count copied from `vertex_position.values`,
-        // which a loaded mesh sizes at `num_vertices`; `result_vertices` is the
-        // non-null `num_vertices`-slot sub-run past the sentinel of the
-        // `buf_result` push, fully written either by the cache sample
-        // (`num_read == num_vertices`) or by the vertex copy above, and the
-        // result buffer lives with the evaluated scene.
-        unsafe {
-            mesh.skinned_position()
-                .values_view()
-                .set_data(result_vertices.as_ptr())
-        };
+        // C writes only `data`; the count is the one of `vertex_position.values`.
+        let skinned_values = mesh.skinned_position().values_view();
+        skinned_values.set_run(result_vertices.subrun(0, skinned_values.count()));
 
         if !cached_normals {
             let num_indices: usize = mesh.num_indices();
@@ -466,21 +441,13 @@ pub(crate) fn fixup_opts_string(uc: &Context, str: &RawStringView, push: bool) -
     if str.length() > 0 {
         if str.length() == usize::MAX {
             // C: `str->length = str->data ? strlen(str->data) : 0;`
-            str.set_length(if !str.data().is_null() {
-                // SAFETY: `str->data` is non-null (checked) and, with
-                // `length == SIZE_MAX`, the options author declares it a
-                // NUL-terminated C string.
-                unsafe { strlen(str.data()) }
-            } else {
-                0
-            });
+            str.set_length(str.run().len());
         }
         if push {
-            // SAFETY: `str.get()` addresses the live `ufbx_string` this view
-            // borrows (`RawString` and `String` are the same `#[repr(C)]` pair
-            // of `data`/`length` fields), which the pool rewrites in place.
-            let str_ = unsafe { StringView::from_ptr(str.get() as *mut String) };
-            push_string_place_str(uc.string_pool_view(), str_, false)?;
+            // C pushes in place; the two descriptors are the same pair of fields.
+            let str_ = sp::push_string_run(uc.string_pool_view(), str.run(), false)?;
+            str.set_data(str_.data);
+            str.set_length(str_.length);
         }
     } else {
         str.set_data(EMPTY_CHAR.as_ptr());
@@ -594,7 +561,7 @@ impl SceneMetadataView {
 // discharging anything; the honest win arrives structurally once those
 // callees themselves go safe.
 #[inline(never)]
-pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
+pub(crate) fn load_imp(uc: &Context) -> Result<(), Fail> {
     // Check for deferred failure
     if uc.deferred_failure() {
         return Err(Fail::unrecorded());
@@ -603,20 +570,15 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
         // C: `ufbx_stream stream = { 0 };` / `ufbx_open_file_opts opts = { 0 };`
         let mut stream: RawStream = crate::native::zeroed::zeroed();
         let mut opts: RawOpenFileOpts = crate::native::zeroed::zeroed();
-        let filename: *const u8 = uc.load_filename();
-        let mut filename_len: usize = uc.load_filename_len();
+        let (filename, null_terminated) = uc.load_filename();
+        let filename_len: usize = filename.len();
         let ok: bool;
-        if filename_len == usize::MAX {
-            opts.filename_null_terminated = true;
-            // SAFETY: a `SIZE_MAX` length is the caller's declaration that
-            // `filename` is a NUL-terminated C string (the `ufbx_load_file`
-            // contract), so it has a readable NUL.
-            filename_len = unsafe { strlen(filename) };
-        }
+        // C: `opts.filename_null_terminated = true;` for a `SIZE_MAX` length.
+        opts.filename_null_terminated = null_terminated;
         if uc.opts_view().filename_view().length() == 0
             || uc.opts_view().filename_view().data().is_null()
         {
-            uc.opts_view().filename_view().set_data(filename);
+            uc.opts_view().filename_view().set_data(filename.as_ptr());
             uc.opts_view().filename_view().set_length(filename_len);
         }
         // C: `ufbx_error error; error.type = UFBX_ERROR_NONE;` — C initializes
@@ -644,17 +606,15 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
             || uc.opts_view().open_file_cb_view().fn_() == Some(default_fn);
         if open_with_default {
             let ctx: OpenFileContext = uc.ator_tmp_mut_ptr() as OpenFileContext;
-            // SAFETY: `stream`/`opts`/`error` are live locals of this frame,
-            // `ctx` is `uc`'s own temp allocator (live for the `&Context`
-            // borrow), and `filename`/`filename_len` describe the caller's
-            // filename run — `open_file_ctx`'s contract.
+            // SAFETY: `ctx` is `uc`'s own temp allocator (live for the `&Context`
+            // borrow) and the path is the measured filename run.
             ok = match unsafe {
                 open_file_ctx(
-                    &raw mut stream,
+                    crate::prelude::RawStreamView::from_mut(&mut stream),
                     ctx,
-                    filename,
+                    filename.as_ptr(),
                     filename_len,
-                    &raw const opts,
+                    Some(View::from_ref(&opts)),
                 )
             } {
                 Ok(()) => true,
@@ -666,8 +626,7 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
                 }
             };
         } else {
-            // SAFETY: `load_filename`/`filename_len` describe the caller's filename run.
-            let filename = unsafe { String::new_c(uc.load_filename(), filename_len) };
+            let filename = String::from_run(filename, filename_len);
             ok = open_file::<_, Mut>(
                 uc.opts_view().open_file_cb_view(),
                 crate::prelude::RawStreamView::from_mut(&mut stream),
@@ -681,11 +640,7 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
             if error.type_ != ErrorType::None {
                 uc.error_view().write_value(error);
             } else {
-                // SAFETY: `filename`/`filename_len` describe the caller's
-                // filename run.
-                set_err_info(Some(uc.error_view()), unsafe {
-                    crate::prelude::slice_from_ptr(filename, filename_len)
-                });
+                set_err_info(Some(uc.error_view()), filename.bytes());
             }
             ufbxi_fail_msg!(uc, "open_file_fn()", "File not found");
         }
@@ -800,13 +755,7 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
     uc.set_unit_scale(1.0);
     if uc.data().is_null() {
         ufbxi_dev_assert!(uc.data_begin().is_null());
-        // C: `uc->data_begin = uc->data = ufbxi_zero_size_buffer;`
-        // SAFETY: `data` is null only when no bytes were supplied, so both
-        // sizes are zero: the empty window over a live static instead of null.
-        unsafe {
-            uc.set_data(ZERO_SIZE_BUFFER.as_ptr());
-            uc.set_data_begin(uc.data());
-        }
+        uc.set_window(Run::from_slice(&ZERO_SIZE_BUFFER.0[..0]));
     }
 
     uc.set_retain_vertex_w(
@@ -1110,8 +1059,7 @@ pub(crate) fn free_temp(uc: &Context) {
 
     obj_free(uc);
 
-    // SAFETY: the allocator goes last, after everything it allocated.
-    unsafe { free_ator(uc.ator_tmp_view()) };
+    free_ator(uc.ator_tmp_view());
 }
 
 // ufbx.c:25552-25558 `ufbxi_free_result`
@@ -1122,16 +1070,14 @@ pub(crate) fn free_result(uc: &Context) {
     buf_free(uc.result_view());
     buf_free(uc.string_pool_view().buf_view());
 
-    // SAFETY: `uc.ator_result_view()` is the context's own result allocator,
-    // live for the borrow, torn down exactly once here.
-    unsafe { free_ator(uc.ator_result_view()) };
+    free_ator(uc.ator_result_view());
 }
 
 // ufbx.c:25560-25713 `ufbxi_load`
 #[inline(never)]
-pub(crate) unsafe fn load(
+pub(crate) fn load(
     uc: &Context,
-    user_opts: *const RawLoadOpts,
+    user_opts: Option<&View<RawLoadOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
     // Test endianness
     {
@@ -1143,13 +1089,9 @@ pub(crate) unsafe fn load(
 
     uc.set_double_parse_flags(parse_double_init_flags());
 
-    if !user_opts.is_null() {
-        // C: `uc->opts = *user_opts;` (struct copy)
-        // SAFETY: `user_opts` is non-null (checked above) and points to the
-        // caller's initialized `ufbx_load_opts` — the contract of this
-        // `unsafe fn`; the destination is `uc`'s own opts field, live for the
-        // `&Context` borrow and distinct from the caller's struct.
-        unsafe { ptr::copy_nonoverlapping(user_opts, uc.opts_mut_ptr(), 1) };
+    // C: `uc->opts = *user_opts;` (struct copy)
+    if let Some(user_opts) = user_opts {
+        uc.opts_view().write_value(user_opts.copied());
     } else {
         // C: `memset(&uc->opts, 0, sizeof(uc->opts));`
         uc.opts_view().write_value(crate::native::zeroed::zeroed());
@@ -1315,9 +1257,7 @@ pub(crate) unsafe fn load(
         uc.set_inflate_retain(inflate_retain.as_mut_ptr());
     }
 
-    // SAFETY: `load_imp` takes the same `&Context` this fn was handed, now fully
-    // initialized by the setup above.
-    let ok: bool = unsafe { load_imp(uc) }.is_ok();
+    let ok: bool = load_imp(uc).is_ok();
 
     uc.close_stream();
 
@@ -2421,12 +2361,6 @@ impl EvalContext {
         view_raw_mut!(self, src_scene)
     }
 
-    // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn opts_mut_ptr(&self) -> *mut RawEvaluateOpts {
-        view_raw_mut!(self, opts)
-    }
-
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn error_mut_ptr(&self) -> *mut Error {
@@ -3278,14 +3212,11 @@ pub(crate) unsafe fn evaluate_scene(
     scene: *mut Scene,
     anim: *const Anim,
     time: f64,
-    user_opts: *const RawEvaluateOpts,
+    user_opts: Option<&View<RawEvaluateOpts, Const>>,
 ) -> Result<*mut Scene, Error> {
-    if !user_opts.is_null() {
-        // C: `ec->opts = *user_opts;` (struct assignment)
-        // SAFETY: `user_opts` is the caller's live `ufbx_evaluate_opts` (this
-        // `unsafe fn`'s contract), non-null on this arm; `ec.opts_mut_ptr()` is
-        // `ec`'s own distinct `opts` field, so the two spans do not overlap.
-        unsafe { ptr::copy_nonoverlapping(user_opts, ec.opts_mut_ptr(), 1) };
+    // C: `ec->opts = *user_opts;` (struct copy)
+    if let Some(user_opts) = user_opts {
+        ec.opts_view().write_value(user_opts.copied());
     } else {
         // C: `memset(&ec->opts, 0, sizeof(ec->opts));`
         ec.opts_view().write_value(crate::native::zeroed::zeroed());
@@ -3349,13 +3280,8 @@ pub(crate) unsafe fn evaluate_scene(
         fix_error_type(ec.error_view(), b"Failed to evaluate\0", Some(fixed_view));
         buf_free(ec.tmp_view());
         buf_free(ec.result_view());
-        // SAFETY: `ec`'s temp and result allocators are its own fields, live
-        // for the borrow; the failure path discards the result, so this is the
-        // last use of each.
-        unsafe {
-            free_ator(ec.ator_tmp_view());
-            free_ator(ec.ator_result_view());
-        }
+        free_ator(ec.ator_tmp_view());
+        free_ator(ec.ator_result_view());
         Err(fixed)
     }
 }
@@ -3464,12 +3390,6 @@ impl<'a> CreateAnimContext<'a> {
         view_project_mut!(self, opts)
     }
 
-    // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn opts_mut_ptr(&self) -> *mut RawAnimOpts {
-        view_raw_mut!(self, opts)
-    }
-
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn error_mut_ptr(&self) -> *mut Error {
@@ -3560,41 +3480,20 @@ impl<M: Mode> View<RawPropOverrideDesc, M> {
 }
 
 // ufbx.c:26586-26598 `ufbxi_check_string`
-///
-/// # Safety
-/// `src` must hold one of the two shapes this entry accepts: `length !=
-/// SIZE_MAX` with `data` readable for `length` bytes, or the `SIZE_MAX`
-/// sentinel with `data` addressing a NUL-terminated run. `RawString` asserts
-/// neither, which is why the source is viewed in that form: both obligations
-/// are the caller's, and `dst` receives the normalized `String` pair.
 #[inline(never)]
-pub(crate) unsafe fn check_string(
+pub(crate) fn check_string(
     error: &crate::native::error::ErrorView,
     dst: &StringView,
     src: &View<crate::prelude::RawString, Const>,
 ) -> Result<(), Fail> {
-    // SAFETY: with a length, `data` is readable for it; without, it is NUL-terminated
-    // (fn contract).
-    let bytes: &[u8] = unsafe {
-        let length: usize = if src.length() != usize::MAX {
-            src.length()
-        } else {
-            strlen(src.data())
-        };
-        crate::prelude::slice_from_ptr(src.data(), length)
-    };
-    let length: usize = bytes.len();
-    let data: *const u8 = if length != 0 {
-        src.data()
+    let src = src.run();
+    if src.len() > 0 {
+        let valid_length: usize = utf8_valid_length(src.bytes());
+        ufbxi_check_err_msg!(error, valid_length == src.len(), "Invalid UTF-8");
+        dst.set(String::from_run(src, src.len()));
     } else {
-        EMPTY_CHAR.as_ptr()
-    };
-    if length > 0 {
-        let valid_length: usize = utf8_valid_length(bytes);
-        ufbxi_check_err_msg!(error, valid_length == length, "Invalid UTF-8");
+        dst.set(String::empty());
     }
-    // SAFETY: the validated caller string, or the static empty one.
-    dst.set(unsafe { String::new_c(data, length) });
     Ok(())
 }
 // ufbx.c:26600-26614 `ufbxi_push_anim_string`
@@ -3647,7 +3546,7 @@ pub(crate) fn transform_override_less(
 
 // ufbx.c:26640-26756 `ufbxi_create_anim_imp`
 #[inline(never)]
-pub(crate) unsafe fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<AnimImp>, Fail> {
+pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<AnimImp>, Fail> {
     let scene: &View<Scene, Const> = ac.scene_view();
     let anim: &View<Anim> = ac.anim_view();
 
@@ -3665,15 +3564,12 @@ pub(crate) unsafe fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedI
     }
 
     let opts = ac.opts_view();
-    // SAFETY: each option list is `count` caller values, live for this call (fn contract).
-    let (layer_ids, override_layer_weights, prop_overrides, transform_overrides) = unsafe {
-        (
-            opts.layer_ids_view().caller_run(),
-            opts.override_layer_weights_view().caller_run(),
-            opts.prop_overrides_view().caller_run(),
-            opts.transform_overrides_view().caller_run(),
-        )
-    };
+    let (layer_ids, override_layer_weights, prop_overrides, transform_overrides) = (
+        opts.layer_ids_view().caller_run(),
+        opts.override_layer_weights_view().caller_run(),
+        opts.prop_overrides_view().caller_run(),
+        opts.transform_overrides_view().caller_run(),
+    );
 
     anim.set_ignore_connections(ac.opts_view().ignore_connections());
     anim.set_custom(true);
@@ -3742,21 +3638,8 @@ pub(crate) unsafe fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedI
                 dst.value_view().set_x(dst.value_int() as Real);
             }
 
-            // C: `ufbxi_check_err(&ac->error, ufbxi_check_string(&ac->error, &dst->prop_name, &src->prop_name));`
-            // SAFETY (both calls): each mint reinterprets one `RawString` field
-            // address of the frozen descriptor view above, and that view's own
-            // freeze is what keeps the member unwritten for the call.
-            // `check_string`'s string-shape obligation is NOT discharged here:
-            // `ufbx_prop_override_desc` (ufbx.h:5000-5012) documents no
-            // `SIZE_MAX` sentinel for these members, unlike `ufbx_load_opts`
-            // (ufbx.h:4824, 4919), yet ufbx.c:26588 `strlen`s that case
-            // regardless — so the obligation is the one `create_anim`'s own
-            // `*const RawAnimOpts` contract passes through to the API caller,
-            // exactly as the C does.
-            unsafe {
-                check_string(ac.error_view(), dst.prop_name_view(), src.prop_name_view())?;
-                check_string(ac.error_view(), dst.value_str_view(), src.value_str_view())?;
-            }
+            check_string(ac.error_view(), dst.prop_name_view(), src.prop_name_view())?;
+            check_string(ac.error_view(), dst.value_str_view(), src.value_str_view())?;
 
             dst.set_internal_key(get_name_key(dst.prop_name_view().bytes()));
         }
@@ -3891,23 +3774,11 @@ pub(crate) struct BakedAnimImp {
 
 const _: () = assert!(core::mem::offset_of!(BakedAnimImp, bake) == size_of::<Refcount>());
 
-// SAFETY: `#[repr(C)]` with `refcount` leading, `BAKED_ANIM_IMP_MAGIC` is the
-// magic `ufbxi_get_imp(ufbxi_baked_anim_imp, ...)` users check, `Payload` is
-// the public struct at the pinned offset, and `header_parts` projects the two
-// named fields of the passed `imp`. Recovery-only: baked anims are finalized
-// manually (the C statement group is interleaved with the metadata writes in
-// `bake_anim_imp`), not through `finish_imp`.
-unsafe impl crate::native::parse::ImpRecover for BakedAnimImp {
-    type Payload = BakedAnim;
-    const MAGIC: u32 = crate::native::allocator::BAKED_ANIM_IMP_MAGIC;
-
-    #[inline(always)]
-    unsafe fn header_parts(imp: *mut Self) -> (*mut Refcount, *mut u32) {
-        // SAFETY: the caller vouches `imp` addresses a live `BakedAnimImp`, so
-        // these field projections stay inside that allocation.
-        unsafe { (&raw mut (*imp).refcount, &raw mut (*imp).magic) }
-    }
-}
+crate::native::parse::imp_header!(
+    BakedAnimImp,
+    BakedAnim,
+    crate::native::allocator::BAKED_ANIM_IMP_MAGIC
+);
 
 // C: `#if UFBXI_FEATURE_ANIMATION_BAKING` (ufbx.c:26766, closed at
 // ufbx.c:27855) — every item from here to the end of the section carries
@@ -4315,12 +4186,6 @@ impl<'a> BakeContext<'a> {
     #[inline(always)]
     pub(crate) fn opts_view(&self) -> &BakeOptsView {
         view_project_mut!(self, opts)
-    }
-
-    // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn opts_mut_ptr(&self) -> *mut RawBakeOpts {
-        view_raw_mut!(self, opts)
     }
 
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).

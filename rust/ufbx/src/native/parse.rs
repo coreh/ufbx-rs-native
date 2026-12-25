@@ -666,56 +666,65 @@ pub(crate) unsafe trait ImpHeader: ImpRecover {
     unsafe fn parts(imp: *mut Self) -> (*mut Refcount, *mut Self::Payload, *mut u32);
 }
 
-// SAFETY: `#[repr(C)]` with `refcount` leading, `SCENE_IMP_MAGIC` is the magic
-// `ufbxi_get_imp(ufbxi_scene_imp, ...)` users check, `Payload` is the public
-// struct at the pinned offset, and `header_parts` projects the two named
-// fields of the passed `imp`. Recovery-only: scenes are finalized manually
-// (the C statement group is interleaved with scene-specific writes, e.g.
-// `string_buf`), not through `finish_imp`.
-unsafe impl ImpRecover for SceneImp {
-    type Payload = Scene;
-    const MAGIC: u32 = crate::native::allocator::SCENE_IMP_MAGIC;
+/// `unsafe impl ImpRecover` / `ImpHeader` for a `ufbxi_*_imp` struct. The
+/// `payload` form also stores the public struct in the named field.
+macro_rules! imp_header {
+    ($imp:ty, $payload:ty, $magic:expr) => {
+        const _: () = assert!(core::mem::offset_of!($imp, refcount) == 0);
+        // SAFETY: `refcount` leads the `#[repr(C)]` struct (checked above), `$magic` is
+        // the one `ufbxi_get_imp` users check, and the projections are the named fields.
+        unsafe impl $crate::native::parse::ImpRecover for $imp {
+            type Payload = $payload;
+            const MAGIC: u32 = $magic;
 
-    #[inline(always)]
-    unsafe fn header_parts(imp: *mut Self) -> (*mut Refcount, *mut u32) {
-        // SAFETY: the caller vouches `imp` addresses a live `SceneImp`, so
-        // these field projections stay inside that allocation.
-        unsafe { (&raw mut (*imp).refcount, &raw mut (*imp).magic) }
-    }
-}
-
-// SAFETY: `#[repr(C)]` with `refcount` leading, `MESH_IMP_MAGIC` is the magic
-// `ufbxi_get_imp(ufbxi_mesh_imp, ...)` users check, `Payload` is the public
-// struct at the pinned offset, and `header_parts` projects the two named
-// fields of the passed `imp`.
-unsafe impl ImpRecover for MeshImp {
-    type Payload = crate::generated::Mesh;
-    const MAGIC: u32 = crate::native::allocator::MESH_IMP_MAGIC;
-
-    #[inline(always)]
-    unsafe fn header_parts(imp: *mut Self) -> (*mut Refcount, *mut u32) {
-        // SAFETY: the caller vouches `imp` addresses a live `MeshImp`, so these
-        // field projections stay inside that allocation.
-        unsafe { (&raw mut (*imp).refcount, &raw mut (*imp).magic) }
-    }
-}
-
-// SAFETY: `parts` projects the three named fields of the passed `imp` (layout
-// pinned by the `offset_of` assert above).
-unsafe impl ImpHeader for MeshImp {
-    #[inline(always)]
-    unsafe fn parts(imp: *mut Self) -> (*mut Refcount, *mut Self::Payload, *mut u32) {
-        // SAFETY: the caller vouches `imp` addresses a live `MeshImp`, so these
-        // field projections stay inside that allocation.
-        unsafe {
-            (
-                &raw mut (*imp).refcount,
-                &raw mut (*imp).mesh,
-                &raw mut (*imp).magic,
-            )
+            #[inline(always)]
+            unsafe fn header_parts(
+                imp: *mut Self,
+            ) -> (*mut $crate::native::parse::Refcount, *mut u32) {
+                // SAFETY: fn contract; the projections stay inside `imp`.
+                unsafe { (&raw mut (*imp).refcount, &raw mut (*imp).magic) }
+            }
         }
-    }
+    };
+    ($imp:ty, $payload:ty, $magic:expr, $field:ident) => {
+        $crate::native::parse::imp_header!($imp, $payload, $magic);
+        const _: () = assert!(
+            core::mem::offset_of!($imp, $field)
+                == core::mem::size_of::<$crate::native::parse::Refcount>()
+        );
+        // SAFETY: the payload directly follows the header (checked above), and the
+        // projections are the named fields.
+        unsafe impl $crate::native::parse::ImpHeader for $imp {
+            #[inline(always)]
+            unsafe fn parts(
+                imp: *mut Self,
+            ) -> (
+                *mut $crate::native::parse::Refcount,
+                *mut Self::Payload,
+                *mut u32,
+            ) {
+                // SAFETY: fn contract; the projections stay inside `imp`.
+                unsafe {
+                    (
+                        &raw mut (*imp).refcount,
+                        &raw mut (*imp).$field,
+                        &raw mut (*imp).magic,
+                    )
+                }
+            }
+        }
+    };
 }
+pub(crate) use imp_header;
+
+crate::native::parse::imp_header!(SceneImp, Scene, crate::native::allocator::SCENE_IMP_MAGIC);
+
+crate::native::parse::imp_header!(
+    MeshImp,
+    crate::generated::Mesh,
+    crate::native::allocator::MESH_IMP_MAGIC,
+    mesh
+);
 
 // Non-owning recovery handle over a `ufbxi_*_imp` allocation — C's
 // `ufbxi_get_imp(type, ptr)` idiom as one audited seam. Recover the imp from a
@@ -3360,12 +3369,6 @@ impl Context {
         view_project_mut!(self, max_consecutive_indices)
     }
 
-    // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn opts_mut_ptr(&self) -> *mut RawLoadOpts {
-        view_raw_mut!(self, opts)
-    }
-
     // `warnings` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn warnings_mut_ptr(&self) -> *mut Warnings {
@@ -3490,26 +3493,32 @@ impl Context {
         view_write!(self, parse_threaded, parse_threaded)
     }
 
-    // `load_filename_len` — scalar value accessor.
+    /// C: `uc->load_filename` / `uc->load_filename_len`; a `SIZE_MAX` length means
+    /// NUL-terminated. Returns the measured bytes and whether they were measured.
     #[inline(always)]
-    pub(crate) fn load_filename_len(&self) -> usize {
-        view_read!(self, load_filename_len)
+    pub(crate) fn load_filename(&self) -> (Run<'_, u8, Const>, bool) {
+        let filename: *const u8 = view_read!(self, load_filename);
+        let mut filename_len: usize = view_read!(self, load_filename_len);
+        let null_terminated = filename_len == usize::MAX;
+        // SAFETY: `set_load_filename`'s contract.
+        unsafe {
+            if null_terminated {
+                filename_len = crate::native::error::strlen(filename);
+            }
+            (
+                Run::from_const_raw_parts(filename, filename_len),
+                null_terminated,
+            )
+        }
     }
 
+    /// # Safety
+    /// `filename` must address `filename_len` readable bytes, or be NUL-terminated
+    /// if `filename_len` is `SIZE_MAX`, and stay live and unwritten for the load.
     #[inline(always)]
-    pub(crate) fn set_load_filename_len(&self, load_filename_len: usize) {
-        view_write!(self, load_filename_len, load_filename_len)
-    }
-
-    // `load_filename` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn load_filename(&self) -> *const u8 {
-        view_read!(self, load_filename)
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_load_filename(&self, load_filename: *const u8) {
-        view_write!(self, load_filename, load_filename)
+    pub(crate) unsafe fn set_load_filename(&self, filename: *const u8, filename_len: usize) {
+        view_write!(self, load_filename, filename);
+        view_write!(self, load_filename_len, filename_len)
     }
 
     // `deferred_load` — scalar value accessor.
@@ -4287,13 +4296,6 @@ impl Context {
     #[inline(always)]
     pub(crate) fn data_begin(&self) -> *const u8 {
         view_read!(self, data_begin)
-    }
-
-    /// # Safety
-    /// The parser-window contract on [`Self::set_data`].
-    #[inline(always)]
-    pub(crate) unsafe fn set_data_begin(&self, data_begin: *const u8) {
-        view_write!(self, data_begin, data_begin)
     }
 
     // End-of-input flag. Scalar `bool` (only `0`/`1` ever stored): value getter
@@ -6747,9 +6749,7 @@ pub(crate) fn is_format(data: &[u8], format: FileFormat) -> bool {
     // C: `ufbx_string line, buf = { data, size };` — `line` is written by
     // `ufbxi_next_line` before any read.
     let mut line: String = String::null();
-    // SAFETY: `data` is borrowed for the whole call and `buf` does not outlive
-    // it.
-    let mut buf: String = unsafe { String::new_c(data.as_ptr(), size) };
+    let mut buf: String = String::from_run(Run::from_slice(data), size);
     let line = StringView::from_mut(&mut line);
     let buf = StringView::from_mut(&mut buf);
 
@@ -6855,12 +6855,7 @@ pub(crate) fn determine_format(uc: &Context) -> Result<(), Fail> {
     if format == FileFormat::Unknown && !uc.opts_view().no_format_from_extension() {
         let filename_view = uc.opts_view().filename_view();
         if filename_view.length() > 0 {
-            // C: `ufbx_string extension = uc->opts.filename;`
-            // SAFETY: option fixup has normalized the descriptor; the load
-            // options contract keeps its `length` bytes readable for the parse.
-            let filename = unsafe {
-                crate::prelude::slice_from_ptr(filename_view.data(), filename_view.length())
-            };
+            let filename = filename_view.run().bytes();
             let mut extension = filename;
             let mut i: usize = filename.len();
             while i > 0 {
@@ -7194,19 +7189,24 @@ pub(crate) fn load_strings(uc: &Context) -> Result<(), Fail> {
     // C: `ufbxi_for(const ufbx_string, str, ufbxi_strings, ufbxi_arraycount(ufbxi_strings))`
     for str_ in sp::STRINGS.0.iter() {
         #[cfg(feature = "regression")]
-        // SAFETY: `STRINGS` holds NUL-terminated static literals paired with
-        // their lengths, which is what `strlen`/`str_less` read.
-        unsafe {
-            ufbx_assert!(crate::native::error::strlen(str_.data) == str_.length);
-            ufbx_assert!(sp::str_less(reg_prev.as_bytes(), (*str_).as_bytes()));
+        {
+            let str_view = View::from_ref(str_);
+            ufbx_assert!(!str_view.bytes().contains(&b'\0'));
+            ufbx_assert!(sp::str_less(
+                View::from_ref(&reg_prev).bytes(),
+                str_view.bytes()
+            ));
             reg_prev = *str_;
         }
         ufbxi_check!(
             uc,
-            // SAFETY: `str_` describes a static literal, and `'static` outlives
-            // the pool, which is why the no-copy (`copy == false`) intern is
-            // sound here.
-            unsafe { sp::push_string_imp(uc.string_pool_view(), *str_, false, true) }.is_some(),
+            sp::push_string_imp(
+                uc.string_pool_view(),
+                Run::from_slice(View::from_ref(str_).bytes()),
+                false,
+                true
+            )
+            .is_some(),
             "ufbxi_push_string_imp(&uc->string_pool, str->data, str->length, NULL, false, true)"
         );
     }

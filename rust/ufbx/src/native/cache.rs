@@ -82,41 +82,13 @@ pub(crate) struct GeometryCacheImp {
 const _: () =
     assert!(core::mem::offset_of!(GeometryCacheImp, cache) == core::mem::size_of::<Refcount>());
 
-// SAFETY: `#[repr(C)]` with `refcount` leading, `CACHE_IMP_MAGIC` is the magic
-// `ufbxi_get_imp(ufbxi_geometry_cache_imp, ...)` users check, `Payload` is the
-// public struct at the pinned offset, and `header_parts` projects the two
-// named fields of the passed `imp`. The extra `owned_by_scene` / `string_buf`
-// fields trail the shared header and are stamped by the call site.
 #[cfg(feature = "geometry-cache")]
-unsafe impl crate::native::parse::ImpRecover for GeometryCacheImp {
-    type Payload = crate::generated::GeometryCache;
-    const MAGIC: u32 = CACHE_IMP_MAGIC;
-
-    #[inline(always)]
-    unsafe fn header_parts(imp: *mut Self) -> (*mut Refcount, *mut u32) {
-        // SAFETY: the caller vouches `imp` addresses a live `GeometryCacheImp`,
-        // so these field projections stay inside that allocation.
-        unsafe { (&raw mut (*imp).refcount, &raw mut (*imp).magic) }
-    }
-}
-
-// SAFETY: `parts` projects the three named fields of the passed `imp` (layout
-// pinned by the `offset_of` assert above).
-#[cfg(feature = "geometry-cache")]
-unsafe impl crate::native::parse::ImpHeader for GeometryCacheImp {
-    #[inline(always)]
-    unsafe fn parts(imp: *mut Self) -> (*mut Refcount, *mut Self::Payload, *mut u32) {
-        // SAFETY: the caller vouches `imp` addresses a live `GeometryCacheImp`,
-        // so these field projections stay inside that allocation.
-        unsafe {
-            (
-                &raw mut (*imp).refcount,
-                &raw mut (*imp).cache,
-                &raw mut (*imp).magic,
-            )
-        }
-    }
-}
+crate::native::parse::imp_header!(
+    GeometryCacheImp,
+    crate::generated::GeometryCache,
+    CACHE_IMP_MAGIC,
+    cache
+);
 
 // ufbx.c:24044-24053 `ufbxi_cache_tmp_channel`
 #[cfg(feature = "geometry-cache")]
@@ -194,6 +166,34 @@ impl<M: crate::native::view::Mode> crate::native::view::View<CacheFrame, M> {
     #[inline(always)]
     pub(crate) fn file_format(&self) -> CacheFileFormat {
         view_read_shared!(self, file_format)
+    }
+    #[inline(always)]
+    pub(crate) fn filename(&self) -> String {
+        view_read_shared!(self, filename)
+    }
+    #[inline(always)]
+    pub(crate) fn mirror_axis(&self) -> MirrorAxis {
+        view_read_shared!(self, mirror_axis)
+    }
+    #[inline(always)]
+    pub(crate) fn scale_factor(&self) -> Real {
+        view_read_shared!(self, scale_factor)
+    }
+    #[inline(always)]
+    pub(crate) fn data_format(&self) -> crate::generated::CacheDataFormat {
+        view_read_shared!(self, data_format)
+    }
+    #[inline(always)]
+    pub(crate) fn data_encoding(&self) -> crate::generated::CacheDataEncoding {
+        view_read_shared!(self, data_encoding)
+    }
+    #[inline(always)]
+    pub(crate) fn data_offset(&self) -> u64 {
+        view_read_shared!(self, data_offset)
+    }
+    #[inline(always)]
+    pub(crate) fn data_count(&self) -> u32 {
+        view_read_shared!(self, data_count)
     }
 }
 
@@ -1336,23 +1336,18 @@ pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Re
 #[inline(never)]
 pub(crate) fn cache_load_xml(cc: &CacheContext) -> Result<(), Fail> {
     // C: `ufbxi_xml_load_opts opts = { 0 };`
-    let mut opts: XmlLoadOpts = crate::native::zeroed::zeroed();
-    opts.ator = cc.ator_tmp();
-    opts.read_fn = cc.stream_view().read_fn();
-    opts.read_user = cc.stream_view().user();
-    opts.prefix = cc.window().as_ptr();
-    opts.prefix_length = cc.window().len();
-    // SAFETY: `opts` is a valid local; the error out-pointer is cc's own
-    // error storage via its raw-ptr getter.
-    let doc: *mut XmlDocument = unsafe { load_xml(&raw mut opts, cc.error_mut_ptr()) };
-    ufbxi_check_err!(cc.error_view(), !doc.is_null(), "doc");
+    let opts = XmlLoadOpts {
+        ator: cc.ator_tmp_view(),
+        read_fn: cc.stream_view().read_fn(),
+        read_user: cc.stream_view().user(),
+        prefix: cc.window(),
+    };
+    let doc: Option<&XmlDocumentView> = load_xml(&opts, Some(cc.error_view()));
+    ufbxi_check_err!(cc.error_view(), doc.is_some(), "doc");
+    let doc = doc.unwrap();
 
-    // Bridge the raw `load_xml` result once; the view anchors the document for
-    // the `cache_load_xml_imp` call, then `free_xml` reclaims the raw pointer.
-    // SAFETY: `doc` is non-null and points to a valid `XmlDocument` stable until
-    // `free_xml`.
-    let xml_ok = cache_load_xml_imp(cc, unsafe { XmlDocumentView::from_ptr(doc) });
-    // SAFETY: `doc` is the non-null `load_xml` result, not used after this.
+    let xml_ok = cache_load_xml_imp(cc, doc);
+    // SAFETY: `doc` is not used after this.
     unsafe { free_xml(doc) };
     ufbxi_check_err!(cc.error_view(), xml_ok.is_ok(), "xml_ok");
 
@@ -1740,7 +1735,7 @@ pub(crate) fn cache_setup_channels(cc: &CacheContext) -> Result<(), Fail> {
 /// cache, result buffer, and string-pool buffer into the returned imp, so that
 /// state must not be consumed again. `filename` must not alias scratch storage
 /// that the load may grow, reuse, or free.
-unsafe fn cache_load_imp(
+fn cache_load_imp(
     cc: &CacheContext,
     filename: &[u8],
 ) -> Result<crate::native::parse::FinishedImp<GeometryCacheImp>, Fail> {
@@ -1839,12 +1834,8 @@ unsafe fn cache_load_imp(
 /// Success consumes its result ownership; standalone teardown consumes its
 /// allocators. A scene-owned failed attempt may be retried as below. `filename`
 /// must not alias scratch storage that the load may grow, reuse, or free.
-unsafe fn cache_load(cc: &CacheContext, filename: &[u8]) -> *mut GeometryCache {
-    // On success the `FinishedImp` carries the finished imp through the shared
-    // teardown to the return below.
-    // SAFETY: the caller provides the active, unconsumed load phase forwarded
-    // to `cache_load_imp`; this function performs its matching teardown.
-    let result = unsafe { cache_load_imp(cc, filename) };
+fn cache_load(cc: &CacheContext, filename: &[u8]) -> *mut GeometryCache {
+    let result = cache_load_imp(cc, filename);
 
     buf_free(cc.tmp_view());
     buf_free(cc.tmp_stack_view());
@@ -1852,10 +1843,7 @@ unsafe fn cache_load(cc: &CacheContext, filename: &[u8]) -> *mut GeometryCache {
     cc.tmp_arr().free(cc.ator_tmp_view());
     if !cc.owned_by_scene() {
         string_pool_temp_free(cc.string_pool_view());
-        // SAFETY: `cc.ator_tmp()` is that same live temp allocator, owned by
-        // `cc` alone here and unmoved for the duration of the call; this is its
-        // single, final teardown.
-        unsafe { free_ator(cc.ator_tmp_view()) };
+        free_ator(cc.ator_tmp_view());
     }
 
     if let Ok(finished_imp) = result {
@@ -1869,9 +1857,7 @@ unsafe fn cache_load(cc: &CacheContext, filename: &[u8]) -> *mut GeometryCache {
             // result allocator.
             buf_free(cc.result_view());
             buf_free(cc.string_pool_view().buf_view());
-            // SAFETY: `cc.ator_result_view()` is `cc`'s own result allocator,
-            // freed exactly once here.
-            unsafe { free_ator(cc.ator_result_view()) };
+            free_ator(cc.ator_result_view());
         }
         core::ptr::null_mut()
     }
@@ -1880,19 +1866,13 @@ unsafe fn cache_load(cc: &CacheContext, filename: &[u8]) -> *mut GeometryCache {
 // ufbx.c:24806-24843 `ufbxi_load_geometry_cache` (UFBXI_FEATURE_GEOMETRY_CACHE)
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
-pub(crate) unsafe fn load_geometry_cache(
+pub(crate) fn load_geometry_cache(
     filename: String,
-    user_opts: *const RawGeometryCacheOpts,
+    user_opts: Option<&View<RawGeometryCacheOpts, Const>>,
 ) -> Result<*mut GeometryCache, Error> {
     // C: `ufbx_geometry_cache_opts opts; // ufbxi_uninit`
-    let opts: RawGeometryCacheOpts = if !user_opts.is_null() {
-        // SAFETY: `user_opts` is non-null and the caller's contract is that it
-        // points at a readable, initialized options struct; the read copies it
-        // and leaves the caller's copy intact (the struct is plain data).
-        unsafe { core::ptr::read(user_opts) }
-    } else {
-        crate::native::zeroed::zeroed()
-    };
+    let opts: RawGeometryCacheOpts =
+        user_opts.map_or_else(crate::native::zeroed::zeroed, |opts| opts.copied());
 
     // C: `ufbxi_cache_context cc = { UFBX_ERROR_NONE };` / `ufbxi_allocator ator_tmp = { 0 };`
     let cc: CacheContext = crate::native::zeroed::zeroed();
@@ -1961,13 +1941,8 @@ pub(crate) unsafe fn load_geometry_cache(
         30.0
     });
 
-    // SAFETY: `filename` came from the raw API boundary and addresses its
-    // declared readable run for the duration of this call; `cc` is fully
-    // initialized above and has not yet been consumed.
-    let cache: *mut GeometryCache = unsafe {
-        let filename = slice_from_ptr(filename.data, filename.length);
-        cache_load(&cc, filename)
-    };
+    let cache: *mut GeometryCache =
+        cache_load(&cc, View::<String, Const>::from_ref(&filename).bytes());
     if !cache.is_null() {
         // (The success-path `clear_error` of the caller's slot lives in the
         // boundary shim.)
@@ -2000,25 +1975,12 @@ pub(crate) struct GeometryCacheImp {
     pub owned_by_scene: bool,
 }
 
-// SAFETY: `#[repr(C)]` with `refcount` leading, `CACHE_IMP_MAGIC` is the magic
-// `ufbxi_get_imp(ufbxi_geometry_cache_imp, ...)` users check, and
-// `header_parts` projects the two named fields of the passed `imp`. This arm
-// has NO payload field (this build never creates a cache), but
-// `ufbx_free_geometry_cache`/`ufbx_retain_geometry_cache` still compile their
-// recovery against it, exactly like the C `#else` struct — recovery-only, no
-// `ImpHeader`.
 #[cfg(not(feature = "geometry-cache"))]
-unsafe impl crate::native::parse::ImpRecover for GeometryCacheImp {
-    type Payload = crate::generated::GeometryCache;
-    const MAGIC: u32 = crate::native::allocator::CACHE_IMP_MAGIC;
-
-    #[inline(always)]
-    unsafe fn header_parts(imp: *mut Self) -> (*mut Refcount, *mut u32) {
-        // SAFETY: the caller vouches `imp` addresses a live `GeometryCacheImp`,
-        // so these field projections stay inside that allocation.
-        unsafe { (&raw mut (*imp).refcount, &raw mut (*imp).magic) }
-    }
-}
+crate::native::parse::imp_header!(
+    GeometryCacheImp,
+    crate::generated::GeometryCache,
+    crate::native::allocator::CACHE_IMP_MAGIC
+);
 
 // ufbx.c:24859-24867 `ufbxi_load_geometry_cache` (`#else` branch — feature
 // disabled). C parity, NOT a stub: a build without `feature =
@@ -2026,9 +1988,9 @@ unsafe impl crate::native::parse::ImpRecover for GeometryCacheImp {
 // build with `UFBX_MINIMAL`.
 #[cfg(not(feature = "geometry-cache"))]
 #[inline(never)]
-pub(crate) unsafe fn load_geometry_cache(
+pub(crate) fn load_geometry_cache(
     filename: String,
-    user_opts: *const RawGeometryCacheOpts,
+    user_opts: Option<&View<RawGeometryCacheOpts, Const>>,
 ) -> Result<*mut GeometryCache, Error> {
     // C: `filename`/`user_opts` are unreferenced in the `#else` arm.
     let _ = (filename, user_opts);
@@ -2218,15 +2180,11 @@ pub(crate) fn load_external_cache(uc: &Context, file: &ExternalFileView) -> Resu
     cc.opts_view()
         .set_scale_factor(uc.scene_view().metadata_view().geometry_scale());
 
-    // SAFETY: `cc` is in its first scene-owned cache-load phase. Its borrowed
-    // allocators and buffers remain live in `uc` for the duration of the call.
-    let mut cache: *mut GeometryCache = unsafe { cache_load(&cc, file.filename_view().bytes()) };
+    let mut cache: *mut GeometryCache = cache_load(&cc, file.filename_view().bytes());
     if cache.is_null() {
         if cc.error_view().type_() == ErrorType::FileNotFound {
             cc.error_view().set_zero();
-            // SAFETY: a scene-owned failed attempt leaves the borrowed
-            // allocators active for this retry; the error was cleared above.
-            cache = unsafe { cache_load(&cc, file.absolute_filename_view().bytes()) };
+            cache = cache_load(&cc, file.absolute_filename_view().bytes());
         }
     }
 

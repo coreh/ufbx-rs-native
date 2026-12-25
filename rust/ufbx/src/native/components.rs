@@ -57,6 +57,30 @@ impl<T: Reals, M: Mode> View<T, M> {
     }
 }
 
+#[cfg(feature = "subdivision")]
+impl<'a, M: Mode> Run<'a, u8, M> {
+    /// C: `(T*)ptr` for bytes that hold one `T`; its size and alignment are checked.
+    #[inline(always)]
+    pub(crate) fn cast_reals<T: Reals>(self) -> &'a View<T, M> {
+        assert!(self.len() == size_of::<T>() && self.as_ptr().cast::<T>().is_aligned());
+        // SAFETY: the run covers one aligned `T` (checked above), which any bytes are
+        // valid for (`Reals`).
+        let one: Run<'a, T, M> = unsafe { Run::mint(self.as_ptr() as *mut T, 1) };
+        one.at(0)
+    }
+}
+
+#[cfg(feature = "geometry-cache")]
+impl<'a, T: Reals, M: Mode> Run<'a, T, M> {
+    /// C: `(ufbx_real*)data`, `N` reals per element.
+    #[inline(always)]
+    pub(crate) fn reals(self) -> Run<'a, Real, M> {
+        // SAFETY: each element is `N` contiguous `Real`s (`Reals`), so the run
+        // covers exactly this run's own bytes.
+        unsafe { Run::mint(self.as_ptr() as *mut Real, self.len() * T::N) }
+    }
+}
+
 impl<T: Reals, M: Mode> View<T, M> {
     /// C: `(ufbx_vec3*)p`, the three leading components.
     #[inline(always)]

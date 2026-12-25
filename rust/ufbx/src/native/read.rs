@@ -1536,19 +1536,13 @@ pub(crate) fn setup_geometry_transform_helper(
         // C: `uint64_t geo_fbx_id;` — written by `ufbxi_push_synthetic_element`
         // before any read; zero-initialized here (no upstream `ufbxi_uninit` marker).
         let mut geo_fbx_id: u64 = 0;
-        // SAFETY: `geo_fbx_id` is an unaliased local the callee writes, the
-        // helper name is uc's own NUL-terminated option string, and `UfbxNode`
-        // is the element struct for `ElementType::Node`.
         let geo_node: Option<&View<UfbxNode>> = push_synthetic_element::<UfbxNode>(
             uc,
             ScalarView::from_mut(&mut geo_fbx_id),
             None,
-            // SAFETY: `ufbxi_load_imp()` interned the option before parsing.
-            unsafe {
-                uc.opts_view()
-                    .geometry_transform_helper_name_view()
-                    .interned()
-            },
+            uc.opts_view()
+                .geometry_transform_helper_name_view()
+                .string(),
         );
         ufbxi_check!(uc, geo_node.is_some(), "geo_node");
         let geo_node: &View<UfbxNode> = geo_node.unwrap();
@@ -1661,15 +1655,11 @@ pub(crate) fn setup_scale_helper(
     // C: `uint64_t scale_fbx_id;` — written by `ufbxi_push_synthetic_element`
     // before any read; zero-initialized here (no upstream `ufbxi_uninit` marker).
     let mut scale_fbx_id: u64 = 0;
-    // SAFETY: `scale_fbx_id` is an unaliased local the callee writes, the
-    // helper name is uc's own NUL-terminated option string, and `UfbxNode` is
-    // the element struct for `ElementType::Node`.
     let scale_node: Option<&View<UfbxNode>> = push_synthetic_element::<UfbxNode>(
         uc,
         ScalarView::from_mut(&mut scale_fbx_id),
         None,
-        // SAFETY: `ufbxi_load_imp()` interned the option before parsing.
-        unsafe { uc.opts_view().scale_helper_name_view().interned() },
+        uc.opts_view().scale_helper_name_view().string(),
     );
     ufbxi_check!(uc, scale_node.is_some(), "scale_node");
     let scale_node: &View<UfbxNode> = scale_node.unwrap();
@@ -8811,15 +8801,10 @@ pub(crate) fn init_file_paths(uc: &Context) -> Result<(), Fail> {
     let filename = uc.opts_view().filename_view();
     let raw_filename = uc.opts_view().raw_filename_view();
 
-    // SAFETY: the caller's option strings stay readable while the scene loads, and
-    // the copies are replaced with pooled strings below.
-    let (filename, raw_filename, raw_filename_str) = unsafe {
-        (
-            String::new_c(filename.data(), filename.length()),
-            Blob::new_c(raw_filename.data(), raw_filename.size()),
-            String::new_c(raw_filename.data(), raw_filename.size()),
-        )
-    };
+    // The copies are replaced with pooled strings below.
+    let filename: String = filename.string();
+    let raw_filename_str: String = String::from_run(raw_filename.run(), raw_filename.size());
+    let raw_filename: Blob = Blob::from_string(raw_filename_str);
     let metadata = uc.scene_view().metadata_view();
     if filename.length > 0 {
         metadata.set_filename(filename);

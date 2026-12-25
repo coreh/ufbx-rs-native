@@ -201,6 +201,13 @@ impl AllocatorView {
     fn callbacks(&self) -> RawAllocator {
         view_read!(self, ator).allocator
     }
+    /// The callbacks, moved out: the allocator is left with the default ones.
+    fn take_callbacks(&self) -> RawAllocator {
+        let mut opts = view_read!(self, ator);
+        let callbacks = core::mem::replace(&mut opts.allocator, crate::native::zeroed::zeroed());
+        view_write!(self, ator, opts);
+        callbacks
+    }
     /// C: `ator->name` as a `%s` argument.
     fn name_arg(&self) -> crate::native::printf::PrintArg<'static> {
         // SAFETY: `ufbxi_init_ator` stores a `'static` NUL-terminated string.
@@ -564,25 +571,15 @@ pub(crate) unsafe fn grow_array_size(
 
 // ufbx.c:3794-3803 `ufbxi_free_ator`
 //
-// The `&AllocatorView` param discharges liveness and provenance, but the view
-// is a freely copied, interior-mutable handle mintable from safe accessors
-// (`uc.ator_tmp_view()`, …), so it cannot carry the remaining obligation: that
-// this is the allocator's FINAL teardown. The body invokes the user's
-// `free_allocator_fn` (ufbx.c:3801), which ufbx contracts to call exactly once
-// per allocator — a second call is a user-side double free. That obligation
-// stays declared on the signature, as on the sibling teardowns `buf_free`,
-// `map_free` and `string_pool_temp_free`.
-//
-// # Safety
-//
-// The caller must own this allocator's teardown: no live blocks remain (C
-// asserts `current_size == 0`), this is the last use of the allocator and of
-// any view handle to it, and `free_ator` is called at most once for it.
+// The user's `free_allocator_fn` (ufbx.c:3801) must run once per allocator, and
+// nothing may use the callbacks after it. C leaves both to the caller. Here the
+// callbacks are taken out of the allocator first, so a repeated teardown does
+// nothing; the assert covers blocks that are still live.
 #[inline(never)]
-pub(crate) unsafe fn free_ator(ator: &AllocatorView) {
+pub(crate) fn free_ator(ator: &AllocatorView) {
     ufbx_assert!(ator.current_size() == 0);
 
-    let cb = ator.callbacks();
+    let cb = ator.take_callbacks();
     if let Some(free_fn) = cb.free_allocator_fn {
         // SAFETY: `free_allocator_fn` is invoked with the `user` pointer stored
         // beside it in the same `ufbx_allocator` — the callback pairing contract.
