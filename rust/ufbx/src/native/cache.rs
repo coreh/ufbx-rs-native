@@ -1408,11 +1408,6 @@ pub(crate) fn cache_sort_tmp_channels(
     cc: &CacheContext,
     channels: Run<'_, CacheTmpChannel>,
 ) -> Result<(), Fail> {
-    // SAFETY: the growth targets are `cc`'s own `tmp_arr` pointer/size pair,
-    // grown through `cc`'s own temp allocator, minted from its live `ator_tmp`
-    // slot — the pairing `grow_array` requires. The verbatim C condition text
-    // is supplied, so wrapping the condition does not perturb the recorded
-    // error string.
     ufbxi_check_err!(
         cc.error_view(),
         cc.grow_tmp_arr(channels.len().wrapping_mul(size_of::<CacheTmpChannel>())),
@@ -1903,11 +1898,6 @@ pub(crate) fn cache_sort_frames(
     cc: &CacheContext,
     frames: Run<'_, CacheFrame>,
 ) -> Result<(), Fail> {
-    // SAFETY: the growth targets are `cc`'s own `tmp_arr` pointer/size pair,
-    // grown through `cc`'s own temp allocator, minted from its live `ator_tmp`
-    // slot — the pairing `grow_array` requires. The verbatim C condition text
-    // is supplied, so wrapping the condition does not perturb the recorded
-    // error string.
     ufbxi_check_err!(
         cc.error_view(),
         cc.grow_tmp_arr(frames.len().wrapping_mul(size_of::<CacheFrame>())),

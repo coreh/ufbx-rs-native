@@ -210,15 +210,23 @@ impl<T> View<T, Mut> {
 }
 
 impl<T, M: Mode> View<T, M> {
-    /// Copy the whole element out, like C's `T x = *ptr;`.
+    /// Copy the whole element out, like C's `T x = *ptr;`. For a non-`Copy` type
+    /// this is the bitwise duplicate the leaf accessors make.
     #[inline(always)]
-    pub(crate) fn copied(&self) -> T
-    where
-        T: Copy,
-    {
+    pub(crate) fn copied(&self) -> T {
         // SAFETY: the mint vouches for a live element whose fields are
-        // initialized before they are read.
-        unsafe { *(self as *const Self as *const T) }
+        // initialized before they are read; `read_no_drop` rejects drop glue.
+        unsafe { read_no_drop(self as *const Self as *const T) }
+    }
+}
+
+impl<T: crate::native::zeroed::Zeroable> View<T, Mut> {
+    /// C: `memset(ptr, 0, sizeof(T))`
+    #[inline(always)]
+    pub(crate) fn set_zero(&self) {
+        // SAFETY: the view covers one live, writable `T`, for which all-zero is
+        // a valid value.
+        unsafe { core::ptr::write_bytes(self.get(), 0, 1) };
     }
 }
 

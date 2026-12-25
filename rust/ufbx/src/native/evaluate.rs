@@ -100,7 +100,7 @@ use crate::native::platform::{
     add_ptr, f64_to_i64, math, ufbx_assert, ufbxi_dev_assert, unstable_sort_run, PATH_SEPARATOR,
 };
 #[cfg(feature = "baking")]
-use crate::native::platform::{macro_stable_sort, ufbxi_unreachable};
+use crate::native::platform::{macro_stable_sort_run, ufbxi_unreachable};
 #[cfg(feature = "scene-eval")]
 use crate::native::read::opt_ref;
 use crate::native::read::{
@@ -1024,9 +1024,6 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
     // Evaluate skinning if requested
     if uc.opts_view().evaluate_skinning() {
         // C: `ufbx_geometry_cache_data_opts cache_opts = { 0 };`
-        // SAFETY: `ufbx_geometry_cache_data_opts` is C plain data — POD fields
-        // plus nullable callback/user pointers — so all-zero is a valid
-        // inhabitant.
         let mut cache_opts: RawGeometryCacheDataOpts = crate::native::zeroed::zeroed();
         // SAFETY: the source is `uc`'s own `opts.open_file_cb` field, live and
         // initialized for the `&Context` borrow; `ufbx_open_file_cb` is `Copy`,
@@ -4184,9 +4181,6 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     // Evaluate skinning if requested
     if ec.opts_view().evaluate_skinning() {
         // C: `ufbx_geometry_cache_data_opts cache_opts = { 0 };`
-        // SAFETY: `ufbx_geometry_cache_data_opts` is a plain options struct of
-        // scalars, enums with a zero discriminant and nullable callback pointers,
-        // for which an all-zero bit pattern is a valid value.
         let mut cache_opts: RawGeometryCacheDataOpts = crate::native::zeroed::zeroed();
         // C: `cache_opts.open_file_cb = ec->opts.open_file_cb;` (struct assignment)
         // SAFETY: the source is the `open_file_cb` field of `ec`'s own live
@@ -5537,6 +5531,15 @@ impl BakeContext {
         view_raw_mut!(self, tmp_arr)
     }
 
+    /// `tmp_arr` with its capacity, as scratch for the sorts.
+    #[inline(always)]
+    pub(crate) fn tmp_arr_run(&self) -> Run<'_, u8> {
+        // SAFETY: `grow_tmp_arr` keeps `tmp_arr` pointing at `tmp_arr_size`
+        // writable bytes, starting from `(null, 0)`. It is only regrown between
+        // uses of the scratch.
+        unsafe { Run::from_raw_parts(self.tmp_arr(), self.tmp_arr_size()) }
+    }
+
     /// C: `ufbxi_grow_array(ator, &tmp_arr, &tmp_arr_size, n)` on this context's own slots.
     #[inline(always)]
     #[must_use]
@@ -6000,19 +6003,9 @@ pub(crate) fn sort_bake_times(bc: &BakeContext, times: Run<'_, BakeTime>) -> Res
         bc.grow_tmp_arr(times.len().wrapping_mul(size_of::<BakeTime>())),
         "ufbxi_grow_array_size((&bc->ator_tmp), sizeof(**(&bc->tmp_arr)), (&bc->tmp_arr), (&bc->tmp_arr_size), (count * sizeof(ufbxi_bake_time)))"
     );
-    // SAFETY: `times` carries the live writable input run, and the grow above
-    // sized `bc.tmp_arr()` to hold the same number as the disjoint scratch run
-    // `macro_stable_sort` needs. The comparator is handed pointers to two live
-    // elements of that run or its scratch, so its derefs are in bounds.
-    unsafe {
-        macro_stable_sort::<BakeTime>(
-            32,
-            times.as_mut_ptr(),
-            bc.tmp_arr() as *mut BakeTime,
-            times.len(),
-            |a, b| cmp_bake_time(*a, *b) < 0,
-        )
-    };
+    macro_stable_sort_run(32, times, bc.tmp_arr_run(), |a, b| {
+        cmp_bake_time(a.copied(), b.copied()) < 0
+    });
     Ok(())
 }
 

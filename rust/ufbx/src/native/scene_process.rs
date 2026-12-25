@@ -186,6 +186,7 @@
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
 use crate::native::view::view_project_mut;
+use crate::native::zeroed::enum_from_raw;
 use core::ffi::c_void;
 use core::mem::{size_of, MaybeUninit};
 use core::ptr;
@@ -238,10 +239,10 @@ use crate::native::parse::{
 #[cfg(feature = "regression")]
 use crate::native::parse::{is_quat_equal, is_vec3_equal};
 use crate::native::platform::{
-    add_ptr, f64_to_i64, macro_lower_bound_eq, macro_stable_sort, macro_stable_sort_ptr_views,
-    macro_stable_sort_views, math, max32, max_sz, min32, min_sz, pack_version, stable_sort_run,
-    to_size, ufbx_assert, ufbxi_dev_assert, ufbxi_ignore, ufbxi_regression_assert,
-    ufbxi_string_literal, ufbxi_unreachable, unstable_sort_run, NO_INDEX,
+    add_ptr, f64_to_i64, macro_lower_bound_eq, macro_stable_sort_ptr_views, macro_stable_sort_run,
+    math, max32, max_sz, min32, min_sz, pack_version, stable_sort_run, to_size, ufbx_assert,
+    ufbxi_dev_assert, ufbxi_ignore, ufbxi_regression_assert, ufbxi_string_literal,
+    ufbxi_unreachable, unstable_sort_run, NO_INDEX,
 };
 use crate::native::read::{
     deduplicate_properties, find_fbx_id, fix_index, init_synthetic_vec3_prop, mesh_part_add_face,
@@ -1408,19 +1409,7 @@ pub(crate) fn sort_name_elements(
         uc.grow_tmp_arr(name_elems.len().wrapping_mul(size_of::<NameElement>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_name_element)))"
     );
-    // SAFETY: `name_elems` carries an initialized `NameElement` run and
-    // `tmp_arr` was just grown to its byte size, so the two disjoint runs
-    // `macro_stable_sort` needs are in place; it hands the comparator pointers
-    // to live elements of those runs.
-    unsafe {
-        macro_stable_sort_views::<NameElement>(
-            32,
-            name_elems.as_mut_ptr(),
-            uc.tmp_arr() as *mut NameElement,
-            name_elems.len(),
-            cmp_name_element_less,
-        )
-    };
+    macro_stable_sort_run(32, name_elems, uc.tmp_arr_run(), cmp_name_element_less);
     Ok(())
 }
 
@@ -1518,19 +1507,12 @@ pub(crate) fn sort_tmp_material_textures(
                     .wrapping_mul(size_of::<TmpMaterialTexture>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_tmp_material_texture)))"
     );
-    // SAFETY: `mat_texs` carries an initialized `TmpMaterialTexture` run and
-    // `tmp_arr` was just grown to its byte size, so the two disjoint runs
-    // `macro_stable_sort` needs are in place; it hands the comparator pointers
-    // to live elements of those runs.
-    unsafe {
-        macro_stable_sort_views::<TmpMaterialTexture>(
-            32,
-            mat_texs.as_mut_ptr(),
-            uc.tmp_arr() as *mut TmpMaterialTexture,
-            mat_texs.len(),
-            cmp_tmp_material_texture_less,
-        )
-    };
+    macro_stable_sort_run(
+        32,
+        mat_texs,
+        uc.tmp_arr_run(),
+        cmp_tmp_material_texture_less,
+    );
     Ok(())
 }
 
@@ -1592,19 +1574,9 @@ pub(crate) fn sort_connections(
                     .wrapping_mul(size_of::<Connection>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_connection)))"
     );
-    // SAFETY: `connections` carries the initialized `Connection` run and
-    // `tmp_arr` was just grown to its byte size, so the two disjoint runs
-    // `macro_stable_sort` needs are in place; it hands the comparator pointers to
-    // live elements of those runs, and `index` is asserted to be 0 or 1 above.
-    unsafe {
-        macro_stable_sort_views::<Connection>(
-            32,
-            connections.as_mut_ptr(),
-            uc.tmp_arr() as *mut Connection,
-            connections.len(),
-            |a, b| cmp_connection_less(a, b, index),
-        )
-    };
+    macro_stable_sort_run(32, connections, uc.tmp_arr_run(), |a, b| {
+        cmp_connection_less(a, b, index)
+    });
     Ok(())
 }
 
@@ -3109,17 +3081,12 @@ pub(crate) fn fetch_texture_layers(
             // C: `(ufbx_blend_mode)ufbxi_find_enum(...)` — `ufbxi_find_enum`
             // clamps the result to `[0, UFBX_BLEND_OVERLAY]`, every value of
             // which is a valid `ufbx_blend_mode`.
-            // SAFETY: the clamp bounds passed here are `BlendMode::Replace` and
-            // `BlendMode::Overlay`, so the result is one of the contiguous
-            // `ufbx_blend_mode` discriminants.
-            layer.blend_mode = unsafe {
-                core::mem::transmute::<u32, BlendMode>(find_enum(
-                    texture_view.props_view(),
-                    &sp::BlendMode,
-                    BlendMode::Replace as i64,
-                    BlendMode::Overlay as i64,
-                ) as u32)
-            };
+            layer.blend_mode = enum_from_raw::<BlendMode>(find_enum(
+                texture_view.props_view(),
+                &sp::BlendMode,
+                BlendMode::Replace as i64,
+                BlendMode::Overlay as i64,
+            ));
             ufbxi_check!(
                 uc,
                 !uc.tmp_stack_view().push_copy_ref(&layer).is_null(),
@@ -3227,19 +3194,7 @@ pub(crate) fn sort_anim_props(uc: &Context, aprops: Run<'_, AnimProp>) -> Result
         uc.grow_tmp_arr(aprops.len().wrapping_mul(size_of::<AnimProp>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_anim_prop)))"
     );
-    // SAFETY: `aprops` carries an initialized `AnimProp` run and `tmp_arr` was
-    // just grown to its byte size, so the two disjoint runs
-    // `macro_stable_sort` needs are in place; it hands the comparator pointers
-    // to live elements of those runs.
-    unsafe {
-        macro_stable_sort_views::<AnimProp>(
-            32,
-            aprops.as_mut_ptr(),
-            uc.tmp_arr() as *mut AnimProp,
-            aprops.len(),
-            cmp_anim_prop_less,
-        )
-    };
+    macro_stable_sort_run(32, aprops, uc.tmp_arr_run(), cmp_anim_prop_less);
     Ok(())
 }
 
@@ -3347,20 +3302,11 @@ pub(crate) unsafe fn sort_skin_weights(
     for i in 0..skin.vertices_view().count() {
         // C: `ufbx_skin_vertex v = skin->vertices.data[i];`
         let v: &View<SkinVertex> = skin.vertices_view().at(i);
-        // SAFETY: by the fn contract the half-open range
-        // `weight_begin .. weight_begin + num_weights` lies inside the deformer's
-        // `weights` array, so the run sorted here is in bounds; `num_weights` is at
-        // most `max_weights_per_vertex`, the count `tmp_arr` was just grown for, so
-        // the scratch run is large enough and disjoint from `weights`.
-        unsafe {
-            macro_stable_sort::<SkinWeight>(
-                32,
-                (skin.weights_view().data() as *mut SkinWeight).add(v.weight_begin() as usize),
-                uc.tmp_arr() as *mut SkinWeight,
-                v.num_weights() as usize,
-                |a, b| (*a).weight > (*b).weight,
-            )
-        };
+        let weights = Run::from_list(skin.weights_view())
+            .subrun(v.weight_begin() as usize, v.num_weights() as usize);
+        macro_stable_sort_run(32, weights, uc.tmp_arr_run(), |a, b| {
+            a.weight() > b.weight()
+        });
     }
 
     Ok(())
@@ -5305,10 +5251,7 @@ pub(crate) unsafe fn generate_normals(
     // C: `mesh->skinned_normal = mesh->vertex_normal;` — struct assignment
     // (memcpy); `VertexVec3` is not `Copy` in the generated bindings, so the
     // copy is spelled as a byte-identical `copy_nonoverlapping`.
-    // SAFETY: both projections address the viewed mesh's own distinct
-    // `vertex_normal` / `skinned_normal` fields; `vertex_normal` is initialized
-    // (zeroed at element push, its list/exists fields rewritten just above).
-    unsafe { ptr::copy_nonoverlapping(mesh.vertex_normal_ptr(), mesh.skinned_normal_raw(), 1) };
+    mesh.set_skinned_normal(mesh.vertex_normal().copied());
 
     // SAFETY: `tmp_stack` is `uc`'s own live buffer and the `num_indices`
     // `TopoEdge`s pushed above are still its topmost entries.
@@ -5619,9 +5562,7 @@ pub(crate) fn finalize_shader_texture<'a>(
     ufbxi_check!(uc, shader.is_some(), "shader");
     let shader = shader.unwrap();
 
-    // SAFETY: `type_` passed the range check above, so the transmute is of a
-    // valid `ufbx_shader_texture_type` discriminant.
-    shader.set_type(unsafe { core::mem::transmute::<u32, ShaderTextureType>(type_) });
+    shader.set_type(enum_from_raw::<ShaderTextureType>(type_ as i64));
 
     // C: `static const char *const name_props[] = { "3dsMax|params|OSLShaderName" };`
     static NAME_PROPS: [&[u8]; 1] = [b"3dsMax|params|OSLShaderName"];
@@ -6661,14 +6602,9 @@ pub(crate) fn flip_winding(uc: &Context, mesh: &View<Mesh>) -> Result<(), Fail> 
         // `Vertex*` structs are not `Copy` in the generated bindings, so the
         // copy is spelled as a byte-identical `copy_nonoverlapping`.
         let set0 = mesh.uv_sets_view().at(0);
-        // SAFETY: each source is element `0`'s own header field, addressed
-        // through that element's view; each destination is the mesh's own header
-        // of the matching name, a distinct field of the same type.
-        unsafe {
-            ptr::copy_nonoverlapping(set0.vertex_uv_ptr(), mesh.vertex_uv_raw(), 1);
-            ptr::copy_nonoverlapping(set0.vertex_bitangent_ptr(), mesh.vertex_bitangent_raw(), 1);
-            ptr::copy_nonoverlapping(set0.vertex_tangent_ptr(), mesh.vertex_tangent_raw(), 1);
-        }
+        mesh.set_vertex_uv(set0.vertex_uv().copied());
+        mesh.set_vertex_bitangent(set0.vertex_bitangent().copied());
+        mesh.set_vertex_tangent(set0.vertex_tangent().copied());
     }
     if mesh.color_sets().count > 0 {
         // C: `ufbxi_for_list(ufbx_color_set, set, mesh->color_sets)`
@@ -6678,10 +6614,7 @@ pub(crate) fn flip_winding(uc: &Context, mesh: &View<Mesh>) -> Result<(), Fail> 
             unsafe { flip_attrib_winding(uc, mesh, set.vertex_color().indices_view(), false) }?;
         }
         let set0 = mesh.color_sets_view().at(0);
-        // SAFETY: the source is element `0`'s own `vertex_color` header,
-        // addressed through that element's view; the destination is the mesh's
-        // own `vertex_color` header, a distinct field of the same type.
-        unsafe { ptr::copy_nonoverlapping(set0.vertex_color_ptr(), mesh.vertex_color_raw(), 1) };
+        mesh.set_vertex_color(set0.vertex_color().copied());
     }
     // SAFETY: `skinned_position().indices_view()` views the mesh's own
     // `skinned_position` index list.
@@ -8780,14 +8713,9 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                 // headers; the `Vertex*` structs are not `Copy` in the
                 // generated bindings, so each initialized, no-Drop header is
                 // read by value and published through its whole-value setter.
-                // SAFETY: the three source pointers name the first UV set's
-                // live, initialized headers. The mesh destinations are
-                // distinct, and the sequential writes preserve C's order.
-                unsafe {
-                    mesh.set_vertex_uv(ptr::read(uv_set.vertex_uv_ptr()));
-                    mesh.set_vertex_bitangent(ptr::read(uv_set.vertex_bitangent_ptr()));
-                    mesh.set_vertex_tangent(ptr::read(uv_set.vertex_tangent_ptr()));
-                };
+                mesh.set_vertex_uv(uv_set.vertex_uv().copied());
+                mesh.set_vertex_bitangent(uv_set.vertex_bitangent().copied());
+                mesh.set_vertex_tangent(uv_set.vertex_tangent().copied());
             }
             if mesh.color_sets().count > 0 {
                 let color_set: &View<ColorSet> = mesh.color_sets_view().at(0);
@@ -9656,10 +9584,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                     if mode >= 0 && mode < BlendMode::Overlay as i32 {
                         // C: `(ufbx_blend_mode)mode` — the guard above pins
                         // `mode` into the enum's range.
-                        // SAFETY: the guard pins `mode` into the discriminants of
-                        // the `u32`-repr `BlendMode`.
-                        let mode: BlendMode =
-                            unsafe { core::mem::transmute::<u32, BlendMode>(mode as u32) };
+                        let mode: BlendMode = enum_from_raw::<BlendMode>(mode as i64);
                         texture.layers_view().at(i).set_blend_mode(mode);
                     }
                 }
@@ -10477,17 +10402,12 @@ pub(crate) fn update_node(node_view: &NodeView, overrides: &[TransformOverride])
     // C: `(ufbx_rotation_order)ufbxi_find_enum(...)` — `ufbxi_find_enum` clamps
     // the result to `[0, UFBX_ROTATION_ORDER_SPHERIC]`, every value of which is
     // a valid `ufbx_rotation_order`.
-    // SAFETY: `ufbxi_find_enum` clamps its result to the `[XYZ, SPHERIC]` range
-    // passed, every value of which is a valid `ufbx_rotation_order`
-    // discriminant, so the transmute produces an inhabited enum value.
-    let rotation_order: RotationOrder = unsafe {
-        core::mem::transmute::<u32, RotationOrder>(find_enum(
-            node_view.props_view(),
-            &sp::RotationOrder,
-            RotationOrder::Xyz as i64,
-            RotationOrder::Spheric as i64,
-        ) as u32)
-    };
+    let rotation_order: RotationOrder = enum_from_raw::<RotationOrder>(find_enum(
+        node_view.props_view(),
+        &sp::RotationOrder,
+        RotationOrder::Xyz as i64,
+        RotationOrder::Spheric as i64,
+    ));
     node_view.set_rotation_order(rotation_order);
     node_view.set_euler_rotation(find_vec3(
         node_view.props_view(),
@@ -10587,22 +10507,15 @@ pub(crate) fn update_node(node_view: &NodeView, overrides: &[TransformOverride])
     if let Some(parent) = node_view.parent() {
         let parent_view: &NodeView = parent.view();
         if node_view.inherit_mode() == InheritMode::Normal {
-            // SAFETY: both pointers project live initialized matrix fields and
-            // remain frozen until the value computation completes.
-            let node_to_world: Matrix = unsafe {
-                matrix_mul(
-                    View::<Matrix, Const>::from_ptr(parent_view.node_to_world_ptr()),
-                    View::<Matrix, Const>::from_ptr(node_view.node_to_parent_ptr()),
-                )
-            };
+            let node_to_world: Matrix = matrix_mul(
+                parent_view.node_to_world_view(),
+                node_view.node_to_parent_view(),
+            );
             node_view.set_node_to_world(node_to_world);
-            // SAFETY: as above; `unscaled_node_to_parent` is a live local.
-            let unscaled_node_to_world: Matrix = unsafe {
-                matrix_mul(
-                    View::<Matrix, Const>::from_ptr(parent_view.node_to_world_ptr()),
-                    View::<Matrix, Const>::from_ref(&unscaled_node_to_parent),
-                )
-            };
+            let unscaled_node_to_world: Matrix = matrix_mul(
+                parent_view.node_to_world_view(),
+                View::<Matrix, Const>::from_ref(&unscaled_node_to_parent),
+            );
             node_view.set_unscaled_node_to_world(unscaled_node_to_world);
         } else {
             let mut transform: Transform = node_view.local_transform();
@@ -10626,22 +10539,15 @@ pub(crate) fn update_node(node_view: &NodeView, overrides: &[TransformOverride])
                 unscaled_transform_to_matrix(View::<Transform, Const>::from_ref(&transform));
 
             node_view.set_inherit_scale(transform.scale);
-            // SAFETY: the parent pointer projects a live initialized matrix and
-            // remains frozen until the value computation completes.
-            let node_to_world: Matrix = unsafe {
-                matrix_mul(
-                    View::<Matrix, Const>::from_ptr(parent_view.unscaled_node_to_world_ptr()),
-                    View::<Matrix, Const>::from_ref(&node_to_unscaled_parent),
-                )
-            };
+            let node_to_world: Matrix = matrix_mul(
+                parent_view.unscaled_node_to_world_view(),
+                View::<Matrix, Const>::from_ref(&node_to_unscaled_parent),
+            );
             node_view.set_node_to_world(node_to_world);
-            // SAFETY: as above.
-            let unscaled_node_to_world: Matrix = unsafe {
-                matrix_mul(
-                    View::<Matrix, Const>::from_ptr(parent_view.unscaled_node_to_world_ptr()),
-                    View::<Matrix, Const>::from_ref(&unscaled_node_to_unscaled_parent),
-                )
-            };
+            let unscaled_node_to_world: Matrix = matrix_mul(
+                parent_view.unscaled_node_to_world_view(),
+                View::<Matrix, Const>::from_ref(&unscaled_node_to_unscaled_parent),
+            );
             node_view.set_unscaled_node_to_world(unscaled_node_to_world);
         }
     } else {
@@ -10652,14 +10558,10 @@ pub(crate) fn update_node(node_view: &NodeView, overrides: &[TransformOverride])
     if !is_transform_identity(node_view.geometry_transform_view()) {
         let geometry_to_node: Matrix = transform_to_matrix(node_view.geometry_transform_view());
         node_view.set_geometry_to_node(geometry_to_node);
-        // SAFETY: both pointers project live initialized matrix fields and
-        // remain frozen until the value computation completes.
-        let geometry_to_world: Matrix = unsafe {
-            matrix_mul(
-                View::<Matrix, Const>::from_ptr(node_view.node_to_world_ptr()),
-                View::<Matrix, Const>::from_ptr(node_view.geometry_to_node_ptr()),
-            )
-        };
+        let geometry_to_world: Matrix = matrix_mul(
+            node_view.node_to_world_view(),
+            node_view.geometry_to_node_view(),
+        );
         node_view.set_geometry_to_world(geometry_to_world);
         node_view.set_has_geometry_transform(true);
     } else {
@@ -10688,24 +10590,24 @@ pub(crate) fn update_light(light_view: &LightView) {
         (*light).color = find_vec3(light_view.props_view(), &sp::Color, 1.0, 1.0, 1.0);
         // C: `(ufbx_light_type)ufbxi_find_enum(...)` etc — `ufbxi_find_enum` clamps
         // each result to its enum's `[0, LAST]` range.
-        (*light).type_ = core::mem::transmute::<u32, LightType>(find_enum(
+        (*light).type_ = enum_from_raw::<LightType>(find_enum(
             light_view.props_view(),
             &sp::LightType,
             0,
             LightType::Volume as i64,
-        ) as u32);
-        (*light).decay = core::mem::transmute::<u32, LightDecay>(find_enum(
+        ));
+        (*light).decay = enum_from_raw::<LightDecay>(find_enum(
             light_view.props_view(),
             &sp::DecayType,
             LightDecay::None as i64,
             LightDecay::Cubic as i64,
-        ) as u32);
-        (*light).area_shape = core::mem::transmute::<u32, LightAreaShape>(find_enum(
+        ));
+        (*light).area_shape = enum_from_raw::<LightAreaShape>(find_enum(
             light_view.props_view(),
             &sp::AreaLightShape,
             0,
             LightAreaShape::Sphere as i64,
-        ) as u32);
+        ));
         (*light).inner_angle = find_real(light_view.props_view(), &sp::HotSpot, 0.0);
         (*light).inner_angle = find_real(
             light_view.props_view(),
@@ -10811,54 +10713,36 @@ pub(crate) fn update_camera<'a>(scene: &'a SceneView, camera_view: &'a CameraVie
     // C: `(ufbx_projection_mode)ufbxi_find_enum(...)` etc — `ufbxi_find_enum`
     // clamps each result to its enum's `[0, LAST]` range (same device as
     // `ufbxi_update_light` above).
-    // SAFETY: `ufbxi_find_enum` clamps its result to the `[0, ORTHOGRAPHIC]`
-    // range passed, every value of which is a valid `ufbx_projection_mode`.
-    camera_view.set_projection_mode(unsafe {
-        core::mem::transmute::<u32, ProjectionMode>(find_enum(
-            camera_view.props_view(),
-            &sp::CameraProjectionType,
-            0,
-            ProjectionMode::Orthographic as i64,
-        ) as u32)
-    });
-    // SAFETY: as above; the clamp range spans the whole `ufbx_aspect_mode` enum.
-    camera_view.set_aspect_mode(unsafe {
-        core::mem::transmute::<u32, AspectMode>(find_enum(
-            camera_view.props_view(),
-            &sp::AspectRatioMode,
-            0,
-            AspectMode::FixedHeight as i64,
-        ) as u32)
-    });
-    // SAFETY: as above; the clamp range spans the whole `ufbx_aperture_mode`
-    // enum.
-    camera_view.set_aperture_mode(unsafe {
-        core::mem::transmute::<u32, ApertureMode>(find_enum(
-            camera_view.props_view(),
-            &sp::ApertureMode,
-            ApertureMode::Vertical as i64,
-            ApertureMode::FocalLength as i64,
-        ) as u32)
-    });
-    // SAFETY: as above; the clamp range spans the whole `ufbx_aperture_format`
-    // enum.
-    camera_view.set_aperture_format(unsafe {
-        core::mem::transmute::<u32, ApertureFormat>(find_enum(
-            camera_view.props_view(),
-            &sp::ApertureFormat,
-            ApertureFormat::Custom as i64,
-            ApertureFormat::Imax as i64,
-        ) as u32)
-    });
-    // SAFETY: as above; the clamp range spans the whole `ufbx_gate_fit` enum.
-    camera_view.set_gate_fit(unsafe {
-        core::mem::transmute::<u32, GateFit>(find_enum(
-            camera_view.props_view(),
-            &sp::GateFit,
-            0,
-            GateFit::Stretch as i64,
-        ) as u32)
-    });
+    camera_view.set_projection_mode(enum_from_raw::<ProjectionMode>(find_enum(
+        camera_view.props_view(),
+        &sp::CameraProjectionType,
+        0,
+        ProjectionMode::Orthographic as i64,
+    )));
+    camera_view.set_aspect_mode(enum_from_raw::<AspectMode>(find_enum(
+        camera_view.props_view(),
+        &sp::AspectRatioMode,
+        0,
+        AspectMode::FixedHeight as i64,
+    )));
+    camera_view.set_aperture_mode(enum_from_raw::<ApertureMode>(find_enum(
+        camera_view.props_view(),
+        &sp::ApertureMode,
+        ApertureMode::Vertical as i64,
+        ApertureMode::FocalLength as i64,
+    )));
+    camera_view.set_aperture_format(enum_from_raw::<ApertureFormat>(find_enum(
+        camera_view.props_view(),
+        &sp::ApertureFormat,
+        ApertureFormat::Custom as i64,
+        ApertureFormat::Imax as i64,
+    )));
+    camera_view.set_gate_fit(enum_from_raw::<GateFit>(find_enum(
+        camera_view.props_view(),
+        &sp::GateFit,
+        0,
+        GateFit::Stretch as i64,
+    )));
 
     camera_view.set_near_plane(find_real(camera_view.props_view(), &sp::NearPlane, 0.0));
     camera_view.set_far_plane(find_real(camera_view.props_view(), &sp::FarPlane, 0.0));
@@ -11318,18 +11202,18 @@ pub(crate) fn update_texture(texture_view: &TextureView) {
     // `[0, LAST]` range passed, so both transmutes are of in-range discriminants.
     unsafe {
         // C: `(ufbx_wrap_mode)ufbxi_find_enum(...)` — clamped to `[0, LAST]`.
-        (*texture).wrap_u = core::mem::transmute::<u32, WrapMode>(find_enum(
+        (*texture).wrap_u = enum_from_raw::<WrapMode>(find_enum(
             texture_view.props_view(),
             &sp::WrapModeU,
             0,
             WrapMode::Clamp as i64,
-        ) as u32);
-        (*texture).wrap_v = core::mem::transmute::<u32, WrapMode>(find_enum(
+        ));
+        (*texture).wrap_v = enum_from_raw::<WrapMode>(find_enum(
             texture_view.props_view(),
             &sp::WrapModeV,
             0,
             WrapMode::Clamp as i64,
-        ) as u32);
+        ));
     }
 
     // C: `if (texture->shader)` — pointer truthiness.
@@ -11551,11 +11435,7 @@ pub(crate) fn update_constraint(constraint_view: &ConstraintView) {
         if up_type >= 0 && up_type < ConstraintAimUpType::None as i64 {
             // C: `(ufbx_constraint_aim_up_type)up_type` — the range check above
             // admits only valid enum values.
-            // SAFETY: the range check above admits only valid
-            // `ufbx_constraint_aim_up_type` discriminants.
-            constraint_view.set_aim_up_type(unsafe {
-                core::mem::transmute::<u32, ConstraintAimUpType>(up_type as u32)
-            });
+            constraint_view.set_aim_up_type(enum_from_raw::<ConstraintAimUpType>(up_type));
         }
         constraint_view.set_aim_vector(api_find_vec3_len(props, b"AimVector", default_aim));
         constraint_view.set_aim_up_vector(api_find_vec3_len(props, b"UpVector", default_up));
@@ -11667,6 +11547,21 @@ impl<M: Mode> View<Node, M> {
     #[inline(always)]
     pub(crate) fn node_to_world_view(&self) -> &View<Matrix, M> {
         view_project!(self, node_to_world)
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_to_parent_view(&self) -> &View<Matrix, M> {
+        view_project!(self, node_to_parent)
+    }
+
+    #[inline(always)]
+    pub(crate) fn unscaled_node_to_world_view(&self) -> &View<Matrix, M> {
+        view_project!(self, unscaled_node_to_world)
+    }
+
+    #[inline(always)]
+    pub(crate) fn geometry_to_node_view(&self) -> &View<Matrix, M> {
+        view_project!(self, geometry_to_node)
     }
 }
 
@@ -11896,10 +11791,7 @@ pub(crate) fn update_initial_clusters(scene_view: &SceneView) {
         if matrix_all_zero(cluster.mesh_node_to_bone_view()) {
             // If `mesh_node_to_bone` is not explicitly specified compute it from bind pose.
             let world_to_bind: Matrix = matrix_invert(cluster.bind_to_world_view());
-            // SAFETY: the node pointer projects its live initialized matrix and
-            // remains frozen until this value computation completes.
-            let node_to_world =
-                unsafe { View::<Matrix, Const>::from_ptr(node_view.node_to_world_ptr()) };
+            let node_to_world = node_view.node_to_world_view();
             let mesh_node_to_bone = matrix_mul(
                 View::<Matrix, Const>::from_ref(&world_to_bind),
                 node_to_world,
@@ -11929,17 +11821,11 @@ pub(crate) fn update_initial_clusters(scene_view: &SceneView) {
         // C: `if (node->geometry_transform_helper)` — pointer truthiness.
         // C: `ufbx_node *geo_node = node->geometry_transform_helper;`
         if let Some(geo_node) = node_view.geometry_transform_helper_view() {
-            // SAFETY: the node pointer projects its live initialized matrix and
-            // remains frozen until this value computation completes.
-            let node_to_parent =
-                unsafe { View::<Matrix, Const>::from_ptr(geo_node.node_to_parent_ptr()) };
+            let node_to_parent = geo_node.node_to_parent_view();
             let geometry_to_bone = matrix_mul(cluster.mesh_node_to_bone_view(), node_to_parent);
             cluster.set_geometry_to_bone(geometry_to_bone);
         } else if node_view.has_geometry_transform() {
-            // SAFETY: the node pointer projects its live initialized matrix and
-            // remains frozen until this value computation completes.
-            let geometry_to_node =
-                unsafe { View::<Matrix, Const>::from_ptr(node_view.geometry_to_node_ptr()) };
+            let geometry_to_node = node_view.geometry_to_node_view();
             let geometry_to_bone = matrix_mul(cluster.mesh_node_to_bone_view(), geometry_to_node);
             cluster.set_geometry_to_bone(geometry_to_bone);
         } else {
@@ -12023,10 +11909,7 @@ pub(crate) fn axis_matrix(mat: &View<Matrix>, src: CoordinateAxes, dst: Coordina
     }
 
     // Remap axes (axis enum divided by 2) potentially flipping if the signs (enum parity) doesn't match
-    // SAFETY: the view covers writable — possibly uninitialized — storage for
-    // one `ufbx_matrix`, so the `size_of::<Matrix>()` bytes it covers may be
-    // zeroed.
-    unsafe { ptr::write_bytes(mat.get() as *mut u8, 0, size_of::<Matrix>()) };
+    mat.set_zero();
     // C: `mat->cols[i].v[j]` — the `cols[4]` / `v[3]` union overlay, flattened
     // to the matrix's twelve consecutive `ufbx_real`s, where `cols[i].v[j]` is
     // slot `i * 3 + j`.
@@ -12538,12 +12421,12 @@ pub(crate) fn update_scene_settings(settings_view: &SceneSettingsView) {
     // passed for its enum, so every transmute below is of an in-range
     // discriminant.
     unsafe {
-        settings_view.set_time_mode(core::mem::transmute::<u32, TimeMode>(find_enum(
+        settings_view.set_time_mode(enum_from_raw::<TimeMode>(find_enum(
             settings_view.props_view(),
             &sp::TimeMode,
             TimeMode::E24Fps as i64,
             TimeMode::E5994Fps as i64,
-        ) as u32));
+        )));
         settings_view.set_time_protocol(core::mem::transmute::<u32, TimeProtocol>(find_enum(
             settings_view.props_view(),
             &sp::TimeProtocol,
@@ -12551,12 +12434,12 @@ pub(crate) fn update_scene_settings(settings_view: &SceneSettingsView) {
             TimeProtocol::Default as i64,
         )
             as u32));
-        settings_view.set_snap_mode(core::mem::transmute::<u32, SnapMode>(find_enum(
+        settings_view.set_snap_mode(enum_from_raw::<SnapMode>(find_enum(
             settings_view.props_view(),
             &sp::SnapOnFrameMode,
             SnapMode::None as i64,
             SnapMode::SnapAndPlay as i64,
-        ) as u32));
+        )));
     }
 
     if settings_view.time_mode() != TimeMode::Custom {

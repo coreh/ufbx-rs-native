@@ -1301,6 +1301,37 @@ where
     }
 }
 
+/// [`macro_stable_sort`] over a typed run with a typed comparison. `tmp` is the
+/// caller's scratch; it must cover `run.len()` elements of `T`.
+#[inline(always)]
+pub(crate) fn macro_stable_sort_run<T: Copy, U>(
+    linear_size: usize,
+    run: Run<'_, T>,
+    tmp: Run<'_, U>,
+    less: impl FnMut(&View<T, Const>, &View<T, Const>) -> bool,
+) {
+    if run.len() == 0 {
+        return;
+    }
+    let tmp = sort_scratch(run, tmp);
+    // SAFETY: the run is allocated and writable by construction, and
+    // `sort_scratch` checked the scratch against it.
+    unsafe { macro_stable_sort_views::<T>(linear_size, run.as_mut_ptr(), tmp, run.len(), less) };
+}
+
+/// `tmp` as scratch for sorting `run`: checks that it is large enough, aligned
+/// for `T` and disjoint.
+#[inline(always)]
+fn sort_scratch<T, U>(run: Run<'_, T>, tmp: Run<'_, U>) -> *mut T {
+    let run_size = run.len() * size_of::<T>();
+    let run_addr = run.as_mut_ptr() as usize;
+    let tmp_addr = tmp.as_mut_ptr() as usize;
+    assert!(tmp.len() * size_of::<U>() >= run_size);
+    assert!(tmp_addr % core::mem::align_of::<T>() == 0);
+    assert!(tmp_addr + run_size <= run_addr || run_addr + run_size <= tmp_addr);
+    tmp.as_mut_ptr() as *mut T
+}
+
 /// [`stable_sort`] over a typed run with a typed comparison. `tmp` is the
 /// caller's scratch; it must cover `run.len()` elements of `T`.
 #[inline(always)]
@@ -1316,21 +1347,15 @@ pub(crate) fn stable_sort_run<T, U, L>(
     if run.len() == 0 {
         return;
     }
-    let run_size = run.len() * size_of::<T>();
-    let run_addr = run.as_mut_ptr() as usize;
-    let tmp_addr = tmp.as_mut_ptr() as usize;
-    assert!(tmp.len() * size_of::<U>() >= run_size);
-    assert!(tmp_addr % core::mem::align_of::<T>() == 0);
-    assert!(tmp_addr + run_size <= run_addr || run_addr + run_size <= tmp_addr);
-    // SAFETY: both runs are allocated and writable by construction, and the
-    // assertions check that the scratch is large enough, aligned for `T` and
-    // disjoint. `less_views::<T, L>` is paired with the `L` it expects.
+    let tmp = sort_scratch(run, tmp);
+    // SAFETY: both runs are allocated and writable by construction, and
+    // `sort_scratch` checked the scratch against the run. `less_views::<T, L>` is paired with the `L` it expects.
     unsafe {
         stable_sort(
             size_of::<T>(),
             linear_size,
             run.as_mut_ptr() as *mut c_void,
-            tmp.as_mut_ptr() as *mut c_void,
+            tmp as *mut c_void,
             run.len(),
             less_views::<T, L>,
             &raw const less as *mut c_void,

@@ -2613,7 +2613,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
         // one-element copy is non-overlapping.
         let set0 = uv_sets.at(0);
         unsafe {
-            core::ptr::copy_nonoverlapping(set0.vertex_uv_ptr(), result.vertex_uv_raw(), 1);
+            result.set_vertex_uv(set0.vertex_uv().copied());
             core::ptr::copy_nonoverlapping(
                 set0.vertex_bitangent_ptr(),
                 result.vertex_bitangent_raw(),
@@ -2631,9 +2631,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
         // destination is a distinct live field of `result`, so the copy is
         // non-overlapping.
         let set0 = color_sets.at(0);
-        unsafe {
-            core::ptr::copy_nonoverlapping(set0.vertex_color_ptr(), result.vertex_color_raw(), 1);
-        }
+        result.set_vertex_color(set0.vertex_color().copied());
     }
 
     if sc.opts_view().interpolate_normals() && !sc.opts_view().ignore_normals() {

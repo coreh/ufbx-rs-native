@@ -130,9 +130,9 @@ use crate::native::parse::{
     TmpMeshTexture, Unchecked, ValueArray, ValueType,
 };
 use crate::native::platform::{
-    add_ptr, f64_to_i64, macro_stable_sort, macro_stable_sort_views, math, max_real, max_sz, min32,
-    min_real, min_sz, pack_version, stable_sort_run, to_size, ufbx_assert, ufbxi_ignore,
-    ufbxi_maybe_null, ufbxi_unreachable, unstable_sort_run, FACE_GROUP_HASH_BITS, NO_INDEX,
+    add_ptr, f64_to_i64, macro_stable_sort_run, math, max_real, max_sz, min32, min_real, min_sz,
+    pack_version, stable_sort_run, to_size, ufbx_assert, ufbxi_ignore, ufbxi_maybe_null,
+    ufbxi_unreachable, unstable_sort_run, FACE_GROUP_HASH_BITS, NO_INDEX,
 };
 use crate::native::string_pool as sp;
 use crate::native::string_pool::{push_string_place_blob, push_string_place_str};
@@ -377,18 +377,7 @@ pub(crate) fn sort_properties(uc: &Context, props: Run<'_, Prop>) -> Result<(), 
         uc.grow_tmp_arr(props.len().wrapping_mul(size_of::<Prop>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_prop)))"
     );
-    // SAFETY: `props` carries a live `Prop` run and `uc.tmp_arr()` was just
-    // grown to the run's byte size, so both the input run and merge buffer are
-    // in bounds; the comparator only ever sees elements of that run.
-    unsafe {
-        macro_stable_sort_views::<Prop>(
-            32,
-            props.as_mut_ptr(),
-            uc.tmp_arr() as *mut Prop,
-            props.len(),
-            prop_less,
-        )
-    };
+    macro_stable_sort_run(32, props, uc.tmp_arr_run(), prop_less);
     Ok(())
 }
 
@@ -1359,8 +1348,6 @@ pub(crate) unsafe fn push_synthetic_element_size(
     elem_view.set_type(type_);
     elem_view.set_element_id(element_id);
     elem_view.set_typed_id(typed_id);
-    // SAFETY: `get_dom_node` returns either null or a DOM node owned by uc's
-    // buffers — `opt_ref`'s contract.
     elem_view.set_dom_node(get_dom_node(uc, node));
     if !name.is_null() {
         // C writes `elem->name.data` then `elem->name.length`; the zeroed slot
@@ -2497,11 +2484,7 @@ pub(crate) unsafe fn read_vertex_element(
             unsafe { attrib.indices_view().set_data(SENTINEL_INDEX_ZERO.as_ptr()) };
             attrib.set_unique_per_vertex(true);
         } else {
-            // SAFETY: `get()` addresses the viewed attribute, so its own
-            // `size_of::<VertexAttrib>()` bytes are writable.
-            unsafe {
-                core::ptr::write_bytes(attrib.get() as *mut u8, 0, size_of::<VertexAttrib>())
-            };
+            attrib.set_zero();
             // SAFETY: `data_name` is the caller's NUL-terminated name and
             // `mapping` is either the empty literal or an interned `ufbxi_*`
             // name — both NUL-terminated, as the `%s` conversions require.
@@ -2611,11 +2594,7 @@ pub(crate) unsafe fn read_vertex_element(
             unsafe { attrib.indices_view().set_data(SENTINEL_INDEX_ZERO.as_ptr()) };
             attrib.set_unique_per_vertex(true);
         } else {
-            // SAFETY: `get()` addresses the viewed attribute, so its own
-            // `size_of::<VertexAttrib>()` bytes are writable.
-            unsafe {
-                core::ptr::write_bytes(attrib.get() as *mut u8, 0, size_of::<VertexAttrib>())
-            };
+            attrib.set_zero();
             // SAFETY: `data_name` is the caller's NUL-terminated name and
             // `mapping` is either the empty literal or an interned `ufbxi_*`
             // name — both NUL-terminated, as the `%s` conversions require.
@@ -3865,11 +3844,6 @@ pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -
     let mesh: Option<&View<Mesh>> = push_element::<Mesh>(uc, info);
     ufbxi_check!(uc, mesh.is_some(), "mesh");
     let mesh: &View<Mesh> = mesh.unwrap();
-    // SAFETY: `mesh` is the fresh non-null element just pushed into uc's
-    // `tmp_elements` arena (elements live there until finalize copies them into
-    // the result arena) — reached through `*mut` (write-capable provenance for
-    // `Mut`) and live for the borrow; the fields accessed below are initialized
-    // at each use site, as this function fills them in.
 
     // In up to version 7100 FBX files blend shapes are contained within the same geometry node
     if uc.version() <= 7100 {
@@ -4766,11 +4740,8 @@ pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -
     }
 
     mesh.set_skinned_is_local(true);
-    // SAFETY (both reads): `vertex_position`/`vertex_normal` are the mesh's own
-    // initialized `ufbx_vertex_vec3` fields, and each destination is a distinct
-    // field, so the copy does not overlap.
-    mesh.set_skinned_position(unsafe { core::ptr::read(mesh.vertex_position_ptr()) });
-    mesh.set_skinned_normal(unsafe { core::ptr::read(mesh.vertex_normal_ptr()) });
+    mesh.set_skinned_position(mesh.vertex_position().copied());
+    mesh.set_skinned_normal(mesh.vertex_normal().copied());
 
     patch_mesh_reals(mesh);
 
@@ -5042,9 +5013,6 @@ pub(crate) fn read_line(uc: &Context, node: &NodeView, info: &ElementInfoView) -
         ufbxi_check!(uc, points_index.is_some(), "points_index");
         let points: &View<ValueArray> = points.unwrap();
         let points_index: &View<ValueArray> = points_index.unwrap();
-        // SAFETY: `line` is the fresh non-null element pushed into uc's stable
-        // temporary arena, reached through `*mut` (write-capable provenance for
-        // `Mut`) and live for the rest of the load.
         ufbxi_check!(uc, points.size() % 3 == 0, "points->size % 3 == 0");
 
         if points.size() > 0 {
@@ -5352,11 +5320,11 @@ pub(crate) fn read_skin_cluster(
         // `read_transform_matrix` requires.
         unsafe {
             read_transform_matrix(
-                View::<Matrix>::from_ptr(cluster.mesh_node_to_bone_raw()),
+                cluster.mesh_node_to_bone_view(),
                 &*(transform.data() as *const [Real; 16]),
             );
             read_transform_matrix(
-                View::<Matrix>::from_ptr(cluster.bind_to_world_raw()),
+                cluster.bind_to_world_view(),
                 &*(transform_link.data() as *const [Real; 16]),
             );
         }
@@ -6304,8 +6272,6 @@ pub(crate) fn read_layered_texture(
     texture.set_absolute_filename(EMPTY_STRING.0);
     texture.set_relative_filename(EMPTY_STRING.0);
 
-    // SAFETY: `texture` is the fresh non-null element, so its `element_id` is the
-    // id `push_element` just assigned to it.
     let extra: *mut TextureExtra =
         push_element_extra::<TextureExtra>(uc, texture.element().element_id());
     ufbxi_check!(uc, !extra.is_null(), "extra");
@@ -6527,9 +6493,6 @@ pub(crate) fn sort_shader_prop_bindings(
     uc: &Context,
     bindings: Run<'_, ShaderPropBinding>,
 ) -> Result<(), Fail> {
-    // SAFETY: the allocator, data pointer and size slots are uc's own
-    // `ator_tmp`/`tmp_arr`/`tmp_arr_size` fields, reached through its views —
-    // the matched triple `grow_array` requires.
     ufbxi_check!(
         uc,
         uc.grow_tmp_arr(bindings
@@ -6540,19 +6503,9 @@ pub(crate) fn sort_shader_prop_bindings(
         // `ufbxi_cond_str` stringifies it (C11 6.10.3.1). Verbatim post-expansion text.
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_shader_prop_binding)))"
     );
-    // SAFETY: `bindings` carries a live `ShaderPropBinding` run and
-    // `uc.tmp_arr()` was just grown to the run's byte size, so both the input
-    // run and merge buffer are in bounds; the comparator only sees elements
-    // whose `shader_prop` fields are interned strings.
-    unsafe {
-        macro_stable_sort::<ShaderPropBinding>(
-            32,
-            bindings.as_mut_ptr(),
-            uc.tmp_arr() as *mut ShaderPropBinding,
-            bindings.len(),
-            |a, b| sp::str_less((*a).shader_prop.as_bytes(), (*b).shader_prop.as_bytes()),
-        )
-    };
+    macro_stable_sort_run(32, bindings, uc.tmp_arr_run(), |a, b| {
+        sp::str_less(a.shader_prop_view().bytes(), b.shader_prop_view().bytes())
+    });
     Ok(())
 }
 
@@ -6566,8 +6519,6 @@ pub(crate) fn read_binding_table(
     let bindings: Option<&View<ShaderBinding>> = push_element::<ShaderBinding>(uc, info);
     ufbxi_check!(uc, bindings.is_some(), "bindings");
     let bindings: &View<ShaderBinding> = bindings.unwrap();
-    // SAFETY: `bindings` is the fresh non-null result-arena element checked
-    // above and stays live and unmoved for the rest of the load.
 
     let mut num_entries: usize = 0;
     // C: `ufbxi_for (ufbxi_node, n, node->children, node->num_children)`
@@ -6678,8 +6629,6 @@ pub(crate) fn read_selection_node(
     let sel: Option<&View<SelectionNode>> = push_element::<SelectionNode>(uc, info);
     ufbxi_check!(uc, sel.is_some(), "sel");
     let sel: &View<SelectionNode> = sel.unwrap();
-    // SAFETY: `sel` is the fresh non-null element pushed above (checked) — scene
-    // arena memory, live and unmoved, with write-capable provenance.
 
     let mut in_set: i32 = 0;
     if let Some(got) = find_val1::<i32>(node, sp::IsTheNodeInSet.as_ptr()) {
@@ -6880,8 +6829,6 @@ pub(crate) unsafe fn read_synthetic_attribute(
     // Use type and name from NodeAttributeName if it exists *uniquely*
     // C: `ufbx_string type_and_name;` — fully written by `ufbxi_find_val1`
     // before any read; zero-initialized here (no upstream `ufbxi_uninit` marker).
-    // SAFETY: `ufbx_string` is a plain pointer/length pair, for which the all-zero
-    // bit pattern is a valid (empty, null-data) value.
     if let Some(Unchecked(type_and_name)) =
         find_val1::<Unchecked<String>>(node, sp::NodeAttributeName.as_ptr())
     {
@@ -7638,10 +7585,6 @@ pub(crate) fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
             // defined.
             let size: usize = to_size(unsafe { ua.src_end().offset_from(ua.src()) });
             if uc.read_buffer_size() < size {
-                // SAFETY: `uc.ator_tmp_mut_ptr()`, `uc.read_buffer_mut_ptr()` and
-                // `uc.read_buffer_size_mut_ptr()` are uc's own live `ator_tmp`,
-                // `read_buffer` and `read_buffer_size` slots, and the buffer's
-                // element type `u8` matches the `T` requested.
                 ufbxi_check!(
                     uc,
                     uc.grow_read_buffer(size),
@@ -9449,11 +9392,11 @@ pub(crate) unsafe fn read_legacy_link(
         // `read_transform_matrix` reads.
         unsafe {
             read_transform_matrix(
-                View::<Matrix>::from_ptr(cluster.mesh_node_to_bone_raw()),
+                cluster.mesh_node_to_bone_view(),
                 &*(transform.data() as *const [Real; 16]),
             );
             read_transform_matrix(
-                View::<Matrix>::from_ptr(cluster.bind_to_world_raw()),
+                cluster.bind_to_world_view(),
                 &*(transform_link.data() as *const [Real; 16]),
             );
         }
@@ -9569,11 +9512,6 @@ pub(crate) fn read_legacy_mesh(
     let mesh: Option<&View<Mesh>> = push_element::<Mesh>(uc, info);
     ufbxi_check!(uc, mesh.is_some(), "mesh");
     let mesh: &View<Mesh> = mesh.unwrap();
-    // SAFETY: `mesh` is the fresh non-null element just pushed into uc's
-    // `tmp_elements` arena (elements live there until finalize copies them into
-    // the result arena) — reached through `*mut` (write-capable provenance for
-    // `Mut`) and live for the borrow; the fields accessed below are initialized
-    // at each use site, as this function fills them in.
 
     read_synthetic_blend_shapes(uc, node, info)?;
 
@@ -9757,12 +9695,7 @@ pub(crate) fn read_legacy_mesh(
         }
         // C: `mesh->vertex_uv = set->vertex_uv;` — struct assignment is a
         // memcpy; `VertexVec2` is not `Copy` in `generated.rs`.
-        // SAFETY: `set.vertex_uv_ptr()` names the live set's own `vertex_uv`
-        // slot, distinct from the mesh; it is initialized — zeroed by the
-        // `push_zero` above, then possibly overwritten by `read_vertex_element`
-        // (which returns Ok without touching it when the UV data array is
-        // missing or empty).
-        mesh.set_vertex_uv(unsafe { core::ptr::read(set.vertex_uv_ptr()) });
+        mesh.set_vertex_uv(set.vertex_uv().copied());
     }
 
     // Material indices
@@ -9845,8 +9778,6 @@ pub(crate) fn read_legacy_mesh(
             let mut fbx_id: u64 = 0;
             // C: `ufbx_string type_and_name, type, name;` — `type`/`name` are
             // written by `split_type_and_name` below.
-            // SAFETY: `ufbx_string` is a plain pointer/length pair, for which
-            // the all-zero bit pattern is a valid (empty, null-data) value.
             let (mut type_, mut name): (String, String) = crate::native::zeroed::zeroed();
             let Unchecked(type_and_name) = ufbxi_check_some!(
                 uc,
@@ -9864,8 +9795,6 @@ pub(crate) fn read_legacy_mesh(
             let mut fbx_id: u64 = 0;
             // C: `ufbx_string type_and_name, type, name;` — `type`/`name` are
             // written by `split_type_and_name` below.
-            // SAFETY: `ufbx_string` is a plain pointer/length pair, for which
-            // the all-zero bit pattern is a valid (empty, null-data) value.
             let (mut type_, mut name): (String, String) = crate::native::zeroed::zeroed();
             let Unchecked(type_and_name) = ufbxi_check_some!(
                 uc,
@@ -9901,12 +9830,8 @@ pub(crate) fn read_legacy_mesh(
     }
 
     mesh.set_skinned_is_local(true);
-    // SAFETY: `vertex_position` was fully written above; source and destination
-    // are distinct fields of the mesh.
-    mesh.set_skinned_position(unsafe { core::ptr::read(mesh.vertex_position_ptr()) });
-    // SAFETY: as above — `vertex_normal` is either the run installed above or the
-    // zeroed field of the freshly pushed element.
-    mesh.set_skinned_normal(unsafe { core::ptr::read(mesh.vertex_normal_ptr()) });
+    mesh.set_skinned_position(mesh.vertex_position().copied());
+    mesh.set_skinned_normal(mesh.vertex_normal().copied());
 
     patch_mesh_reals(mesh);
 
@@ -10715,12 +10640,8 @@ pub(crate) fn finalize_mesh(
 
     if !mesh.skinned_position().exists() {
         mesh.set_skinned_is_local(true);
-        // SAFETY (both reads): `vertex_position`/`vertex_normal` are the mesh's
-        // own initialized attribute fields; the bitwise copy mirrors C's struct
-        // assignment of two non-`Copy` structs, and both stay owned by the same
-        // mesh.
-        mesh.set_skinned_position(unsafe { core::ptr::read(mesh.vertex_position_ptr()) });
-        mesh.set_skinned_normal(unsafe { core::ptr::read(mesh.vertex_normal_ptr()) });
+        mesh.set_skinned_position(mesh.vertex_position().copied());
+        mesh.set_skinned_normal(mesh.vertex_normal().copied());
     }
 
     if mesh.vertex_first_index().count == 0 {

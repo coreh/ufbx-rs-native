@@ -104,6 +104,8 @@ unsafe impl<T> Zeroable for MaybeUninit<T> {}
 unsafe impl<T: Zeroable> Zeroable for UnsafeCell<T> {}
 
 zeroable_struct! {
+    VoidList { data, count }
+    VertexAttrib { exists, values, indices, value_reals, unique_per_vertex, values_w }
     Vec3 { x, y, z }
     Vec4 { x, y, z, w }
     Quat { x, y, z, w }
@@ -133,3 +135,178 @@ zeroable_struct! {
 
 // SAFETY: the content is `MaybeUninit`, valid for any bytes.
 unsafe impl<T> Zeroable for InlineBuf<T> {}
+
+/// An enum whose variants number `0..ALL.len()` in order. C converts an integer
+/// to these with a plain cast; [`enum_from_raw`] looks the variant up instead.
+pub(crate) trait RawEnum: Copy + 'static {
+    const ALL: &'static [Self];
+}
+
+/// C: `(E)value`. Panics if `value` is not one of the enum's values, which every
+/// C call site has already ruled out.
+#[inline(always)]
+pub(crate) fn enum_from_raw<E: RawEnum>(value: i64) -> E {
+    E::ALL[value as usize]
+}
+
+// Every variant must be listed (the `match` is exhaustive) at the index equal to
+// its value (the `const` assertion).
+macro_rules! raw_enum {
+    ($name:ident { $($variant:ident),+ $(,)? }) => {
+        impl RawEnum for crate::generated::$name {
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+        }
+        const _: () = {
+            let all = <crate::generated::$name as RawEnum>::ALL;
+            let mut i = 0;
+            while i < all.len() {
+                match all[i] {
+                    $(crate::generated::$name::$variant => {})+
+                }
+                assert!(all[i] as usize == i);
+                i += 1;
+            }
+        };
+    };
+}
+
+raw_enum!(ApertureFormat {
+    Custom,
+    E16MmTheatrical,
+    Super16Mm,
+    E35MmAcademy,
+    E35MmTvProjection,
+    E35MmFullAperture,
+    E35Mm185Projection,
+    E35MmAnamorphic,
+    E70MmProjection,
+    Vistavision,
+    Dynavision,
+    Imax
+});
+raw_enum!(ApertureMode {
+    HorizontalAndVertical,
+    Horizontal,
+    Vertical,
+    FocalLength
+});
+raw_enum!(AspectMode {
+    WindowSize,
+    FixedRatio,
+    FixedResolution,
+    FixedWidth,
+    FixedHeight
+});
+raw_enum!(BlendMode {
+    Translucent,
+    Additive,
+    Multiply,
+    Multiply2X,
+    Over,
+    Replace,
+    Dissolve,
+    Darken,
+    ColorBurn,
+    LinearBurn,
+    DarkerColor,
+    Lighten,
+    Screen,
+    ColorDodge,
+    LinearDodge,
+    LighterColor,
+    SoftLight,
+    HardLight,
+    VividLight,
+    LinearLight,
+    PinLight,
+    HardMix,
+    Difference,
+    Exclusion,
+    Subtract,
+    Divide,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    Overlay
+});
+raw_enum!(ConstraintAimUpType {
+    Scene,
+    ToNode,
+    AlignNode,
+    Vector,
+    None
+});
+raw_enum!(FileFormat {
+    Unknown,
+    Fbx,
+    Obj,
+    Mtl
+});
+raw_enum!(GateFit {
+    None,
+    Vertical,
+    Horizontal,
+    Fill,
+    Overscan,
+    Stretch
+});
+raw_enum!(LightAreaShape { Rectangle, Sphere });
+raw_enum!(LightDecay {
+    None,
+    Linear,
+    Quadratic,
+    Cubic
+});
+raw_enum!(LightType {
+    Point,
+    Directional,
+    Spot,
+    Area,
+    Volume
+});
+raw_enum!(ProjectionMode {
+    Perspective,
+    Orthographic
+});
+raw_enum!(RotationOrder {
+    Xyz,
+    Xzy,
+    Yzx,
+    Yxz,
+    Zxy,
+    Zyx,
+    Spheric
+});
+raw_enum!(ShaderTextureType {
+    Unknown,
+    SelectOutput,
+    Osl
+});
+raw_enum!(SnapMode {
+    None,
+    Snap,
+    Play,
+    SnapAndPlay
+});
+raw_enum!(TimeMode {
+    Default,
+    E120Fps,
+    E100Fps,
+    E60Fps,
+    E50Fps,
+    E48Fps,
+    E30Fps,
+    E30FpsDrop,
+    NtscDropFrame,
+    NtscFullFrame,
+    Pal,
+    E24Fps,
+    E1000Fps,
+    FilmFullFrame,
+    Custom,
+    E96Fps,
+    E72Fps,
+    E5994Fps
+});
+raw_enum!(WrapMode { Repeat, Clamp });

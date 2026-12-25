@@ -26,6 +26,7 @@
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
 use crate::native::view::view_project_mut;
+use crate::native::zeroed::enum_from_raw;
 use core::ffi::c_void;
 use core::mem::size_of;
 
@@ -2870,6 +2871,14 @@ impl SceneSettingsView {
 }
 
 impl Context {
+    /// C: `memset(&uc, 0, sizeof(uc))`
+    #[inline(always)]
+    pub(crate) fn set_zero(&self) {
+        // SAFETY: the pointer addresses this context's own writable storage, and
+        // an all-zero `ufbxi_context` is the state every entry point starts from.
+        unsafe { core::ptr::write_bytes(self.get(), 0, 1) };
+    }
+
     /// C: `ufbxi_grow_array(&uc->ator_tmp, &uc->obj.tokens, &uc->obj.tokens_cap, n)`
     #[inline(always)]
     #[must_use]
@@ -6848,14 +6857,10 @@ pub(crate) fn determine_format(uc: &Context) -> Result<(), Fail> {
             // C: `for (uint32_t fmt = UFBX_FILE_FORMAT_FBX; fmt < UFBX_FILE_FORMAT_COUNT; fmt++)`
             let mut fmt: u32 = FileFormat::Fbx as u32;
             while fmt < FILE_FORMAT_COUNT {
-                // SAFETY: `fmt` ranges over `Fbx..FILE_FORMAT_COUNT`, every one
-                // of which is a valid `FileFormat` discriminant.
-                unsafe {
-                    let fmt_enum: FileFormat = core::mem::transmute::<u32, FileFormat>(fmt);
-                    if is_format(data, fmt_enum) {
-                        format = fmt_enum;
-                        break;
-                    }
+                let fmt_enum: FileFormat = enum_from_raw::<FileFormat>(fmt as i64);
+                if is_format(data, fmt_enum) {
+                    format = fmt_enum;
+                    break;
                 }
                 fmt += 1;
             }

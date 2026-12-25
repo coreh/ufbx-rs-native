@@ -526,6 +526,10 @@ bind). The goal is not a zero unsafe count — it is that every residual
   - `T x = { 0 };` / `memset(&x, 0, sizeof(x))` → `zeroed()`
     (`native/zeroed.rs`). A new struct opts in with `zeroable_struct!`, which
     checks every field at compile time.
+  - `memset(ptr, 0, sizeof(*ptr))` → `view.set_zero()`, and a C struct
+    assignment through a pointer → `view.copied()`.
+  - `(ufbx_some_enum)value` → `enum_from_raw::<SomeEnum>(value)`. List a new
+    enum's variants with `raw_enum!`, which checks them at compile time.
   - `ufbxi_push_element(uc, info, T, E)` → `push_element::<T>(uc, info)`, and
     `(T*)element` after a type test → `Ref::downcast::<T>()`. `ElementKind`
     (`native/element.rs`) ties each struct to its enum value.
@@ -537,9 +541,10 @@ bind). The goal is not a zero unsafe count — it is that every residual
     (`push_zero_run`, `push_pop_run`; `push_one`/`push_zero_one` for `n == 1`),
     which returns `None` on failure and otherwise a bounded `Run` or a `&View`.
   - `ufbxi_stable_sort(sizeof(T), m, data, uc->tmp_arr, n, &less, NULL)` →
-    `stable_sort_run(m, run, uc.tmp_arr_run(), less)`, and `unstable_sort_run`.
-    Comparators are plain `fn(&View<T, Const>, &View<T, Const>) -> bool`; what
-    C passes through `void *user` is captured by a closure.
+    `stable_sort_run(m, run, uc.tmp_arr_run(), less)`, and `unstable_sort_run`,
+    and `macro_stable_sort_run` for `ufbxi_macro_stable_sort`. Comparators are
+    plain `fn(&View<T, Const>, &View<T, Const>) -> bool`; what C passes through
+    `void *user` is captured by a closure.
   - A nested-struct accessor on a context view → `view_project_mut!`.
 - **Never assign through a getter.** `view.list().count = n` compiles and
   writes to a temporary copy. Use the setter or the `_view()` projection.

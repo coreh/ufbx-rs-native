@@ -437,8 +437,6 @@ pub(crate) fn obj_init(uc: &Context) -> Result<(), Fail> {
             uc,
             // Copies `root`'s own `element_id` field onto uc's `tmp_node_ids`
             // arena.
-            // SAFETY: `root` is the fresh non-null element push result, so
-            // borrowing its `element_id` field is valid.
             !uc.tmp_node_ids_view()
                 .push_copy_ref(&root.element().element_id())
                 .is_null(),

@@ -102,6 +102,7 @@ use crate::native::read::ref_ptr;
 use crate::native::thread::{ThreadPool, ThreadPoolView};
 use crate::native::view::{view_project, view_read_shared};
 use crate::native::view::{Const, Mode, Mut, Run, View};
+use crate::native::zeroed::enum_from_raw;
 // Used by the feature-enabled arms of `ufbx_bake_anim` /
 // `ufbx_tessellate_nurbs_curve` / `_surface` and unconditionally by
 // `ufbx_subdivide_mesh` / `ufbx_load_geometry_cache_len`.
@@ -130,8 +131,8 @@ use crate::native::nurbs::{
 };
 use crate::native::parse::is_vec3_zero;
 use crate::native::parse::{
-    find_enum, find_real as ufbxi_find_real, get_name_key, Context, ImpHandle, InnerContext,
-    MeshImp, PropView, Refcount, RefcountView, SceneImp, ELEMENT_TYPE_COUNT,
+    find_enum, find_real as ufbxi_find_real, get_name_key, Context, ImpHandle, MeshImp, PropView,
+    Refcount, RefcountView, SceneImp, ELEMENT_TYPE_COUNT,
 };
 use crate::native::platform::{
     atomic_counter_dec, atomic_counter_free, atomic_counter_inc, atomic_counter_init,
@@ -668,9 +669,7 @@ pub(crate) unsafe fn load_memory(
     // C: `ufbxi_context uc; // ufbxi_uninit` + `memset(&uc, 0, sizeof(ufbxi_context));`
     let uc_storage = Context(core::cell::UnsafeCell::new(MaybeUninit::uninit())); // ufbxi_uninit
     let uc: &Context = &uc_storage;
-    // SAFETY: `uc.get()` addresses this frame's own uninitialized context
-    // storage; the write zero-fills exactly its `InnerContext` byte extent.
-    unsafe { core::ptr::write_bytes(uc.get() as *mut u8, 0, size_of::<InnerContext>()) };
+    uc.set_zero();
     // C: `uc.data_begin = uc.data = (const char *)data;`
     // SAFETY: the window is the caller's `size` readable bytes at `data` (this
     // fn's raw-pointer contract), live for the whole load; `yield_size` is
@@ -708,9 +707,7 @@ pub(crate) unsafe fn load_file_len(
     unsafe { ufbxi_check_opts_res!(opts) };
     let uc_storage = Context(core::cell::UnsafeCell::new(MaybeUninit::uninit())); // ufbxi_uninit
     let uc: &Context = &uc_storage;
-    // SAFETY: `uc.get()` addresses this frame's own uninitialized context
-    // storage; the write zero-fills exactly its `InnerContext` byte extent.
-    unsafe { core::ptr::write_bytes(uc.get() as *mut u8, 0, size_of::<InnerContext>()) };
+    uc.set_zero();
     uc.set_deferred_load(true);
     uc.set_load_filename(filename);
     uc.set_load_filename_len(filename_len);
@@ -777,9 +774,7 @@ pub(crate) unsafe fn load_stream_prefix(
     unsafe { ufbxi_check_opts_res!(opts) };
     let uc_storage = Context(core::cell::UnsafeCell::new(MaybeUninit::uninit())); // ufbxi_uninit
     let uc: &Context = &uc_storage;
-    // SAFETY: `uc.get()` addresses this frame's own uninitialized context
-    // storage; the write zero-fills exactly its `InnerContext` byte extent.
-    unsafe { core::ptr::write_bytes(uc.get() as *mut u8, 0, size_of::<InnerContext>()) };
+    uc.set_zero();
     // C: `uc.data_begin = uc.data = (const char *)prefix;`
     // SAFETY: the window is the stream's `prefix_size` readable prefix bytes
     // (the `ufbx_stream` contract), live for the whole load; `yield_size` is
@@ -1302,9 +1297,7 @@ pub(crate) fn get_compatible_matrix_for_normals<M: Mode>(node: Option<&View<Node
     geom_rot.rotation = unsafe { (*node.geometry_transform_ptr()).rotation };
     let geom_rot_mat: Matrix = transform_to_matrix(View::<Transform, Const>::from_ref(&geom_rot));
 
-    // SAFETY: the projected matrix belongs to the viewed node and remains
-    // frozen until this value computation completes.
-    let node_to_world = unsafe { View::<Matrix, Const>::from_ptr(node.node_to_world_ptr()) };
+    let node_to_world = node.node_to_world_view();
     let mut norm_mat: Matrix = matrix_mul(
         node_to_world,
         View::<Matrix, Const>::from_ref(&geom_rot_mat),
@@ -2061,16 +2054,12 @@ pub(crate) fn evaluate_transform_flags(
     };
     // C: `(ufbx_rotation_order)ufbxi_find_enum(...)` — clamped to the valid range.
     // The const view carries the local `props` value's read-only provenance.
-    // SAFETY: `find_enum` clamps its result into `[Xyz, Spheric]`, every value of
-    // which is a valid `#[repr(u32)]` `RotationOrder` discriminant.
-    let order: RotationOrder = unsafe {
-        core::mem::transmute::<u32, RotationOrder>(find_enum(
-            View::<Props, Const>::from_ref(&props),
-            &sp::RotationOrder,
-            RotationOrder::Xyz as i64,
-            RotationOrder::Spheric as i64,
-        ) as u32)
-    };
+    let order: RotationOrder = enum_from_raw::<RotationOrder>(find_enum(
+        View::<Props, Const>::from_ref(&props),
+        &sp::RotationOrder,
+        RotationOrder::Xyz as i64,
+        RotationOrder::Spheric as i64,
+    ));
 
     // C: `ufbx_transform transform; // ufbxi_uninit`
     let mut transform = MaybeUninit::<Transform>::uninit(); // ufbxi_uninit
