@@ -1,6 +1,6 @@
 //! Port of the `// -- Float parsing` banner section:
 //! the `ufbxi_bigint` arbitrary-precision machinery (ufbx.c:1349-1529), and
-//! the strtod machinery on top of it (ufbx.c:1531-1846:
+//! the strtod machinery on top of it (ufbx.c:1531-1847:
 //! `ufbxi_parse_double_flag`, `ufbxi_scan_ignorecase`, `ufbxi_parse_inf_nan`,
 //! `ufbxi_parse_double`, `ufbxi_parse_double_init_flags` — the volatile strtod
 //! probe —, `ufbxi_parse_int64`, `ufbxi_parse_uint32_radix`).
@@ -861,7 +861,7 @@ pub(crate) fn parse_double(input: &[u8], p_end: &mut *const u8, flags: u32) -> f
     }
 }
 
-// ufbx.c:1795-1805 `ufbxi_parse_double_init_flags`
+// ufbx.c:1795-1806 `ufbxi_parse_double_init_flags`
 #[inline(never)]
 pub(crate) fn parse_double_init_flags() -> u32 {
     // We require evaluation in double precision, either for doubles (0) or always (1)
@@ -873,11 +873,11 @@ pub(crate) fn parse_double_init_flags() -> u32 {
         // C: `static volatile double ufbxi_volatile_eps = 2.2250738585072014e-308;`
         // The volatile read is load-bearing (PORTING.md "Floats"): a plain
         // static read const-folds and silently pins one strtod path. C reads
-        // the volatile once per comparison operand — keep both reads.
+        // the volatile once per operand (`a`, then `b`) — keep both reads.
         static VOLATILE_EPS: f64 = 2.2250738585072014e-308;
-        let lhs = 1.0 + unsafe { core::ptr::read_volatile(&VOLATILE_EPS) };
-        let rhs = 1.0 - unsafe { core::ptr::read_volatile(&VOLATILE_EPS) };
-        if lhs == rhs {
+        let a = 1.0 + unsafe { core::ptr::read_volatile(&VOLATILE_EPS) };
+        let b = 1.0 - unsafe { core::ptr::read_volatile(&VOLATILE_EPS) };
+        if a == b {
             return PARSE_DOUBLE_ALLOW_FAST_PATH;
         }
     }
@@ -885,7 +885,7 @@ pub(crate) fn parse_double_init_flags() -> u32 {
     0
 }
 
-// ufbx.c:1807-1828 `ufbxi_parse_int64`
+// ufbx.c:1808-1829 `ufbxi_parse_int64`
 #[inline(always)]
 pub(crate) fn parse_int64(input: &[u8], end: &mut *const u8) -> i64 {
     let mut abs_val: u64 = 0;
@@ -917,7 +917,7 @@ pub(crate) fn parse_int64(input: &[u8], end: &mut *const u8) -> i64 {
     // TODO: Wrap/clamp?
     *end = input.as_ptr().wrapping_add(len);
     // C: `negative ? (int64_t)(0 - abs_val) : (int64_t)abs_val;` — the
-    // canonical `0u64.wrapping_sub` site (PORTING.md integer table, ufbx.c:1827).
+    // canonical `0u64.wrapping_sub` site (PORTING.md integer table, ufbx.c:1828).
     if negative {
         (0u64.wrapping_sub(abs_val)) as i64
     } else {
@@ -925,7 +925,7 @@ pub(crate) fn parse_int64(input: &[u8], end: &mut *const u8) -> i64 {
     }
 }
 
-// ufbx.c:1830-1846 `ufbxi_parse_uint32_radix`
+// ufbx.c:1831-1847 `ufbxi_parse_uint32_radix`
 #[inline(never)]
 pub(crate) fn parse_uint32_radix(input: &[u8], radix: u32) -> u32 {
     let mut value: u32 = 0;
@@ -1628,7 +1628,7 @@ mod tests {
         check_inf("-1.#INF", -1);
     }
 
-    // ufbx.c:1795-1805 — every Rust target evaluates f64 at native precision
+    // ufbx.c:1795-1806 — every Rust target evaluates f64 at native precision
     // (FLT_EVAL_METHOD == 0) with IEEE round-to-nearest, so the probe must
     // select the fast path.
     #[test]

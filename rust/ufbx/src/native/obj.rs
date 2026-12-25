@@ -1,21 +1,21 @@
-//! Port of the `// -- .obj file` banner section (ufbx.c:16766-18064).
+//! Port of the `// -- .obj file` banner section (ufbx.c:16846-18144).
 //!
-//! Coverage: ufbx.c:16766-17166 — the attribute stride table, the property
+//! Coverage: ufbx.c:16846-17246 — the attribute stride table, the property
 //! pop/dedup helper, the `ufbxi_obj_mesh` push/flush pair, the OBJ context
 //! init/free, the line reader with its continuation handling, the tokenizer
 //! and the vertex / index token parsers. The `#else` (feature-disabled) entry
-//! points at ufbx.c:18047-18063 are ported here as well so the module's
+//! points at ufbx.c:18127-18143 are ported here as well so the module's
 //! contract is complete in both feature configurations.
 //!
-//! Coverage: ufbx.c:17167-17496 — the face/index line reader
+//! Coverage: ufbx.c:17247-17576 — the face/index line reader
 //! (`ufbxi_obj_parse_indices` with its mesh flushing, `usemtl` material
 //! binding and face-group dedup), the sliding-window multi-index form, the
 //! hex digit parser, `usemtl` material creation, the `ufbxi_obj_cmdN` command
 //! packers and the vertex/index finalizers (`ufbxi_obj_pop_vertices`,
 //! `ufbxi_obj_setup_attrib`, `ufbxi_obj_pad_colors`).
 //!
-//! Coverage: ufbx.c:17325-17364 (`ufbxi_obj_parse_comment`, unblocked by the
-//! `ufbxi_match` family landing in `native/parse.rs`) and ufbx.c:17497-18045 —
+//! Coverage: ufbx.c:17405-17444 (`ufbxi_obj_parse_comment`, unblocked by the
+//! `ufbxi_match` family landing in `native/parse.rs`) and ufbx.c:17577-18125 —
 //! the mesh finalizer (`ufbxi_obj_pop_meshes`), the `.obj` directive loop
 //! (`ufbxi_obj_parse_file`), the `.mtl` parser (`ufbxi_obj_flush_material`,
 //! `ufbxi_obj_parse_prop`, `ufbxi_obj_parse_mtl_map`, `ufbxi_obj_parse_mtl`),
@@ -94,11 +94,11 @@ use core::mem::MaybeUninit;
 
 // -- .obj file
 
-// ufbx.c:16770-16772 `ufbxi_obj_attrib_stride`
+// ufbx.c:16850-16852 `ufbxi_obj_attrib_stride`
 #[cfg(feature = "obj")]
 static OBJ_ATTRIB_STRIDE: [u8; 4] = [3, 2, 3, 4];
 
-// ufbx.c:16774 `ufbx_static_assert(obj_attrib_strides, ufbxi_arraycount(ufbxi_obj_attrib_stride) == UFBXI_OBJ_NUM_ATTRIBS_EXT);`
+// ufbx.c:16854 `ufbx_static_assert(obj_attrib_strides, ufbxi_arraycount(ufbxi_obj_attrib_stride) == UFBXI_OBJ_NUM_ATTRIBS_EXT);`
 #[cfg(feature = "obj")]
 const _: () = assert!(OBJ_ATTRIB_STRIDE.len() == OBJ_NUM_ATTRIBS_EXT);
 
@@ -192,7 +192,7 @@ impl ObjMeshView {
     }
 }
 
-// ufbx.c:16776-16804 `ufbxi_obj_pop_props`
+// ufbx.c:16856-16884 `ufbxi_obj_pop_props`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_pop_props(uc: &Context, dst: &ListView<Prop>, count: usize) -> Result<(), Fail> {
@@ -244,7 +244,7 @@ pub(crate) fn obj_pop_props(uc: &Context, dst: &ListView<Prop>, count: usize) ->
     Ok(())
 }
 
-// ufbx.c:16806-16842 `ufbxi_obj_push_mesh`
+// ufbx.c:16886-16922 `ufbxi_obj_push_mesh`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_push_mesh(uc: &Context) -> Result<(), Fail> {
@@ -327,7 +327,7 @@ pub(crate) fn obj_push_mesh(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:16844-16859 `ufbxi_obj_flush_mesh`
+// ufbx.c:16924-16939 `ufbxi_obj_flush_mesh`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_flush_mesh(uc: &Context) -> Result<(), Fail> {
@@ -363,7 +363,7 @@ pub(crate) fn obj_flush_mesh(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:16861-16899 `ufbxi_obj_init`
+// ufbx.c:16941-16979 `ufbxi_obj_init`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_init(uc: &Context) -> Result<(), Fail> {
@@ -464,7 +464,7 @@ pub(crate) fn obj_init(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:16901-16922 `ufbxi_obj_free`
+// ufbx.c:16981-17002 `ufbxi_obj_free`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_free(uc: &Context) {
@@ -506,7 +506,7 @@ pub(crate) fn obj_free(uc: &Context) {
     }
 }
 
-// ufbx.c:16924-16980 `ufbxi_obj_read_line`
+// ufbx.c:17004-17060 `ufbxi_obj_read_line`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_read_line(uc: &Context) -> Result<(), Fail> {
@@ -606,7 +606,7 @@ pub(crate) fn obj_read_line(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:16982-16996 `ufbxi_obj_span_token`
+// ufbx.c:17062-17076 `ufbxi_obj_span_token`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_span_token(uc: &Context, start_token: usize, end_token: usize) -> String {
@@ -629,7 +629,7 @@ pub(crate) fn obj_span_token(uc: &Context, start_token: usize, end_token: usize)
     result
 }
 
-// ufbx.c:16998-17064 `ufbxi_obj_tokenize`
+// ufbx.c:17078-17144 `ufbxi_obj_tokenize`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_tokenize(uc: &Context) -> Result<(), Fail> {
@@ -750,7 +750,7 @@ pub(crate) fn obj_tokenize(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:17066-17071 `ufbxi_obj_tokenize_line`
+// ufbx.c:17146-17151 `ufbxi_obj_tokenize_line`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_tokenize_line(uc: &Context) -> Result<(), Fail> {
@@ -759,7 +759,7 @@ pub(crate) fn obj_tokenize_line(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:17073-17107 `ufbxi_obj_parse_vertex`
+// ufbx.c:17153-17187 `ufbxi_obj_parse_vertex`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_parse_vertex(uc: &Context, attrib: ObjAttrib, offset: usize) -> Result<(), Fail> {
@@ -825,7 +825,7 @@ pub(crate) fn obj_parse_vertex(uc: &Context, attrib: ObjAttrib, offset: usize) -
     Ok(())
 }
 
-// ufbx.c:17109-17165 `ufbxi_obj_parse_index`
+// ufbx.c:17189-17245 `ufbxi_obj_parse_index`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_parse_index<'a>(
@@ -907,7 +907,7 @@ pub(crate) fn obj_parse_index<'a>(
     Ok(&s[pos..])
 }
 
-// ufbx.c:17167-17295 `ufbxi_obj_parse_indices`
+// ufbx.c:17247-17375 `ufbxi_obj_parse_indices`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_parse_indices(
@@ -1126,7 +1126,7 @@ pub(crate) fn obj_parse_indices(
     Ok(())
 }
 
-// ufbx.c:17297-17303 `ufbxi_obj_parse_multi_indices`
+// ufbx.c:17377-17383 `ufbxi_obj_parse_multi_indices`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_parse_multi_indices(uc: &Context, window: usize) -> Result<(), Fail> {
@@ -1141,7 +1141,7 @@ pub(crate) fn obj_parse_multi_indices(uc: &Context, window: usize) -> Result<(),
     Ok(())
 }
 
-// ufbx.c:17305-17323 `ufbxi_parse_hex`
+// ufbx.c:17385-17403 `ufbxi_parse_hex`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn parse_hex(digits: &[u8]) -> u32 {
@@ -1166,7 +1166,7 @@ pub(crate) fn parse_hex(digits: &[u8]) -> u32 {
     value
 }
 
-// ufbx.c:17325-17364 `ufbxi_obj_parse_comment`
+// ufbx.c:17405-17444 `ufbxi_obj_parse_comment`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_parse_comment(uc: &Context) -> Result<(), Fail> {
@@ -1256,7 +1256,7 @@ pub(crate) fn obj_parse_comment(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:17366-17405 `ufbxi_obj_parse_material`
+// ufbx.c:17446-17485 `ufbxi_obj_parse_material`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_parse_material(uc: &Context) -> Result<(), Fail> {
@@ -1335,21 +1335,21 @@ pub(crate) fn obj_parse_material(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:17407 `#define ufbxi_obj_cmd1(a) ((uint32_t)(a)<<24u)`
+// ufbx.c:17487 `#define ufbxi_obj_cmd1(a) ((uint32_t)(a)<<24u)`
 #[cfg(feature = "obj")]
 #[inline(always)]
 pub(crate) const fn obj_cmd1(a: u8) -> u32 {
     (a as u32) << 24
 }
 
-// ufbx.c:17408 `#define ufbxi_obj_cmd2(a,b) ((uint32_t)(a)<<24u | (uint32_t)(b)<<16)`
+// ufbx.c:17488 `#define ufbxi_obj_cmd2(a,b) ((uint32_t)(a)<<24u | (uint32_t)(b)<<16)`
 #[cfg(feature = "obj")]
 #[inline(always)]
 pub(crate) const fn obj_cmd2(a: u8, b: u8) -> u32 {
     (a as u32) << 24 | (b as u32) << 16
 }
 
-// ufbx.c:17409 `#define ufbxi_obj_cmd3(a,b,c) ((uint32_t)(a)<<24u | (uint32_t)(b)<<16 | (uint32_t)(c)<<8u)`
+// ufbx.c:17489 `#define ufbxi_obj_cmd3(a,b,c) ((uint32_t)(a)<<24u | (uint32_t)(b)<<16 | (uint32_t)(c)<<8u)`
 // C-parity: the `ufbxi_obj_cmd3` macro has zero call sites in ufbx.c (no
 // dispatched OBJ keyword needs three packed bytes); kept with the other macros.
 #[allow(dead_code)]
@@ -1359,7 +1359,7 @@ pub(crate) const fn obj_cmd3(a: u8, b: u8, c: u8) -> u32 {
     (a as u32) << 24 | (b as u32) << 16 | (c as u32) << 8
 }
 
-// ufbx.c:17411-17431 `ufbxi_obj_pop_vertices`
+// ufbx.c:17491-17511 `ufbxi_obj_pop_vertices`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_pop_vertices(
@@ -1401,7 +1401,7 @@ pub(crate) fn obj_pop_vertices(
     Ok(())
 }
 
-// ufbx.c:17433-17480 `ufbxi_obj_setup_attrib`
+// ufbx.c:17513-17560 `ufbxi_obj_setup_attrib`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_setup_attrib(
@@ -1493,7 +1493,7 @@ pub(crate) fn obj_setup_attrib(
     Ok(())
 }
 
-// ufbx.c:17482-17495 `ufbxi_obj_pad_colors`
+// ufbx.c:17562-17575 `ufbxi_obj_pad_colors`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_pad_colors(uc: &Context, num_vertices: usize) -> Result<(), Fail> {
@@ -1532,7 +1532,7 @@ pub(crate) fn obj_pad_colors(uc: &Context, num_vertices: usize) -> Result<(), Fa
     Ok(())
 }
 
-// ufbx.c:17497-17678 `ufbxi_obj_pop_meshes`
+// ufbx.c:17577-17758 `ufbxi_obj_pop_meshes`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
@@ -1895,7 +1895,7 @@ pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
             if fbx_mesh.face_group_parts_view().count() > 0 {
                 let part: &View<MeshPart> = fbx_mesh.face_group_parts_view().at(0);
                 // C-parity: `part->num_faces` is assigned twice in a row
-                // (ufbx.c:17661-17662); the second write wins. Both are kept.
+                // (ufbx.c:17741-17742); the second write wins. Both are kept.
                 part.set_num_faces(fbx_mesh.num_faces());
                 part.set_num_faces(num_faces);
                 part.set_num_empty_faces(fbx_mesh.num_empty_faces());
@@ -1927,7 +1927,7 @@ pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:17680-17760 `ufbxi_obj_parse_file`
+// ufbx.c:17760-17840 `ufbxi_obj_parse_file`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_parse_file(uc: &Context) -> Result<(), Fail> {
@@ -2060,7 +2060,7 @@ pub(crate) fn obj_parse_file(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:17762-17774 `ufbxi_obj_flush_material`
+// ufbx.c:17842-17854 `ufbxi_obj_flush_material`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_flush_material(uc: &Context) -> Result<(), Fail> {
@@ -2087,7 +2087,7 @@ pub(crate) fn obj_flush_material(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:17776-17849 `ufbxi_obj_parse_prop`
+// ufbx.c:17856-17929 `ufbxi_obj_parse_prop`
 //
 // # Safety
 // `name` must be a valid `ufbx_string`: `data .. data + length` readable for
@@ -2243,7 +2243,7 @@ pub(crate) unsafe fn obj_parse_prop(
     Ok(())
 }
 
-// ufbx.c:17851-17901 `ufbxi_obj_parse_mtl_map`
+// ufbx.c:17931-17981 `ufbxi_obj_parse_mtl_map`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_parse_mtl_map(uc: &Context, prefix_len: usize) -> Result<(), Fail> {
@@ -2372,7 +2372,7 @@ pub(crate) fn obj_parse_mtl_map(uc: &Context, prefix_len: usize) -> Result<(), F
     Ok(())
 }
 
-// ufbx.c:17903-17933 `ufbxi_obj_parse_mtl`
+// ufbx.c:17983-18013 `ufbxi_obj_parse_mtl`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_parse_mtl(uc: &Context) -> Result<(), Fail> {
@@ -2420,7 +2420,7 @@ pub(crate) fn obj_parse_mtl(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:17935-18026 `ufbxi_obj_load_mtl`
+// ufbx.c:18015-18106 `ufbxi_obj_load_mtl`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_load_mtl(uc: &Context) -> Result<(), Fail> {
@@ -2653,7 +2653,7 @@ pub(crate) fn obj_load_mtl(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:18028-18036 `ufbxi_obj_load`
+// ufbx.c:18108-18116 `ufbxi_obj_load`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_load(uc: &Context) -> Result<(), Fail> {
@@ -2665,7 +2665,7 @@ pub(crate) fn obj_load(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:18038-18045 `ufbxi_mtl_load`
+// ufbx.c:18118-18125 `ufbxi_mtl_load`
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn mtl_load(uc: &Context) -> Result<(), Fail> {
@@ -2676,7 +2676,7 @@ pub(crate) fn mtl_load(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:18048-18052 `ufbxi_obj_load` (`#else` branch — feature disabled)
+// ufbx.c:18128-18132 `ufbxi_obj_load` (`#else` branch — feature disabled)
 #[cfg(not(feature = "obj"))]
 #[inline(always)]
 pub(crate) fn obj_load(uc: &Context) -> Result<(), Fail> {
@@ -2685,7 +2685,7 @@ pub(crate) fn obj_load(uc: &Context) -> Result<(), Fail> {
     ufbxi_fail_msg!(uc, "UFBXI_FEATURE_FORMAT_OBJ", "Feature disabled");
 }
 
-// ufbx.c:18054-18058 `ufbxi_mtl_load` (`#else` branch — feature disabled)
+// ufbx.c:18134-18138 `ufbxi_mtl_load` (`#else` branch — feature disabled)
 #[cfg(not(feature = "obj"))]
 #[inline(always)]
 pub(crate) fn mtl_load(uc: &Context) -> Result<(), Fail> {
@@ -2694,7 +2694,7 @@ pub(crate) fn mtl_load(uc: &Context) -> Result<(), Fail> {
     ufbxi_fail_msg!(uc, "UFBXI_FEATURE_FORMAT_OBJ", "Feature disabled");
 }
 
-// ufbx.c:18060-18062 `ufbxi_obj_free` (`#else` branch — feature disabled)
+// ufbx.c:18140-18142 `ufbxi_obj_free` (`#else` branch — feature disabled)
 #[cfg(not(feature = "obj"))]
 #[inline(always)]
 pub(crate) fn obj_free(uc: &Context) {

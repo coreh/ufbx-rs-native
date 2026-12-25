@@ -1803,7 +1803,7 @@ pub(crate) fn ceil(x: f64) -> f64 {
 
 // ufbx_math.c:2022-2074 `ufbx_rint`
 // NOTE: rint is round-half-to-EVEN — never `f64::round` (PORTING.md "Floats");
-// it sits on the keyframe-time quantization path (ufbx.c:26011-26012).
+// it sits on the keyframe-time quantization path (ufbx.c:26091-26092).
 pub(crate) fn rint(x: f64) -> f64 {
     const TWO52: [f64; 2] = [
         4.50359962737049600000e+15,  /* 0x43300000, 0x00000000 */

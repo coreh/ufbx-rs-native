@@ -1536,6 +1536,18 @@ impl<M: Mode> View<Mesh, M> {
         view_raw_shared!(self, face_hole)
     }
     #[inline(always)]
+    pub(crate) fn face_smoothing_mask(&self) -> List<u32> {
+        view_read_shared!(self, face_smoothing_mask)
+    }
+    #[inline(always)]
+    pub(crate) fn face_smoothing_mask_view(&self) -> &View<List<u32>, M> {
+        view_project!(self, face_smoothing_mask)
+    }
+    #[inline(always)]
+    pub(crate) fn face_smoothing_mask_ptr(&self) -> *const List<u32> {
+        view_raw_shared!(self, face_smoothing_mask)
+    }
+    #[inline(always)]
     pub(crate) fn edges(&self) -> List<Edge> {
         view_read_shared!(self, edges)
     }
@@ -2040,6 +2052,14 @@ impl View<Mesh, Mut> {
     #[inline(always)]
     pub(crate) fn face_hole_raw(&self) -> *mut List<bool> {
         view_raw_mut!(self, face_hole)
+    }
+    #[inline(always)]
+    pub(crate) fn set_face_smoothing_mask(&self, value: List<u32>) {
+        view_write!(self, face_smoothing_mask, value)
+    }
+    #[inline(always)]
+    pub(crate) fn face_smoothing_mask_raw(&self) -> *mut List<u32> {
+        view_raw_mut!(self, face_smoothing_mask)
     }
     #[inline(always)]
     pub(crate) fn set_edges(&self, value: List<Edge>) {

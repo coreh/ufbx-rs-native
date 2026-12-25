@@ -130,7 +130,7 @@ jobs:
         working-directory: rust
         run: MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-tree-borrows" cargo +nightly miri test --test miri
 
-  # Public API must equal published ufbx-rust 0.11.2 modulo the divergences
+  # Public API must equal published ufbx-rust 0.11.8 modulo the divergences
   # documented in COMPAT.md (expectations file: rust/tools/api/).
   public_api:
     name: Check public API against ufbx-rust
@@ -147,12 +147,12 @@ jobs:
         run: |
           rustup toolchain install nightly-2026-08-08 --profile minimal
           cargo install cargo-public-api --version 0.52.0 --locked
-      - name: Diff public API vs crates.io ufbx 0.11.2
+      - name: Diff public API vs crates.io ufbx 0.11.8
         env:
           RUSTUP_TOOLCHAIN: nightly-2026-08-08
         run: rust/tools/check_public_api.sh
 
-  # Drop-in proof: ufbx-rust's own test suite (pinned v0.11.2 tag, unmodified)
+  # Drop-in proof: ufbx-rust's own test suite (pinned v0.11.8 tag, unmodified)
   # runs with this crate substituted as the `ufbx` dependency.
   ufbx_rust_tests:
     name: Run ufbx-rust tests against port

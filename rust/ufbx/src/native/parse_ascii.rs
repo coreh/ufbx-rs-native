@@ -1,17 +1,17 @@
 //! Port of the `// -- ASCII parsing` banner section of `ufbx.c`
-//! (starting at ufbx.c:9399). This module covers the section in full: the
+//! (starting at ufbx.c:9401). This module covers the section in full: the
 //! refill/yield/peek/next source machinery, the magic-comment
 //! version scanner, the space character class, the token string buffers, the
 //! `ufbxi_ascii_span` array capture, the tokenizer plus its
-//! `try_ignore_string`/`accept` front end (ufbx.c:9399-9903), and the
+//! `try_ignore_string`/`accept` front end (ufbx.c:9401-9905), and the
 //! value/array parsing layer — the inline int/float array readers, the
 //! `ufbxi_ascii_array_task` span scanner, and the base64 decoder
-//! (ufbx.c:9905-10277), and finally the node-level parser
-//! `ufbxi_ascii_parse_node` (ufbx.c:10280-10690).
+//! (ufbx.c:9907-10279), and finally the node-level parser
+//! `ufbxi_ascii_parse_node` (ufbx.c:10282-10692).
 //!
 //! The `ufbxi_ascii` / `ufbxi_ascii_token` context structs are owned by
 //! `native::parse` (they are declared with the rest of `ufbxi_context` at
-//! ufbx.c:6238-6277) — used from here, not redefined. Number parsing routes
+//! ufbx.c:6239-6278) — used from here, not redefined. Number parsing routes
 //! through `native::float_parse` (`ufbxi_parse_int64`/`ufbxi_parse_double`),
 //! including the `UFBXI_PARSE_DOUBLE_AS_BINARY32` flag override for
 //! `ua->parse_as_f32`.
@@ -25,10 +25,10 @@
 //!
 //! Threading: `ua->retain_buf` / `ua->src_is_retained` / `uc->tmp_ascii_spans`
 //! are used by the single-threaded path as well, so they carry no fork. The
-//! `ufbxi_ascii_array_task` family (ufbx.c:9961-10153) IS the threaded array
+//! `ufbxi_ascii_array_task` family (ufbx.c:9963-10155) IS the threaded array
 //! worker; the only place it forks off the single-threaded path is its
 //! thread-pool submission site in `ufbxi_ascii_parse_node`
-//! (ufbx.c:10649-10655), which dispatches `ascii_array_task_fn` through
+//! (ufbx.c:10651-10657), which dispatches `ascii_array_task_fn` through
 //! `ufbxi_thread_pool_create_task` / `ufbxi_thread_pool_run_task`
 //! (`native::thread`) and falls back to the inline
 //! `ufbxi_ascii_array_task_imp` when no task slot is available.
@@ -66,25 +66,25 @@ use crate::native::view::{view_read, view_write, Const, Mut, Run, View};
 use crate::native::warnings::ufbxi_warnf;
 use crate::prelude::{slice_from_ptr, Real, String, StringView};
 
-// ufbx.c:9401 `#define UFBXI_ASCII_END '\0'`
+// ufbx.c:9403 `#define UFBXI_ASCII_END '\0'`
 pub(crate) const ASCII_END: u8 = b'\0';
-// ufbx.c:9402 `#define UFBXI_ASCII_NAME 'N'`
+// ufbx.c:9404 `#define UFBXI_ASCII_NAME 'N'`
 pub(crate) const ASCII_NAME: u8 = b'N';
-// ufbx.c:9403 `#define UFBXI_ASCII_BARE_WORD 'B'`
+// ufbx.c:9405 `#define UFBXI_ASCII_BARE_WORD 'B'`
 pub(crate) const ASCII_BARE_WORD: u8 = b'B';
-// ufbx.c:9404 `#define UFBXI_ASCII_INT 'I'`
+// ufbx.c:9406 `#define UFBXI_ASCII_INT 'I'`
 pub(crate) const ASCII_INT: u8 = b'I';
-// ufbx.c:9405 `#define UFBXI_ASCII_FLOAT 'F'`
+// ufbx.c:9407 `#define UFBXI_ASCII_FLOAT 'F'`
 pub(crate) const ASCII_FLOAT: u8 = b'F';
-// ufbx.c:9406 `#define UFBXI_ASCII_STRING 'S'`
+// ufbx.c:9408 `#define UFBXI_ASCII_STRING 'S'`
 pub(crate) const ASCII_STRING: u8 = b'S';
 
-// C: `uc->data = uc->data_begin = ua->src = "";` (ufbx.c:9445) — the empty
+// C: `uc->data = uc->data_begin = ua->src = "";` (ufbx.c:9447) — the empty
 // string literal is one readable NUL byte, and `ua->src_end = ua->src + 1`
 // depends on that byte existing.
 static ASCII_EMPTY_STRING: [u8; 1] = [0];
 
-// ufbx.c:9408-9451 `ufbxi_ascii_refill`
+// ufbx.c:9410-9453 `ufbxi_ascii_refill`
 // `allow(unused_assignments)`: C's `char *dst_buffer = NULL; size_t dst_size = 0;`
 // initializers are kept verbatim even though both branches overwrite them.
 #[allow(unused_assignments)]
@@ -195,7 +195,7 @@ pub(crate) fn ascii_refill(uc: &Context) -> u8 {
     }
 }
 
-// ufbx.c:9453-9474 `ufbxi_ascii_yield`
+// ufbx.c:9455-9476 `ufbxi_ascii_yield`
 #[inline(never)]
 pub(crate) fn ascii_yield(uc: &Context) -> u8 {
     let ua: &AsciiView = uc.ascii_view();
@@ -232,7 +232,7 @@ pub(crate) fn ascii_yield(uc: &Context) -> u8 {
     ret
 }
 
-// ufbx.c:9476-9481 `ufbxi_ascii_peek`
+// ufbx.c:9478-9483 `ufbxi_ascii_peek`
 #[inline(always)]
 pub(crate) fn ascii_peek(uc: &Context) -> u8 {
     let ua: &AsciiView = uc.ascii_view();
@@ -244,7 +244,7 @@ pub(crate) fn ascii_peek(uc: &Context) -> u8 {
     unsafe { *ua.src() }
 }
 
-// ufbx.c:9483-9490 `ufbxi_ascii_next`
+// ufbx.c:9485-9492 `ufbxi_ascii_next`
 #[inline(always)]
 pub(crate) fn ascii_next(uc: &Context) -> u8 {
     let ua: &AsciiView = uc.ascii_view();
@@ -262,7 +262,7 @@ pub(crate) fn ascii_next(uc: &Context) -> u8 {
     unsafe { *ua.src() }
 }
 
-// ufbx.c:9492-9529 `ufbxi_ascii_parse_version`
+// ufbx.c:9494-9531 `ufbxi_ascii_parse_version`
 #[inline(never)]
 pub(crate) fn ascii_parse_version(uc: &Context) -> u32 {
     // C: `uint8_t digits[3];` — written before read (`num_digits` gates every
@@ -311,25 +311,25 @@ pub(crate) fn ascii_parse_version(uc: &Context) -> u32 {
     1000u32 * digits[0] as u32 + 100u32 * digits[1] as u32 + 10u32 * digits[2] as u32
 }
 
-// ufbx.c:9531-9535 `ufbxi_space_mask`
+// ufbx.c:9533-9537 `ufbxi_space_mask`
 pub(crate) const SPACE_MASK: u32 = (1u32 << (b' ' as u32 - 1))
     | (1u32 << (b'\t' as u32 - 1))
     | (1u32 << (b'\r' as u32 - 1))
     | (1u32 << (b'\n' as u32 - 1));
 
-// ufbx.c:9537-9539 `ufbx_static_assert(space_codepoint, ...)`
+// ufbx.c:9539-9541 `ufbx_static_assert(space_codepoint, ...)`
 const _: () = assert!(
     b' ' as u32 <= 32u32 && b'\t' as u32 <= 32u32 && b'\r' as u32 <= 32u32 && b'\n' as u32 <= 32u32
 );
 
-// ufbx.c:9541-9545 `ufbxi_is_space`
+// ufbx.c:9543-9547 `ufbxi_is_space`
 #[inline(always)]
 pub(crate) fn is_space(c: u8) -> bool {
     let v: u32 = (c as u32).wrapping_sub(1);
     v < 32 && ((SPACE_MASK >> v) & 0x1) != 0
 }
 
-// ufbx.c:9547-9605 `ufbxi_ascii_skip_whitespace`
+// ufbx.c:9549-9607 `ufbxi_ascii_skip_whitespace`
 #[inline(never)]
 pub(crate) fn ascii_skip_whitespace(uc: &Context) -> u8 {
     let ua: &AsciiView = uc.ascii_view();
@@ -391,7 +391,7 @@ pub(crate) fn ascii_skip_whitespace(uc: &Context) -> u8 {
     c
 }
 
-// ufbx.c:9607-9618 `ufbxi_ascii_push_token_char`
+// ufbx.c:9609-9620 `ufbxi_ascii_push_token_char`
 #[inline(always)]
 pub(crate) fn ascii_push_token_char(
     uc: &Context,
@@ -432,7 +432,7 @@ pub(crate) fn ascii_push_token_char(
     Ok(())
 }
 
-// ufbx.c:9620-9632 `ufbxi_ascii_push_token_string`
+// ufbx.c:9622-9634 `ufbxi_ascii_push_token_string`
 ///
 /// # Safety
 /// `data` must address a readable run of `length` bytes — an untypeable run
@@ -480,7 +480,7 @@ pub(crate) unsafe fn ascii_push_token_string(
     Ok(())
 }
 
-// ufbx.c:9634-9654 `ufbxi_ascii_skip_until`
+// ufbx.c:9636-9656 `ufbxi_ascii_skip_until`
 #[inline(never)]
 pub(crate) fn ascii_skip_until(uc: &Context, dst: u8) -> Result<(), Fail> {
     let ua: &AsciiView = uc.ascii_view();
@@ -510,7 +510,7 @@ pub(crate) fn ascii_skip_until(uc: &Context, dst: u8) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:9655-9659 `ufbxi_ascii_span`
+// ufbx.c:9657-9661 `ufbxi_ascii_span`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct AsciiSpan {
@@ -518,7 +518,7 @@ pub(crate) struct AsciiSpan {
     pub length: usize,
 }
 
-// ufbx.c:9661-9703 `ufbxi_ascii_store_array`
+// ufbx.c:9663-9705 `ufbxi_ascii_store_array`
 #[inline(never)]
 pub(crate) fn ascii_store_array(uc: &Context, tmp_buf: &BufView) -> Result<(), Fail> {
     let ua: &AsciiView = uc.ascii_view();
@@ -595,9 +595,9 @@ pub(crate) fn ascii_store_array(uc: &Context, tmp_buf: &BufView) -> Result<(), F
     Ok(())
 }
 
-// ufbx.c:9705-9731 `ufbxi_ascii_try_ignore_string`
+// ufbx.c:9707-9733 `ufbxi_ascii_try_ignore_string`
 // C-parity: the C function returns `int` and conflates "not a string" (0) with
-// the `ufbxi_check()` failure path (also 0) — the caller (ufbx.c:10369) cannot
+// the `ufbxi_check()` failure path (also 0) — the caller (ufbx.c:10371) cannot
 // tell them apart and proceeds either way with `uc->error` set. Ported as
 // `-> bool` with `ufbxi_check_return!(..., false)` so the error frame is still
 // pushed; do NOT "fix" this into a `Result`.
@@ -636,7 +636,7 @@ pub(crate) fn ascii_try_ignore_string(uc: &Context, token: &AsciiTokenView) -> b
     false
 }
 
-// ufbx.c:9733-9891 `ufbxi_ascii_next_token`
+// ufbx.c:9735-9893 `ufbxi_ascii_next_token`
 #[inline(never)]
 pub(crate) fn ascii_next_token(uc: &Context, token: &AsciiTokenView) -> Result<(), Fail> {
     let ua: &AsciiView = uc.ascii_view();
@@ -867,11 +867,11 @@ pub(crate) fn ascii_next_token(uc: &Context, token: &AsciiTokenView) -> Result<(
     Ok(())
 }
 
-// ufbx.c:9893-9903 `ufbxi_ascii_accept`
+// ufbx.c:9895-9905 `ufbxi_ascii_accept`
 // C-parity: same `int`-conflation as `ufbxi_ascii_try_ignore_string` — the
 // `ufbxi_check()` failure path and "token type did not match" both return 0,
-// and callers use the result both as a boolean (ufbx.c:10397) and via
-// `ufbxi_check()` (ufbx.c:10303). Ported as `-> bool`.
+// and callers use the result both as a boolean (ufbx.c:10399) and via
+// `ufbxi_check()` (ufbx.c:10305). Ported as `-> bool`.
 // C `ufbxi_nodiscard` -> `#[must_use]`.
 #[must_use]
 pub(crate) fn ascii_accept(uc: &Context, type_: u8) -> bool {
@@ -890,7 +890,7 @@ pub(crate) fn ascii_accept(uc: &Context, type_: u8) -> bool {
     }
 }
 
-// ufbx.c:9905-9959 `ufbxi_ascii_read_int_array`
+// ufbx.c:9907-9961 `ufbxi_ascii_read_int_array`
 #[inline(never)]
 pub(crate) fn ascii_read_int_array(
     uc: &Context,
@@ -999,7 +999,7 @@ pub(crate) fn ascii_read_int_array(
     Ok(())
 }
 
-// ufbx.c:9961-9968 `ufbxi_ascii_array_task`
+// ufbx.c:9963-9970 `ufbxi_ascii_array_task`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct AsciiArrayTask {
@@ -1041,7 +1041,7 @@ impl View<AsciiArrayTask> {
     }
 }
 
-// ufbx.c:9970-10003 `ufbxi_ascii_array_task_parse_floats`
+// ufbx.c:9972-10005 `ufbxi_ascii_array_task_parse_floats`
 ///
 /// Parses comma-separated floats out of `src` into the task's destination
 /// array, returning the offset within `src` of the byte after the last
@@ -1133,7 +1133,7 @@ pub(crate) unsafe fn ascii_array_task_parse_floats(
     Some(src_begin)
 }
 
-// ufbx.c:10005-10035 `ufbxi_ascii_array_task_parse_ints`
+// ufbx.c:10007-10037 `ufbxi_ascii_array_task_parse_ints`
 ///
 /// Parses comma-separated integers out of `src` into the task's destination
 /// array, returning the offset within `src` of the byte after the last
@@ -1223,7 +1223,7 @@ pub(crate) unsafe fn ascii_array_task_parse_ints(
     Some(src_begin)
 }
 
-// ufbx.c:10037-10045 `ufbxi_ascii_array_task_parse`
+// ufbx.c:10039-10047 `ufbxi_ascii_array_task_parse`
 ///
 /// Dispatches to the float or int worker by the task's `arr_type`, returning
 /// the offset within `src` of the byte after the last committed comma, or
@@ -1250,7 +1250,7 @@ pub(crate) unsafe fn ascii_array_task_parse(
     }
 }
 
-// ufbx.c:10047-10052 `ufbxi_ascii_scan_state`
+// ufbx.c:10049-10054 `ufbxi_ascii_scan_state`
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AsciiScanState {
@@ -1260,7 +1260,7 @@ pub(crate) enum AsciiScanState {
     Comma = 3,
 }
 
-// ufbx.c:10054-10143 `ufbxi_ascii_array_task_imp`
+// ufbx.c:10056-10145 `ufbxi_ascii_array_task_imp`
 ///
 /// Scans the task's spans, parsing their comma-separated values into the task's
 /// destination array; returns C's `false` on a parse error or a destination the
@@ -1414,9 +1414,9 @@ pub(crate) unsafe fn ascii_array_task_imp(t: &View<AsciiArrayTask, Mut>) -> bool
     true
 }
 
-// ufbx.c:10145-10153 `ufbxi_ascii_array_task_fn`
+// ufbx.c:10147-10155 `ufbxi_ascii_array_task_fn`
 // `ufbxi_task_fn` entry point handed to the thread pool by
-// `ufbxi_ascii_parse_node` (ufbx.c:10649-10655).
+// `ufbxi_ascii_parse_node` (ufbx.c:10651-10657).
 #[inline(never)]
 pub(crate) unsafe extern "C" fn ascii_array_task_fn(task: *mut Task) -> bool {
     // SAFETY: `task` points to a valid, live `Task` (thread-pool contract); its
@@ -1436,7 +1436,7 @@ pub(crate) unsafe extern "C" fn ascii_array_task_fn(task: *mut Task) -> bool {
     true
 }
 
-// ufbx.c:10155-10217 `ufbxi_ascii_read_float_array`
+// ufbx.c:10157-10219 `ufbxi_ascii_read_float_array`
 #[inline(never)]
 pub(crate) fn ascii_read_float_array(
     uc: &Context,
@@ -1553,7 +1553,7 @@ pub(crate) fn ascii_read_float_array(
     Ok(())
 }
 
-// ufbx.c:10219-10234 `ufbxi_setup_base64`
+// ufbx.c:10221-10236 `ufbxi_setup_base64`
 // C `ufbxi_nounroll` is an optimizer pragma with no Rust analogue; the loops
 // port as plain `while`s.
 #[inline(never)]
@@ -1587,7 +1587,7 @@ pub(crate) fn setup_base64(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:10236-10277 `ufbxi_decode_base64`
+// ufbx.c:10238-10279 `ufbxi_decode_base64`
 // Rust port: the C `p_result->length` out-field is returned; `src` and `dst`
 // carry the paired pointer/count runs in their types.
 #[inline(never)]
@@ -1659,9 +1659,9 @@ pub(crate) fn decode_base64(
 }
 
 // Recursion limited by check at the start
-// ufbx.c:10280-10690 `ufbxi_ascii_parse_node`
+// ufbx.c:10282-10692 `ufbxi_ascii_parse_node`
 // `ufbxi_recursive_function(int, ufbxi_ascii_parse_node, ..., UFBXI_MAX_NODE_DEPTH + 1, ...)`
-// (ufbx.c:10281-10282): under regression, a thread-local depth guard wraps the
+// (ufbx.c:10283-10284): under regression, a thread-local depth guard wraps the
 // recursive body (which C splits into `ufbxi_ascii_parse_node_rec`); otherwise
 // the macro is empty and the wrapper is a plain call.
 #[inline(never)]
@@ -2519,7 +2519,7 @@ fn ascii_parse_node_rec(
 mod tests {
     use super::*;
 
-    // `ufbxi_is_space` (ufbx.c:9541-9545) is context-free: exactly
+    // `ufbxi_is_space` (ufbx.c:9543-9547) is context-free: exactly
     // ' ', '\t', '\r', '\n' and nothing else, including the c == 0 wraparound.
     #[test]
     fn test_is_space() {

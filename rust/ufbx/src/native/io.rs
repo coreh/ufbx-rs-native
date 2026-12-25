@@ -1,19 +1,19 @@
-//! Port of the `// -- IO` (ufbx.c:6700-6917), `// -- File IO`
-//! (ufbx.c:6977-7182) and `// -- Memory IO` (ufbx.c:7184-7237) banner sections:
+//! Port of the `// -- IO` (ufbx.c:6701-6918), `// -- File IO`
+//! (ufbx.c:6978-7183) and `// -- Memory IO` (ufbx.c:7185-7238) banner sections:
 //! the `ufbxi_refill`/read/skip buffer machinery on `ufbxi_context`, the
 //! `ufbxi_file_context` begin/end pair, the stdio-backed file streams and the
 //! memory streams. Their only entry points, the public `ufbx_open_file`/
-//! `ufbx_open_memory`/`ufbx_default_open_file` plumbing (ufbx.c:30414-30503,
+//! `ufbx_open_memory`/`ufbx_default_open_file` plumbing (ufbx.c:30515-30604,
 //! `-- API` banner), live in `native::api` per the PORTING.md Naming table.
 //!
-//! `ufbxi_init_ator` (ufbx.c:6922-6939) sits between `ufbxi_read_to` and
+//! `ufbxi_init_ator` (ufbx.c:6923-6940) sits between `ufbxi_read_to` and
 //! `ufbxi_file_context` in the C source but is owned by `native::allocator`
 //! (see the note in that module's header) — used from here, not redefined.
 //!
 //! stdio access goes through `extern "C"` libc declarations (`fopen`, `fread`,
 //! ...) mirroring the C build's direct libc calls — same rationale as the
 //! `malloc` externs in `native::allocator`: libc is already linked on std
-//! targets. The `UFBX_EXTERNAL_STDIO` branch (ufbx.c:7143-7182) has no
+//! targets. The `UFBX_EXTERNAL_STDIO` branch (ufbx.c:7144-7183) has no
 //! corresponding cargo feature and is not ported.
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
@@ -53,7 +53,7 @@ fn cursor_after(uc: &Context, consumed: usize) -> *const u8 {
     window.subrun(consumed, available - consumed).as_ptr()
 }
 
-// ufbx.c:6702-6767 `ufbxi_refill`
+// ufbx.c:6703-6768 `ufbxi_refill`
 // C: `static ufbxi_noinline const char *` — returns NULL on failure.
 #[inline(never)]
 pub(crate) fn refill(uc: &Context, size: usize, require_size: bool) -> *const u8 {
@@ -193,7 +193,7 @@ pub(crate) fn refill(uc: &Context, size: usize, require_size: bool) -> *const u8
     uc.read_buffer()
 }
 
-// ufbx.c:6769-6773 `ufbxi_pause_progress`
+// ufbx.c:6770-6774 `ufbxi_pause_progress`
 #[inline(always)]
 pub(crate) fn pause_progress(uc: &Context) {
     // SAFETY: moves the yield bytes into `data_size`; their sum, and so the
@@ -204,7 +204,7 @@ pub(crate) fn pause_progress(uc: &Context) {
     }
 }
 
-// ufbx.c:6775-6785 `ufbxi_resume_progress`
+// ufbx.c:6776-6786 `ufbxi_resume_progress`
 #[inline(never)]
 pub(crate) fn resume_progress(uc: &Context) -> Result<(), Fail> {
     // SAFETY: splits off at most `data_size` bytes as the yield; the sum, and
@@ -225,7 +225,7 @@ pub(crate) fn resume_progress(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:6787-6801 `ufbxi_yield`
+// ufbx.c:6788-6802 `ufbxi_yield`
 // (`yield` is a reserved word in Rust — trailing underscore, cf. `type_`.)
 #[inline(never)]
 pub(crate) fn yield_(uc: &Context, size: usize) -> *const u8 {
@@ -258,7 +258,7 @@ pub(crate) fn yield_(uc: &Context, size: usize) -> *const u8 {
     ret
 }
 
-// ufbx.c:6803-6810 `ufbxi_peek_bytes`
+// ufbx.c:6804-6811 `ufbxi_peek_bytes`
 #[inline(always)]
 pub(crate) fn peek_bytes(uc: &Context, size: usize) -> *const u8 {
     if uc.yield_size() >= size {
@@ -268,7 +268,7 @@ pub(crate) fn peek_bytes(uc: &Context, size: usize) -> *const u8 {
     }
 }
 
-// ufbx.c:6812-6827 `ufbxi_read_bytes`
+// ufbx.c:6813-6828 `ufbxi_read_bytes`
 #[inline(always)]
 pub(crate) fn read_bytes(uc: &Context, size: usize) -> *const u8 {
     // Refill the current buffer if necessary
@@ -293,7 +293,7 @@ pub(crate) fn read_bytes(uc: &Context, size: usize) -> *const u8 {
     ret
 }
 
-// ufbx.c:6829-6835 `ufbxi_consume_bytes`
+// ufbx.c:6830-6836 `ufbxi_consume_bytes`
 #[inline(always)]
 pub(crate) fn consume_bytes(uc: &Context, size: usize) {
     // Bytes must have been checked first with `ufbxi_peek_bytes()`
@@ -307,7 +307,7 @@ pub(crate) fn consume_bytes(uc: &Context, size: usize) {
     }
 }
 
-// ufbx.c:6837-6882 `ufbxi_skip_bytes`
+// ufbx.c:6838-6883 `ufbxi_skip_bytes`
 #[inline(never)]
 pub(crate) fn skip_bytes(uc: &Context, mut size: u64) -> Result<(), Fail> {
     if uc.skip_fn().is_some() {
@@ -342,7 +342,7 @@ pub(crate) fn skip_bytes(uc: &Context, mut size: u64) -> Result<(), Fail> {
                 // and causes us to seek indefinitely forwards as `fseek()` does not
                 // report if we hit EOF...
                 let mut single_byte = MaybeUninit::<[u8; 1]>::uninit(); // ufbxi_uninit
-                                                                        // PORT DIVERGENCE (ufbx.c:6855): C calls `uc->read_fn` here with
+                                                                        // PORT DIVERGENCE (ufbx.c:6856): C calls `uc->read_fn` here with
                                                                         // no null guard, so a stream that sets `skip_fn` but leaves
                                                                         // `read_fn` null invokes a null pointer. Check it first (matching
                                                                         // the sibling `read_to` guard); reconcile once upstream lands the fix.
@@ -404,7 +404,7 @@ pub(crate) fn skip_bytes(uc: &Context, mut size: u64) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:6884-6920 `ufbxi_read_to`
+// ufbx.c:6885-6921 `ufbxi_read_to`
 #[inline(never)]
 pub(crate) unsafe fn read_to(uc: &Context, dst: *mut c_void, mut size: usize) -> Result<(), Fail> {
     let mut ptr = dst as *mut u8;
@@ -483,10 +483,10 @@ pub(crate) unsafe fn read_to(uc: &Context, dst: *mut c_void, mut size: usize) ->
     Ok(())
 }
 
-// ufbx.c:6922-6939 `ufbxi_init_ator` — owned by `native::allocator` (see the
+// ufbx.c:6923-6940 `ufbxi_init_ator` — owned by `native::allocator` (see the
 // module header); used below via `allocator::init_ator`.
 
-// ufbx.c:6941-6946 `ufbxi_file_context`
+// ufbx.c:6942-6947 `ufbxi_file_context`
 #[repr(C)]
 pub(crate) struct InnerFileContext {
     pub error: Error,
@@ -572,7 +572,7 @@ impl FileContext {
     }
 }
 
-// ufbx.c:6948-6958 `ufbxi_begin_file_context`
+// ufbx.c:6949-6959 `ufbxi_begin_file_context`
 #[inline(never)]
 pub(crate) unsafe fn begin_file_context(
     fc: &FileContext,
@@ -616,7 +616,7 @@ pub(crate) unsafe fn begin_file_context(
     }
 }
 
-// ufbx.c:6960-6975 `ufbxi_end_file_context`
+// ufbx.c:6961-6976 `ufbxi_end_file_context`
 #[inline(never)]
 pub(crate) unsafe fn end_file_context(fc: &FileContext, ok: bool) -> Result<(), Error> {
     if !fc.parent_ator().is_null() {
@@ -699,7 +699,7 @@ pub(crate) struct FposT {
 const SEEK_CUR: i32 = 1;
 const SEEK_END: i32 = 2;
 
-// ufbx.c:6981-7065 `ufbxi_fopen` — the `_WIN32` branch (UTF-8 to UTF-16
+// ufbx.c:6982-7066 `ufbxi_fopen` — the `_WIN32` branch (UTF-8 to UTF-16
 // conversion + `_wfopen`).
 #[cfg(windows)]
 #[inline(never)]
@@ -732,7 +732,7 @@ pub(crate) unsafe fn fopen(
     // `i < path_len`; `wpath` addresses the C-parity destination, the 256-unit
     // local when `path_len < 255` and otherwise the `path_len + 1`-unit
     // allocation made above, indexed by `wlen` exactly as C indexes
-    // `wpath[wlen++]` (ufbx.c:6997-7030).
+    // `wpath[wlen++]` (ufbx.c:6998-7031).
     while i < path_len {
         let mut code: u32 = u32::MAX;
         let c: u8 = unsafe { *path.add(i) };
@@ -812,7 +812,7 @@ pub(crate) unsafe fn fopen(
     file
 }
 
-// ufbx.c:6981-7065 `ufbxi_fopen` — the plain-`fopen` branch.
+// ufbx.c:6982-7066 `ufbxi_fopen` — the plain-`fopen` branch.
 #[cfg(not(windows))]
 #[inline(never)]
 pub(crate) unsafe fn fopen(
@@ -859,7 +859,7 @@ pub(crate) unsafe fn fopen(
     file
 }
 
-// ufbx.c:7067-7080 `ufbxi_ftell`
+// ufbx.c:7068-7081 `ufbxi_ftell`
 pub(crate) unsafe fn ftell(file: *mut c_void) -> u64 {
     // C: `ftello()` (`UFBX_HAS_FTELLO`), `_ftelli64()` (`_MSC_VER`) or plain
     // `ftell()` — one branch per target, selected by cfg instead of #if (see
@@ -894,7 +894,7 @@ pub(crate) unsafe fn ftell(file: *mut c_void) -> u64 {
     u64::MAX
 }
 
-// ufbx.c:7082-7087 `ufbxi_stdio_read`
+// ufbx.c:7083-7088 `ufbxi_stdio_read`
 pub(crate) unsafe extern "C" fn stdio_read(
     user: *mut c_void,
     data: *mut c_void,
@@ -911,7 +911,7 @@ pub(crate) unsafe extern "C" fn stdio_read(
     unsafe { libc_stdio::fread(data, 1, max_size, file) }
 }
 
-// ufbx.c:7089-7096 `ufbxi_stdio_skip`
+// ufbx.c:7090-7097 `ufbxi_stdio_skip`
 pub(crate) unsafe extern "C" fn stdio_skip(user: *mut c_void, size: usize) -> bool {
     let file: *mut c_void = user;
     ufbx_assert!(size <= MAX_SKIP_SIZE);
@@ -926,7 +926,7 @@ pub(crate) unsafe extern "C" fn stdio_skip(user: *mut c_void, size: usize) -> bo
     true
 }
 
-// ufbx.c:7098-7118 `ufbxi_stdio_size`
+// ufbx.c:7099-7119 `ufbxi_stdio_size`
 pub(crate) unsafe extern "C" fn stdio_size(user: *mut c_void) -> u64 {
     let file: *mut c_void = user;
     let mut result: u64 = 0;
@@ -953,7 +953,7 @@ pub(crate) unsafe extern "C" fn stdio_size(user: *mut c_void) -> u64 {
     result
 }
 
-// ufbx.c:7120-7124 `ufbxi_stdio_close`
+// ufbx.c:7121-7125 `ufbxi_stdio_close`
 pub(crate) unsafe extern "C" fn stdio_close(user: *mut c_void) {
     let file: *mut c_void = user;
     // SAFETY: `user` is the `FILE *` this callback set was installed with by
@@ -961,7 +961,7 @@ pub(crate) unsafe extern "C" fn stdio_close(user: *mut c_void) {
     unsafe { libc_stdio::fclose(file) };
 }
 
-// ufbx.c:7126-7133 `ufbxi_stdio_init`
+// ufbx.c:7127-7134 `ufbxi_stdio_init`
 #[inline(never)]
 pub(crate) unsafe fn stdio_init(stream: *mut RawStream, file: *mut c_void, close: bool) {
     // SAFETY: `stream` points at the caller's live `RawStream` slot — the
@@ -976,7 +976,7 @@ pub(crate) unsafe fn stdio_init(stream: *mut RawStream, file: *mut c_void, close
     }
 }
 
-// ufbx.c:7135-7141 `ufbxi_stdio_open`
+// ufbx.c:7136-7142 `ufbxi_stdio_open`
 #[inline(never)]
 pub(crate) unsafe fn stdio_open(
     fc: &FileContext,
@@ -998,13 +998,13 @@ pub(crate) unsafe fn stdio_open(
     true
 }
 
-// ufbx.c:7143-7182 — the `UFBX_EXTERNAL_STDIO` variants of `ufbxi_stdio_init`/
+// ufbx.c:7144-7183 — the `UFBX_EXTERNAL_STDIO` variants of `ufbxi_stdio_init`/
 // `ufbxi_stdio_open` (user-provided `ufbx_stdio_*` functions): no cargo
 // feature maps to `UFBX_EXTERNAL_STDIO`; not ported.
 
 // -- Memory IO
 
-// ufbx.c:7186-7198 `ufbxi_memory_stream`
+// ufbx.c:7187-7199 `ufbxi_memory_stream`
 // C ends with a flexible array member `char data_copy[];` — header-only
 // struct; the copied bytes live at `(stream as *mut u8).add(size_of::<
 // MemoryStream>())` — `size_of::<MemoryStream>()` == C's
@@ -1026,16 +1026,16 @@ pub(crate) struct MemoryStream {
 
 // C's `offsetof(ufbxi_memory_stream, data_copy)` is the end of the last member
 // (a `char[]` FAM needs no padding), and both the copy destination
-// (ufbx.c:30483) and the allocation size (ufbx.c:30467) are derived from
+// (ufbx.c:30584) and the allocation size (ufbx.c:30568) are derived from
 // `size_of::<MemoryStream>()` in the Rust mapping — so the header must have no
 // trailing padding, and it must stay 8-byte aligned for the "header is aligned"
-// invariant the 8-byte size rounding at ufbx.c:30467 relies on.
+// invariant the 8-byte size rounding at ufbx.c:30568 relies on.
 const _: () = assert!(
     size_of::<MemoryStream>() == core::mem::offset_of!(MemoryStream, error) + size_of::<Error>()
 );
 const _: () = assert!(size_of::<MemoryStream>() % 8 == 0);
 
-// ufbx.c:7200-7207 `ufbxi_memory_read`
+// ufbx.c:7201-7208 `ufbxi_memory_read`
 pub(crate) unsafe extern "C" fn memory_read(
     user: *mut c_void,
     data: *mut c_void,
@@ -1062,7 +1062,7 @@ pub(crate) unsafe extern "C" fn memory_read(
     to_read
 }
 
-// ufbx.c:7209-7215 `ufbxi_memory_skip`
+// ufbx.c:7210-7216 `ufbxi_memory_skip`
 pub(crate) unsafe extern "C" fn memory_skip(user: *mut c_void, size: usize) -> bool {
     let stream = user as *mut MemoryStream;
     // SAFETY (both accesses): `user` is the `MemoryStream` this callback set was
@@ -1075,7 +1075,7 @@ pub(crate) unsafe extern "C" fn memory_skip(user: *mut c_void, size: usize) -> b
     true
 }
 
-// ufbx.c:7217-7221 `ufbxi_memory_size`
+// ufbx.c:7218-7222 `ufbxi_memory_size`
 pub(crate) unsafe extern "C" fn memory_size(user: *mut c_void) -> u64 {
     let stream = user as *mut MemoryStream;
     // SAFETY: `user` is the `MemoryStream` this callback set was installed with
@@ -1083,7 +1083,7 @@ pub(crate) unsafe extern "C" fn memory_size(user: *mut c_void) -> u64 {
     unsafe { (*stream).size as u64 }
 }
 
-// ufbx.c:7223-7237 `ufbxi_memory_close`
+// ufbx.c:7224-7238 `ufbxi_memory_close`
 pub(crate) unsafe extern "C" fn memory_close(user: *mut c_void) {
     let stream = user as *mut MemoryStream;
     // SAFETY (every access to `*stream` below): `user` is the `MemoryStream`
@@ -1116,7 +1116,7 @@ pub(crate) unsafe extern "C" fn memory_close(user: *mut c_void) {
     } else {
         // SAFETY: with no parent, the stream owns `local_ator`; the stack copy
         // keeps the allocator usable while the block holding it is released
-        // (C-parity, ufbx.c:7232-7236).
+        // (C-parity, ufbx.c:7233-7237).
         let mut ator: Allocator = unsafe { (*stream).local_ator };
         // SAFETY: the stream block of `self_size` bytes came from this allocator
         // — the stack copy of the stream's own.

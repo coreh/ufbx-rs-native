@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Drop-in parity gate: run ufbx-rust's OWN test suite (unmodified, from the
-# pinned v0.11.2 tag) against this crate as the `ufbx` dependency.
+# pinned v0.11.8 tag) against this crate as the `ufbx` dependency.
 # The crates.io tarball excludes tests/, so the suite comes from git.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-UFBX_RUST_REV="b608754e3d513572bcc1f59eb8604a2cfe3b2a0a"  # v0.11.2
+UFBX_RUST_REV="acacf90d12837e64d8a5aee605d770a35ac9ed95"  # v0.11.8
 
 HARNESS="$(mktemp -d)"
 trap 'rm -rf "$HARNESS"' EXIT

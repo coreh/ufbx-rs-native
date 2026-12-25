@@ -1,4 +1,4 @@
-//! Port of the `// -- Printf` banner section (ufbx.c:3284-3366).
+//! Port of the `// -- Printf` banner section (ufbx.c:3285-3367).
 //!
 //! ufbx.c ships its own printf with a restricted format subset (`%s`, `%u`,
 //! `%zu`, plus `*` / `.*` width/precision and `%%`); `ufbxi_vprint` calls
@@ -140,7 +140,7 @@ fn va_arg<'a>(args: &[PrintArg<'a>], ix: &mut usize) -> PrintArg<'a> {
     }
 }
 
-// ufbx.c:3286-3290 `ufbxi_print_buffer`
+// ufbx.c:3287-3291 `ufbxi_print_buffer`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct PrintBuffer {
@@ -149,12 +149,12 @@ pub(crate) struct PrintBuffer {
     pub(crate) pos: usize,
 }
 
-// ufbx.c:3292-3294
+// ufbx.c:3293-3295
 pub(crate) const PRINT_UNSIGNED: u32 = 0x1;
 pub(crate) const PRINT_STRING: u32 = 0x2;
 pub(crate) const PRINT_SIZE_T: u32 = 0x10;
 
-// ufbx.c:3296-3309 `ufbxi_print_append`
+// ufbx.c:3297-3310 `ufbxi_print_append`
 pub(crate) unsafe fn print_append(
     buf: *mut PrintBuffer,
     min_width: usize,
@@ -192,7 +192,7 @@ pub(crate) unsafe fn print_append(
     }
 }
 
-// ufbx.c:3311-3320 `ufbxi_print_format_int`
+// ufbx.c:3312-3321 `ufbxi_print_format_int`
 // C formats backwards from one-past-the-end: `*--buffer = ...`.
 pub(crate) unsafe fn print_format_int(mut buffer: *mut u8, mut value: u64) -> *mut u8 {
     // SAFETY: `buffer` is one past the end of a scratch buffer with room for the
@@ -215,7 +215,7 @@ pub(crate) unsafe fn print_format_int(mut buffer: *mut u8, mut value: u64) -> *m
     buffer
 }
 
-// ufbx.c:3322-3366 `ufbxi_vprint`
+// ufbx.c:3323-3367 `ufbxi_vprint`
 // `fmt` is a NUL-terminated byte string (macro wrappers append the NUL);
 // `args` replaces the C `va_list` (see module docs).
 pub(crate) unsafe fn vprint(buf: *mut PrintBuffer, fmt: *const u8, args: &[PrintArg]) {

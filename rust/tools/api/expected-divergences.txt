@@ -83,7 +83,6 @@
 +pub fn ufbx::find_shader_texture_input<'a>(&'a ufbx::ShaderTexture, &str) -> core::option::Option<&'a ufbx::ShaderTextureInput>
 +pub fn ufbx::get_bone_pose<'a>(&'a ufbx::Pose, &ufbx::Node) -> core::option::Option<&'a ufbx::BonePose>
 +pub fn ufbx::set_panic_handler(fn(&str))
-+pub ufbx::MaterialMap::value_components: u8
 +pub ufbx::RawProgressCb::fn_: core::option::Option<fn(*mut core::ffi::c_void, *const ufbx::Progress) -> ufbx::RawEnum<ufbx::ProgressResult>>
 +pub ufbx::ShaderTexture::main_texture: core::option::Option<ufbx::Ref<ufbx::Texture>>
 +pub ufbx::ShaderTextureInput::prop: core::option::Option<ufbx::Ref<ufbx::Prop>>
@@ -111,7 +110,6 @@
 -pub fn ufbx::get_bone_pose<'a>(&'a ufbx::Pose, &'a ufbx::Node) -> core::option::Option<&'a ufbx::BonePose>
 -pub static ufbx::ufbx_empty_blob: ufbx::Blob
 -pub static ufbx::ufbx_empty_string: ufbx::String
--pub ufbx::MaterialMap::value_components: u32
 -pub ufbx::RawProgressCb::fn_: core::option::Option<fn(*mut core::ffi::c_void, *const ufbx::Progress) -> ufbx::ProgressResult>
 -pub ufbx::ShaderTexture::main_texture: ufbx::Ref<ufbx::Texture>
 -pub ufbx::ShaderTextureInput::prop: ufbx::Ref<ufbx::Prop>

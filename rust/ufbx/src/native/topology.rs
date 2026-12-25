@@ -1,12 +1,12 @@
-//! Port of the `// -- Topology` banner section (ufbx.c:28251-28827).
+//! Port of the `// -- Topology` banner section (ufbx.c:28334-28917).
 //!
 //! Three C blocks live here:
-//!   * `#if UFBXI_FEATURE_KD` (ufbx.c:28253-28478) — the ngon context, the
+//!   * `#if UFBXI_FEATURE_KD` (ufbx.c:28336-28561) — the ngon context, the
 //!     KD-tree node/triangle types, the 2D projection + orientation helpers and
 //!     the KD build/query pair.
-//!   * `#if UFBXI_FEATURE_TRIANGULATION` (ufbx.c:28480-28698) — the ear-clipping
+//!   * `#if UFBXI_FEATURE_TRIANGULATION` (ufbx.c:28563-28781) — the ear-clipping
 //!     ngon triangulator and its triangle-quality weight.
-//!   * ungated (ufbx.c:28700-28827) — the half-edge topology builder
+//!   * ungated (ufbx.c:28783-28917) — the half-edge topology builder
 //!     (`ufbxi_compute_topology`) with its two comparators, and the smooth-edge
 //!     predicate `ufbxi_is_edge_smooth`.
 //!
@@ -42,9 +42,9 @@ use core::ffi::c_void;
 use core::mem::align_of;
 use core::mem::size_of;
 
-// -- KD tree (ufbx.c:28253-28478, `#if UFBXI_FEATURE_KD`)
+// -- KD tree (ufbx.c:28336-28561, `#if UFBXI_FEATURE_KD`)
 
-// ufbx.c:28255-28261 `ufbxi_kd_node`
+// ufbx.c:28338-28344 `ufbxi_kd_node`
 #[cfg(feature = "triangulation")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -56,11 +56,11 @@ pub(crate) struct KdNode {
     pub(crate) slow_end: u32,
 }
 
-// ufbx.c:28267 `ufbxi_kd_node kd_nodes[1 << (UFBXI_KD_FAST_DEPTH + 1)]`
+// ufbx.c:28350 `ufbxi_kd_node kd_nodes[1 << (UFBXI_KD_FAST_DEPTH + 1)]`
 #[cfg(feature = "triangulation")]
 pub(crate) const KD_NODES_LEN: usize = 1usize << (KD_FAST_DEPTH + 1);
 
-// ufbx.c:28263-28273 `ufbxi_ngon_context`
+// ufbx.c:28346-28356 `ufbxi_ngon_context`
 #[cfg(feature = "triangulation")]
 #[repr(C)]
 pub(crate) struct InnerNgonContext {
@@ -165,7 +165,7 @@ impl NgonContext {
     }
 }
 
-// ufbx.c:28275-28280 `ufbxi_kd_triangle`
+// ufbx.c:28358-28363 `ufbxi_kd_triangle`
 #[cfg(feature = "triangulation")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -176,7 +176,7 @@ pub(crate) struct KdTriangle {
     pub(crate) indices: [u32; 3],
 }
 
-// ufbx.c:28282-28290 `ufbxi_ngon_project`
+// ufbx.c:28365-28373 `ufbxi_ngon_project`
 // C: `ufbxi_noinline static`.
 #[cfg(feature = "triangulation")]
 #[inline(never)]
@@ -194,7 +194,7 @@ pub(crate) fn ngon_project(nc: &NgonContext, index: u32) -> Vec2 {
     p
 }
 
-// ufbx.c:28292-28295 `ufbxi_orient2d`
+// ufbx.c:28375-28378 `ufbxi_orient2d`
 // C: `ufbxi_forceinline static`.
 #[cfg(feature = "triangulation")]
 #[inline(always)]
@@ -202,7 +202,7 @@ pub(crate) fn orient2d(a: Vec2, b: Vec2, c: Vec2) -> Real {
     (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
 }
 
-// ufbx.c:28297-28309 `ufbxi_kd_check_point`
+// ufbx.c:28380-28392 `ufbxi_kd_check_point`
 #[cfg(feature = "triangulation")]
 #[inline(never)]
 pub(crate) fn kd_check_point(nc: &NgonContext, tri: &KdTriangle, index: u32) -> bool {
@@ -225,9 +225,9 @@ pub(crate) fn kd_check_point(nc: &NgonContext, tri: &KdTriangle, index: u32) -> 
 }
 
 // Recursion limited by 32-bit indices in input, minus halvings from `ufbxi_kd_check_fast()`
-// ufbx.c:28311-28350 `ufbxi_kd_check_slow`
+// ufbx.c:28394-28433 `ufbxi_kd_check_slow`
 // `ufbxi_recursive_function(bool, ufbxi_kd_check_slow, ..., 32 -
-// UFBXI_KD_FAST_DEPTH, ...)` (ufbx.c:28313-28314): under regression, a
+// UFBXI_KD_FAST_DEPTH, ...)` (ufbx.c:28396-28397): under regression, a
 // thread-local depth guard wraps the recursive body (which C splits into
 // `ufbxi_kd_check_slow_rec`); otherwise the macro is empty and the wrapper is a
 // plain call.
@@ -324,9 +324,9 @@ unsafe fn kd_check_slow_rec(
 }
 
 // Recursion limited by `UFBXI_KD_FAST_DEPTH`
-// ufbx.c:28352-28398 `ufbxi_kd_check_fast`
+// ufbx.c:28435-28481 `ufbxi_kd_check_fast`
 // `ufbxi_recursive_function(bool, ufbxi_kd_check_fast, ...,
-// UFBXI_KD_FAST_DEPTH, ...)` (ufbx.c:28354-28355) — same guard split as
+// UFBXI_KD_FAST_DEPTH, ...)` (ufbx.c:28437-28438) — same guard split as
 // `ufbxi_kd_check_slow` above.
 // Stays `unsafe fn`: the KD-tree node fields it forwards (`slow_left`,
 // `slow_right`, `slow_end`, `index_plus_one`) are unchecked index contracts on
@@ -463,7 +463,7 @@ unsafe fn kd_check_fast_rec(
     }
 }
 
-// ufbx.c:28400-28414 `ufbxi_kd_check`
+// ufbx.c:28483-28497 `ufbxi_kd_check`
 //
 // # Safety
 // `nc` must hold the KD nodes and slow-index runs produced by `kd_build` for
@@ -500,7 +500,7 @@ pub(crate) unsafe fn kd_check(nc: &NgonContext, points: &[Vec2], indices: &[u32]
     unsafe { kd_check_fast(nc, &tri, 0, 0, 0) }
 }
 
-// ufbx.c:28416-28424 `ufbxi_kd_index_less` (an `ufbxi_less_fn`)
+// ufbx.c:28499-28507 `ufbxi_kd_index_less` (an `ufbxi_less_fn`)
 #[cfg(feature = "triangulation")]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn kd_index_less(
@@ -526,9 +526,9 @@ pub(crate) unsafe extern "C" fn kd_index_less(
 }
 
 // Recursion limited by 32-bit indices in input
-// ufbx.c:28426-28476 `ufbxi_kd_build`
+// ufbx.c:28509-28559 `ufbxi_kd_build`
 // `ufbxi_recursive_function_void(ufbxi_kd_build, ..., 32, ...)`
-// (ufbx.c:28428-28429) — same guard split as `ufbxi_kd_check_slow` above.
+// (ufbx.c:28511-28512) — same guard split as `ufbxi_kd_check_slow` above.
 #[cfg(feature = "triangulation")]
 #[inline(never)]
 pub(crate) unsafe fn kd_build(
@@ -694,9 +694,9 @@ unsafe fn kd_build_rec(
     }
 }
 
-// -- Triangulation (ufbx.c:28480-28698, `#if UFBXI_FEATURE_TRIANGULATION`)
+// -- Triangulation (ufbx.c:28563-28781, `#if UFBXI_FEATURE_TRIANGULATION`)
 
-// ufbx.c:28482-28495 `ufbxi_ngon_tri_weight`
+// ufbx.c:28565-28578 `ufbxi_ngon_tri_weight`
 #[cfg(feature = "triangulation")]
 #[inline(never)]
 pub(crate) fn ngon_tri_weight(points: &[Vec2]) -> Real {
@@ -765,7 +765,7 @@ impl View<NgonEdge> {
     }
 }
 
-// ufbx.c:28497-28696 `ufbxi_triangulate_ngon`
+// ufbx.c:28580-28779 `ufbxi_triangulate_ngon`
 // Stays `unsafe fn`: the bounded run carries the output/scratch allocation,
 // but `nc.face` must still describe a valid range in `nc.positions`, and the
 // face-size arithmetic must remain in C's non-wrapping allocation domain.
@@ -1066,7 +1066,7 @@ pub(crate) unsafe fn triangulate_ngon(nc: &NgonContext, indices: Run<'_, u32>) -
     num_triangles
 }
 
-// -- Topology (ufbx.c:28700-28827, ungated)
+// -- Topology (ufbx.c:28783-28917, ungated)
 
 pub(crate) type TopoEdgeView = View<TopoEdge>;
 
@@ -1132,7 +1132,7 @@ impl TopoEdgeView {
     }
 }
 
-// ufbx.c:28700-28706 `ufbxi_topo_less_index_prev_next`
+// ufbx.c:28783-28789 `ufbxi_topo_less_index_prev_next`
 pub(crate) unsafe extern "C" fn topo_less_index_prev_next(
     user: *mut c_void,
     va: *const c_void,
@@ -1153,7 +1153,7 @@ pub(crate) unsafe extern "C" fn topo_less_index_prev_next(
     }
 }
 
-// ufbx.c:28708-28713 `ufbxi_topo_less_index_index`
+// ufbx.c:28791-28796 `ufbxi_topo_less_index_index`
 pub(crate) unsafe extern "C" fn topo_less_index_index(
     user: *mut c_void,
     va: *const c_void,
@@ -1167,7 +1167,7 @@ pub(crate) unsafe extern "C" fn topo_less_index_index(
     unsafe { ((*a).index as i32) < ((*b).index as i32) }
 }
 
-// ufbx.c:28715-28792 `ufbxi_compute_topology`
+// ufbx.c:28798-28875 `ufbxi_compute_topology`
 // Stays `unsafe fn`: `Run` carries the output allocation and bounds, but the
 // mesh must still have face ranges that tile `0..num_indices`. That relation
 // ensures every topology slot is initialized before the first sort reads it.
@@ -1318,7 +1318,7 @@ pub(crate) unsafe fn compute_topology<M: Mode>(mesh: &View<Mesh, M>, topo: Run<'
     }
 }
 
-// ufbx.c:28794-28827 `ufbxi_is_edge_smooth`
+// ufbx.c:28877-28917 `ufbxi_is_edge_smooth`
 pub(crate) fn is_edge_smooth<M: Mode>(
     mesh: &View<Mesh, M>,
     topo: Run<'_, TopoEdge, Const>,
@@ -1336,7 +1336,20 @@ pub(crate) fn is_edge_smooth<M: Mode>(
         }
     }
 
-    if !mesh.face_smoothing_view().data().is_null() {
+    if !mesh.face_smoothing_mask_view().data().is_null() {
+        let twin = topo.at(index as usize).twin();
+        if twin != NO_INDEX {
+            let self_mask: u32 = mesh
+                .face_smoothing_mask_view()
+                .copy_at(topo.at(index as usize).face() as usize);
+            let twin_mask: u32 = mesh
+                .face_smoothing_mask_view()
+                .copy_at(topo.at(twin as usize).face() as usize);
+            if (self_mask & twin_mask) != 0 {
+                return true;
+            }
+        }
+    } else if !mesh.face_smoothing_view().data().is_null() {
         if mesh
             .face_smoothing_view()
             .copy_at(topo.at(index as usize).face() as usize)

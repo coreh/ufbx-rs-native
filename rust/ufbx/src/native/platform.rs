@@ -164,7 +164,7 @@ pub(crate) const PATH_SEPARATOR: u8 = b'/';
 // ufbx.c:633 `#define UFBXI_THREAD_SAFE 1`
 // Redefined to 0 only in the final non-atomic fallback branch (ufbx.c:714-715),
 // which the Rust port never takes — `core::sync::atomic` is always available on
-// supported targets. Consumed by `ufbx_is_thread_safe` (ufbx.c:30505-30508),
+// supported targets. Consumed by `ufbx_is_thread_safe` (ufbx.c:30606-30609),
 // which returns `UFBXI_THREAD_SAFE != 0`.
 pub(crate) const THREAD_SAFE: u32 = 1;
 
@@ -178,8 +178,8 @@ pub(crate) const THREAD_SAFE: u32 = 1;
 // Ported once as the GCC/clang `__sync_fetch_and_*` semantics on `AtomicUsize`
 // (PORTING.md "Atomics / refcount"): all ops `Ordering::SeqCst` — do NOT
 // "optimize" to `Relaxed`. Use sites depend on the previous-value convention:
-// `ufbxi_release_ref` (ufbx.c:30281) does `if dec(...) > 0 { return }`, and the
-// counter starts at 0 (`ufbxi_init_ref`, ufbx.c:30263, no self-retain) — so the
+// `ufbxi_release_ref` (ufbx.c:30382) does `if dec(...) > 0 { return }`, and the
+// counter starts at 0 (`ufbxi_init_ref`, ufbx.c:30364, no self-retain) — so the
 // object is freed when the PREVIOUS value was 0.
 // ufbx.c:642 `typedef size_t ufbxi_atomic_counter;`
 pub(crate) type AtomicCounter = core::sync::atomic::AtomicUsize;
@@ -309,7 +309,7 @@ pub(crate) const fn clamp_linear_threshold(v: usize) -> usize {
     }
 }
 
-// ufbx.c:1036-1040 `UFBXI_IS_REGRESSION` (runtime-visible, e.g. ufbx.c:7324)
+// ufbx.c:1036-1040 `UFBXI_IS_REGRESSION` (runtime-visible, e.g. ufbx.c:7325)
 #[cfg(feature = "regression")]
 pub(crate) const IS_REGRESSION: bool = true;
 #[cfg(not(feature = "regression"))]
@@ -343,13 +343,13 @@ pub(crate) const fn pack_version(major: u32, minor: u32, patch: u32) -> u32 {
 }
 
 // ufbx.h:270 `UFBX_HEADER_VERSION`
-pub(crate) const HEADER_VERSION: u32 = pack_version(0, 23, 1);
+pub(crate) const HEADER_VERSION: u32 = pack_version(0, 25, 0);
 
 // ufbx.h:396 `#define UFBX_NO_INDEX ((uint32_t)~0u)`
 pub(crate) const NO_INDEX: u32 = !0u32;
 
 // ufbx.c:877 `UFBX_SOURCE_VERSION`
-pub(crate) const SOURCE_VERSION: u32 = pack_version(0, 23, 1);
+pub(crate) const SOURCE_VERSION: u32 = pack_version(0, 25, 0);
 
 // ufbx.c:878 `ufbx_abi_data_def const uint32_t ufbx_source_version` — the
 // public ABI data symbol lives in `capi.rs` (feature = "c-abi") per the
@@ -365,7 +365,7 @@ const _: () = assert!(SOURCE_VERSION / 1000 == HEADER_VERSION / 1000);
 // C-parity: ported as a full 16-byte load followed by a full 16-byte store —
 // exactly the SSE branch (ufbx.c:885, `_mm_storeu_si128(dst,
 // _mm_loadu_si128(src))`) that every default x86-64 build compiles. This is
-// deliberate: the DEFLATE match copies (ufbx.c:2880-2889, 3065-3067) call this
+// deliberate: the DEFLATE match copies (ufbx.c:2881-2890, 3065-3067) call this
 // with OVERLAPPING regions whenever `distance < 16` (guard is only
 // `distance >= min(length, 16)`), so `ptr::copy_nonoverlapping`/memcpy
 // semantics would be UB there. Load-then-store is well defined under overlap
@@ -873,7 +873,7 @@ pub(crate) unsafe fn macro_stable_sort<T: Copy>(
 // ufbx.c:1188-1204 `ufbxi_macro_lower_bound_eq(m_type, m_linear_size,
 // m_result_ptr, m_data, m_begin, m_size, m_cmp_lambda, m_eq_lambda)`.
 // Does NOT write `*result_ptr` on miss — callers pre-initialize (e.g.
-// `size_t index = SIZE_MAX;`, ufbx.c:13358). Keep the out-param shape; do NOT
+// `size_t index = SIZE_MAX;`, ufbx.c:13403). Keep the out-param shape; do NOT
 // return `Option` (PORTING.md "Sorting & searching").
 pub(crate) fn macro_lower_bound_eq(
     linear_size: usize,
@@ -1292,7 +1292,7 @@ pub(crate) unsafe fn unstable_sort(
 // it only to within ~1 ULP, and the per-call disagreement rate is
 // percent-scale (measured on this target: sin 4.0%, cos 4.7%, tan 39.5%,
 // atan 7.0%, atan2 18.0%, asin 8.8%, acos 17.3%, pow 8.7%), which reaches the
-// scene hashes directly through `ufbx_euler_to_quat` (ufbx.c:31574-31628) and
+// scene hashes directly through `ufbx_euler_to_quat` (ufbx.c:31675-31729) and
 // friends. `sqrt`/`fabs` are the exception only in spelling: the C picks SSE/
 // NEON intrinsics for them and `native::math` documents the equivalence.
 pub(crate) mod math {
@@ -1524,7 +1524,7 @@ mod tests {
 
     #[test]
     fn test_copy_16_bytes_overlap() {
-        // DEFLATE match copy shape (ufbx.c:2880-2889): length 5, distance 5 —
+        // DEFLATE match copy shape (ufbx.c:2881-2890): length 5, distance 5 —
         // src = dst - 5, 16-byte ranges overlap. Must behave like the C SSE
         // branch: full load, then full store.
         let mut buf = [0u8; 32];
@@ -1548,7 +1548,7 @@ mod tests {
     // The corpus spans every branch: the |x| <= pi/4 kernels, the +-1 and
     // medium `rem_pio2` arms, the `kernel_rem_pio2` large-argument path, the
     // tiny-|x| early-outs, and the two `ufbx_euler_to_quat`
-    // (ufbx.c:31574-31628) half-angles where platform libm disagrees by 1 ULP.
+    // (ufbx.c:31675-31729) half-angles where platform libm disagrees by 1 ULP.
     #[test]
     fn test_ufbx_math_sin_cos_tan_bits() {
         // (arg bits, ufbx_sin bits, ufbx_cos bits, ufbx_tan bits)
@@ -1804,8 +1804,8 @@ mod tests {
 
     #[test]
     fn test_version() {
-        assert_eq!(pack_version(0, 23, 1), 23001);
-        assert_eq!(SOURCE_VERSION, 23001);
+        assert_eq!(pack_version(0, 25, 0), 25000);
+        assert_eq!(SOURCE_VERSION, 25000);
         #[cfg(feature = "c-abi")]
         assert_eq!(crate::capi::ufbx_source_version, SOURCE_VERSION);
     }
@@ -1853,7 +1853,7 @@ mod tests {
         // `a < b` false when either is NaN -> fmin returns b, fmax returns a.
         assert!(math::fmin(2.0, f64::NAN).is_nan());
         assert_eq!(math::fmin(f64::NAN, 2.0), 2.0);
-        assert!(math::fmax(f64::NAN, 0.0).is_nan()); // ufbx.c:31890 shape
+        assert!(math::fmax(f64::NAN, 0.0).is_nan()); // ufbx.c:31991 shape
         assert_eq!(math::fmax(0.0, f64::NAN), 0.0);
     }
 
@@ -1881,7 +1881,7 @@ mod tests {
             assert_eq!(atomic_counter_inc(&*p), 1);
             assert_eq!(atomic_counter_load(&*p), 2);
             assert_eq!(atomic_counter_dec(&*p), 2);
-            // Refcount idiom (ufbx.c:30263/30273): the counter starts at 0 and
+            // Refcount idiom (ufbx.c:30364/30273): the counter starts at 0 and
             // `if dec(...) > 0 { return }` — the object is freed when the
             // PREVIOUS value was 0.
             assert_eq!(atomic_counter_dec(&*p), 1);

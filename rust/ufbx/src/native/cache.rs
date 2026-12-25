@@ -1,10 +1,10 @@
-//! Port of the `// -- Geometry caches` (ufbx.c:23949-24793) and
-//! `// -- External files` (ufbx.c:24795-25018) banner sections.
+//! Port of the `// -- Geometry caches` (ufbx.c:24029-24873) and
+//! `// -- External files` (ufbx.c:24875-25098) banner sections.
 //!
 //! The geometry-cache half is gated on `UFBXI_FEATURE_GEOMETRY_CACHE`; C keeps
 //! `ufbxi_geometry_cache_imp`, `ufbxi_load_geometry_cache` and
 //! `ufbxi_free_geometry_cache_imp` defined in BOTH arms (the `#else` at
-//! ufbx.c:24771), so both arms are ported here. The external-files half sits
+//! ufbx.c:24851), so both arms are ported here. The external-files half sits
 //! outside the `#if` entirely and is always compiled; only the body of
 //! `ufbxi_load_external_cache` forks.
 //!
@@ -64,7 +64,7 @@ use crate::native::xml::{
 use crate::prelude::slice_from_ptr;
 use crate::prelude::{List, Real, Ref, String, StringView};
 
-// ufbx.c:23953-23960 `ufbxi_geometry_cache_imp` (UFBXI_FEATURE_GEOMETRY_CACHE)
+// ufbx.c:24033-24040 `ufbxi_geometry_cache_imp` (UFBXI_FEATURE_GEOMETRY_CACHE)
 #[cfg(feature = "geometry-cache")]
 #[repr(C)]
 pub(crate) struct GeometryCacheImp {
@@ -76,7 +76,7 @@ pub(crate) struct GeometryCacheImp {
     pub string_buf: Buf,
 }
 
-// ufbx.c:23962 `ufbx_static_assert(geometry_cache_imp_offset, offsetof(ufbxi_geometry_cache_imp, cache) == sizeof(ufbxi_refcount));`
+// ufbx.c:24042 `ufbx_static_assert(geometry_cache_imp_offset, offsetof(ufbxi_geometry_cache_imp, cache) == sizeof(ufbxi_refcount));`
 #[cfg(feature = "geometry-cache")]
 const _: () =
     assert!(core::mem::offset_of!(GeometryCacheImp, cache) == core::mem::size_of::<Refcount>());
@@ -117,7 +117,7 @@ unsafe impl crate::native::parse::ImpHeader for GeometryCacheImp {
     }
 }
 
-// ufbx.c:23964-23973 `ufbxi_cache_tmp_channel`
+// ufbx.c:24044-24053 `ufbxi_cache_tmp_channel`
 #[cfg(feature = "geometry-cache")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -269,7 +269,7 @@ impl CacheChannelView {
     }
 }
 
-// ufbx.c:23975-23979 `ufbxi_cache_xml_type`
+// ufbx.c:24055-24059 `ufbxi_cache_xml_type`
 #[cfg(feature = "geometry-cache")]
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -279,7 +279,7 @@ pub(crate) enum CacheXmlType {
     SingleFile = 2,
 }
 
-// ufbx.c:23981-23985 `ufbxi_cache_xml_format`
+// ufbx.c:24061-24065 `ufbxi_cache_xml_format`
 #[cfg(feature = "geometry-cache")]
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -289,7 +289,7 @@ pub(crate) enum CacheXmlFormat {
     Mcx = 2,
 }
 
-// ufbx.c:23987-24038 `ufbxi_cache_context`
+// ufbx.c:24067-24118 `ufbxi_cache_context`
 #[cfg(feature = "geometry-cache")]
 #[repr(C)]
 pub(crate) struct InnerCacheContext {
@@ -862,7 +862,7 @@ impl CacheContext {
     }
 }
 
-// ufbx.c:24040-24082 `ufbxi_cache_read`
+// ufbx.c:24120-24162 `ufbxi_cache_read`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) unsafe fn cache_read(
@@ -994,13 +994,13 @@ fn cache_read_array<const N: usize>(cc: &CacheContext, allow_eof: bool) -> Resul
     }
 }
 
-// ufbx.c:24084-24120 `ufbxi_cache_skip`
+// ufbx.c:24164-24200 `ufbxi_cache_skip`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_skip(cc: &CacheContext, mut size: u64) -> Result<(), Fail> {
     // C-parity: `cc->file_offset += size;` is uint64_t addition, which wraps.
-    // `ufbxi_cache_load_pc2` (ufbx.c:24274) passes `total_points * 12 - 1`
-    // guarded only by `total_points < UINT64_MAX / 12` (ufbx.c:24266), so a
+    // `ufbxi_cache_load_pc2` (ufbx.c:24354) passes `total_points * 12 - 1`
+    // guarded only by `total_points < UINT64_MAX / 12` (ufbx.c:24346), so a
     // crafted PC2 header reaches this with `size` near `UINT64_MAX`.
     cc.set_file_offset(cc.file_offset().wrapping_add(size));
 
@@ -1092,14 +1092,14 @@ pub(crate) fn cache_skip(cc: &CacheContext, mut size: u64) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:24122 `#define ufbxi_cache_mc_tag(a,b,c,d)`
+// ufbx.c:24202 `#define ufbxi_cache_mc_tag(a,b,c,d)`
 #[cfg(feature = "geometry-cache")]
 #[inline(always)]
 pub(crate) const fn cache_mc_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a as u32) << 24u32 | (b as u32) << 16 | (c as u32) << 8u32 | (d as u32)
 }
 
-// ufbx.c:24124-24133 `ufbxi_cache_mc_read_tag`
+// ufbx.c:24204-24213 `ufbxi_cache_mc_read_tag`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 // Safe fn: the out-param is an unaliased caller local, spelled `&mut u32`
@@ -1116,7 +1116,7 @@ pub(crate) fn cache_mc_read_tag(cc: &CacheContext, p_tag: &mut u32) -> Result<()
     Ok(())
 }
 
-// ufbx.c:24135-24144 `ufbxi_cache_mc_read_u32`
+// ufbx.c:24215-24224 `ufbxi_cache_mc_read_u32`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_mc_read_u32(cc: &CacheContext, p_value: &mut u32) -> Result<(), Fail> {
@@ -1131,7 +1131,7 @@ pub(crate) fn cache_mc_read_u32(cc: &CacheContext, p_value: &mut u32) -> Result<
     Ok(())
 }
 
-// ufbx.c:24146-24160 `ufbxi_cache_mc_read_u64`
+// ufbx.c:24226-24240 `ufbxi_cache_mc_read_u64`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_mc_read_u64(cc: &CacheContext, p_value: &mut u64) -> Result<(), Fail> {
@@ -1154,11 +1154,11 @@ pub(crate) fn cache_mc_read_u64(cc: &CacheContext, p_value: &mut u64) -> Result<
     Ok(())
 }
 
-// ufbx.c:24162-24164 `ufbxi_cache_data_format_size`
+// ufbx.c:24242-24244 `ufbxi_cache_data_format_size`
 #[cfg(feature = "geometry-cache")]
 static CACHE_DATA_FORMAT_SIZE: [u8; 5] = [0, 4, 12, 8, 24];
 
-// ufbx.c:24166-24247 `ufbxi_cache_load_mc`
+// ufbx.c:24246-24327 `ufbxi_cache_load_mc`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_load_mc(cc: &CacheContext) -> Result<(), Fail> {
@@ -1222,7 +1222,7 @@ pub(crate) fn cache_load_mc(cc: &CacheContext) -> Result<(), Fail> {
                 );
                 let length: usize = size as usize - 1;
                 // C computes `padded_length` with wrapping arithmetic
-                // (ufbx.c:24204): a `size` within `alignment` of `SIZE_MAX`
+                // (ufbx.c:24284): a `size` within `alignment` of `SIZE_MAX`
                 // wraps it to a tiny value while `length` stays huge, and the
                 // channel-name descriptor then overruns `name_buf`. The port
                 // rejects such a size instead.
@@ -1315,7 +1315,7 @@ pub(crate) fn cache_load_mc(cc: &CacheContext) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:24249-24296 `ufbxi_cache_load_pc2`
+// ufbx.c:24329-24376 `ufbxi_cache_load_pc2`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_load_pc2(cc: &CacheContext) -> Result<(), Fail> {
@@ -1376,7 +1376,7 @@ pub(crate) fn cache_load_pc2(cc: &CacheContext) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:24298-24303 `ufbxi_tmp_channel_less`
+// ufbx.c:24378-24383 `ufbxi_tmp_channel_less`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn tmp_channel_less(
@@ -1394,7 +1394,7 @@ pub(crate) unsafe extern "C" fn tmp_channel_less(
     unsafe { str_less((*a).name.as_bytes(), (*b).name.as_bytes()) }
 }
 
-// ufbx.c:24305-24310 `ufbxi_cache_sort_tmp_channels`
+// ufbx.c:24385-24390 `ufbxi_cache_sort_tmp_channels`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_sort_tmp_channels(
@@ -1435,7 +1435,7 @@ pub(crate) fn cache_sort_tmp_channels(
     Ok(())
 }
 
-// ufbx.c:24312-24401 `ufbxi_cache_load_xml_imp`
+// ufbx.c:24392-24481 `ufbxi_cache_load_xml_imp`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Result<(), Fail> {
@@ -1594,7 +1594,7 @@ pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Re
     Ok(())
 }
 
-// ufbx.c:24403-24419 `ufbxi_cache_load_xml`
+// ufbx.c:24483-24499 `ufbxi_cache_load_xml`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_load_xml(cc: &CacheContext) -> Result<(), Fail> {
@@ -1625,7 +1625,7 @@ pub(crate) fn cache_load_xml(cc: &CacheContext) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:24421-24444 `ufbxi_cache_load_file`
+// ufbx.c:24501-24524 `ufbxi_cache_load_file`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 fn cache_load_file(cc: &CacheContext, filename: &[u8]) -> Result<(), Fail> {
@@ -1682,7 +1682,7 @@ fn cache_load_file(cc: &CacheContext, filename: &[u8]) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:24446-24462 `ufbxi_cache_try_open_file`
+// ufbx.c:24526-24542 `ufbxi_cache_try_open_file`
 ///
 /// # Safety
 /// `filename` must be a live run of `filename.length` readable bytes that is
@@ -1740,7 +1740,7 @@ pub(crate) unsafe fn cache_try_open_file(
     ok
 }
 
-// ufbx.c:24464-24547 `ufbxi_cache_load_frame_files`
+// ufbx.c:24544-24627 `ufbxi_cache_load_frame_files`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_load_frame_files(cc: &CacheContext) -> Result<(), Fail> {
@@ -1890,7 +1890,7 @@ pub(crate) fn cache_load_frame_files(cc: &CacheContext) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:24549-24559 `ufbxi_cmp_cache_frame_less`
+// ufbx.c:24629-24639 `ufbxi_cmp_cache_frame_less`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn cmp_cache_frame_less(
@@ -1921,7 +1921,7 @@ pub(crate) unsafe extern "C" fn cmp_cache_frame_less(
     a.time() < b.time()
 }
 
-// ufbx.c:24561-24566 `ufbxi_cache_sort_frames`
+// ufbx.c:24641-24646 `ufbxi_cache_sort_frames`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_sort_frames(
@@ -1962,7 +1962,7 @@ pub(crate) fn cache_sort_frames(
     Ok(())
 }
 
-// ufbx.c:24568-24571 `ufbxi_cache_interpretation_name`
+// ufbx.c:24648-24651 `ufbxi_cache_interpretation_name`
 #[cfg(feature = "geometry-cache")]
 #[repr(C)]
 pub(crate) struct CacheInterpretationName {
@@ -1975,7 +1975,7 @@ pub(crate) struct CacheInterpretationName {
 #[cfg(feature = "geometry-cache")]
 unsafe impl Sync for CacheInterpretationName {}
 
-// ufbx.c:24573-24577 `ufbxi_cache_interpretation_names`
+// ufbx.c:24653-24657 `ufbxi_cache_interpretation_names`
 #[cfg(feature = "geometry-cache")]
 static CACHE_INTERPRETATION_NAMES: [CacheInterpretationName; 3] = [
     CacheInterpretationName {
@@ -1992,7 +1992,7 @@ static CACHE_INTERPRETATION_NAMES: [CacheInterpretationName; 3] = [
     },
 ];
 
-// ufbx.c:24579-24641 `ufbxi_cache_setup_channels`
+// ufbx.c:24659-24721 `ufbxi_cache_setup_channels`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_setup_channels(cc: &CacheContext) -> Result<(), Fail> {
@@ -2123,7 +2123,7 @@ pub(crate) fn cache_setup_channels(cc: &CacheContext) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:24644-24698 `ufbxi_cache_load_imp`
+// ufbx.c:24724-24778 `ufbxi_cache_load_imp`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 ///
@@ -2240,7 +2240,7 @@ unsafe fn cache_load_imp(
     Ok(finished_imp)
 }
 
-// ufbx.c:24700-24724 `ufbxi_cache_load`
+// ufbx.c:24780-24804 `ufbxi_cache_load`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 ///
@@ -2299,7 +2299,7 @@ unsafe fn cache_load(cc: &CacheContext, filename: &[u8]) -> *mut GeometryCache {
     }
 }
 
-// ufbx.c:24726-24763 `ufbxi_load_geometry_cache` (UFBXI_FEATURE_GEOMETRY_CACHE)
+// ufbx.c:24806-24843 `ufbxi_load_geometry_cache` (UFBXI_FEATURE_GEOMETRY_CACHE)
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) unsafe fn load_geometry_cache(
@@ -2412,7 +2412,7 @@ pub(crate) unsafe fn load_geometry_cache(
     }
 }
 
-// ufbx.c:24765-24769 `ufbxi_free_geometry_cache_imp` (UFBXI_FEATURE_GEOMETRY_CACHE)
+// ufbx.c:24845-24849 `ufbxi_free_geometry_cache_imp` (UFBXI_FEATURE_GEOMETRY_CACHE)
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) unsafe fn free_geometry_cache_imp(imp: *mut GeometryCacheImp) {
@@ -2424,7 +2424,7 @@ pub(crate) unsafe fn free_geometry_cache_imp(imp: *mut GeometryCacheImp) {
     buf_free(unsafe { BufView::from_ptr(&raw mut (*imp).string_buf) });
 }
 
-// ufbx.c:24773-24777 `ufbxi_geometry_cache_imp` (`#else` branch — feature disabled)
+// ufbx.c:24853-24857 `ufbxi_geometry_cache_imp` (`#else` branch — feature disabled)
 #[cfg(not(feature = "geometry-cache"))]
 #[repr(C)]
 pub(crate) struct GeometryCacheImp {
@@ -2453,7 +2453,7 @@ unsafe impl crate::native::parse::ImpRecover for GeometryCacheImp {
     }
 }
 
-// ufbx.c:24779-24787 `ufbxi_load_geometry_cache` (`#else` branch — feature
+// ufbx.c:24859-24867 `ufbxi_load_geometry_cache` (`#else` branch — feature
 // disabled). C parity, NOT a stub: a build without `feature =
 // "geometry-cache"` must report `UFBX_ERROR_FEATURE_DISABLED` exactly like a C
 // build with `UFBX_MINIMAL`.
@@ -2484,26 +2484,26 @@ pub(crate) unsafe fn load_geometry_cache(
     Err(error)
 }
 
-// ufbx.c:24789-24791 `ufbxi_free_geometry_cache_imp` (`#else` branch — feature disabled)
+// ufbx.c:24869-24871 `ufbxi_free_geometry_cache_imp` (`#else` branch — feature disabled)
 #[cfg(not(feature = "geometry-cache"))]
 #[inline(always)]
 pub(crate) fn free_geometry_cache_imp(imp: *mut GeometryCacheImp) {
     let _ = imp;
 }
 
-// -- External files (ufbx.c:24795-25018)
+// -- External files (ufbx.c:24875-25098)
 //
 // Outside C's geometry-cache `#if` — always compiled; only the body of
 // `ufbxi_load_external_cache` forks on the feature.
 
-// ufbx.c:24797-24799 `ufbxi_external_file_type`
+// ufbx.c:24877-24879 `ufbxi_external_file_type`
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ExternalFileType {
     GeometryCache = 0,
 }
 
-// ufbx.c:24801-24808 `ufbxi_external_file`
+// ufbx.c:24881-24888 `ufbxi_external_file`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct ExternalFile {
@@ -2608,7 +2608,7 @@ impl ExternalFileView {
     }
 }
 
-// ufbx.c:24810-24819 `ufbxi_less_external_file`
+// ufbx.c:24890-24899 `ufbxi_less_external_file`
 pub(crate) unsafe extern "C" fn less_external_file(
     user: *mut c_void,
     va: *const c_void,
@@ -2637,7 +2637,7 @@ pub(crate) unsafe extern "C" fn less_external_file(
     false
 }
 
-// ufbx.c:24821-24875 `ufbxi_load_external_cache`
+// ufbx.c:24901-24955 `ufbxi_load_external_cache`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn load_external_cache(uc: &Context, file: &ExternalFileView) -> Result<(), Fail> {
@@ -2722,7 +2722,7 @@ pub(crate) fn load_external_cache(uc: &Context, file: &ExternalFileView) -> Resu
     Ok(())
 }
 
-// ufbx.c:24870-24873 (`#else` branch of `UFBXI_FEATURE_GEOMETRY_CACHE`)
+// ufbx.c:24950-24953 (`#else` branch of `UFBXI_FEATURE_GEOMETRY_CACHE`)
 #[cfg(not(feature = "geometry-cache"))]
 #[inline(never)]
 pub(crate) fn load_external_cache(uc: &Context, file: &ExternalFileView) -> Result<(), Fail> {
@@ -2737,7 +2737,7 @@ pub(crate) fn load_external_cache(uc: &Context, file: &ExternalFileView) -> Resu
     ufbxi_fail_msg!(uc, "UFBXI_FEATURE_GEOMETRY_CACHE", "Feature disabled");
 }
 
-// ufbx.c:24877-24884 `ufbxi_find_external_file`
+// ufbx.c:24957-24964 `ufbxi_find_external_file`
 #[inline(never)]
 pub(crate) fn find_external_file<'a>(
     files: Run<'a, ExternalFile>,
@@ -2767,7 +2767,7 @@ pub(crate) fn find_external_file<'a>(
     }
 }
 
-// ufbx.c:24886-24952 `ufbxi_load_external_files`
+// ufbx.c:24966-25032 `ufbxi_load_external_files`
 #[inline(never)]
 pub(crate) fn load_external_files(uc: &Context) -> Result<(), Fail> {
     let mut num_files: usize = 0;
@@ -2921,7 +2921,7 @@ pub(crate) fn load_external_files(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:24954-24989 `ufbxi_transform_to_axes`
+// ufbx.c:25034-25069 `ufbxi_transform_to_axes`
 #[inline(never)]
 pub(crate) fn transform_to_axes(uc: &Context, dst_axes: CoordinateAxes) {
     if !coordinate_axes_valid(uc.scene_view().settings_view().axes()) {
@@ -2986,7 +2986,7 @@ pub(crate) fn transform_to_axes(uc: &Context, dst_axes: CoordinateAxes) {
     }
 }
 
-// ufbx.c:24991-25018 `ufbxi_scale_units`
+// ufbx.c:25071-25098 `ufbxi_scale_units`
 #[inline(never)]
 pub(crate) fn scale_units(uc: &Context, mut target_meters: Real) -> Result<(), Fail> {
     if uc.scene_view().settings_view().unit_meters() <= 0.0f32 as Real {

@@ -672,6 +672,7 @@ pub struct Mesh {
     pub face_material: List<u32>,
     pub face_group: List<u32>,
     pub face_hole: List<bool>,
+    pub face_smoothing_mask: List<u32>,
     pub edges: List<Edge>,
     pub edge_smoothing: List<bool>,
     pub edge_crease: List<Real>,
@@ -2833,6 +2834,22 @@ impl Default for UnicodeErrorHandling {
     }
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NormalWeighting {
+    Area = 0,
+    Angle = 1,
+    AngleAndArea = 2,
+    Uniform = 3,
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for NormalWeighting {
+    fn default() -> Self {
+        Self::Area
+    }
+}
+
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct BakedKeyFlags(u32);
@@ -3116,6 +3133,7 @@ pub struct RawLoadOpts {
     pub allow_missing_vertex_position: bool,
     pub allow_empty_faces: bool,
     pub generate_missing_normals: bool,
+    pub normal_weighting: NormalWeighting,
     pub open_main_file_with_default: bool,
     pub path_separator: u8,
     pub node_depth_limit: u32,
@@ -3174,6 +3192,7 @@ pub struct RawEvaluateOpts {
     pub evaluate_flags: u32,
     pub load_external_files: bool,
     pub open_file_cb: RawOpenFileCb,
+    pub normal_weighting: NormalWeighting,
     pub _end_zero: u32,
 }
 
@@ -3262,6 +3281,7 @@ pub struct RawTessellateSurfaceOpts {
     pub span_subdivision_u: usize,
     pub span_subdivision_v: usize,
     pub skip_mesh_parts: bool,
+    pub normal_weighting: NormalWeighting,
     pub _end_zero: u32,
 }
 
@@ -3274,6 +3294,7 @@ pub struct RawSubdivideOpts {
     pub boundary: SubdivisionBoundary,
     pub uv_boundary: SubdivisionBoundary,
     pub ignore_normals: bool,
+    pub normal_weighting: NormalWeighting,
     pub interpolate_normals: bool,
     pub interpolate_tangents: bool,
     pub evaluate_source_vertices: bool,
@@ -3685,6 +3706,7 @@ pub struct LoadOpts<'a> {
     pub allow_missing_vertex_position: bool,
     pub allow_empty_faces: bool,
     pub generate_missing_normals: bool,
+    pub normal_weighting: NormalWeighting,
     pub open_main_file_with_default: bool,
     pub path_separator: u8,
     pub node_depth_limit: u32,
@@ -3762,6 +3784,7 @@ impl<'a> ToRaw for LoadOpts<'a> {
             allow_missing_vertex_position: self.allow_missing_vertex_position,
             allow_empty_faces: self.allow_empty_faces,
             generate_missing_normals: self.generate_missing_normals,
+            normal_weighting: self.normal_weighting,
             open_main_file_with_default: self.open_main_file_with_default,
             path_separator: self.path_separator,
             node_depth_limit: self.node_depth_limit,
@@ -3838,6 +3861,7 @@ impl<'a> ToRaw for LoadOpts<'a> {
             allow_missing_vertex_position: self.allow_missing_vertex_position,
             allow_empty_faces: self.allow_empty_faces,
             generate_missing_normals: self.generate_missing_normals,
+            normal_weighting: self.normal_weighting,
             open_main_file_with_default: self.open_main_file_with_default,
             path_separator: self.path_separator,
             node_depth_limit: self.node_depth_limit,
@@ -3896,6 +3920,7 @@ pub struct EvaluateOpts<'a> {
     pub evaluate_flags: u32,
     pub load_external_files: bool,
     pub open_file_cb: OpenFileCb<'a>,
+    pub normal_weighting: NormalWeighting,
 }
 
 impl<'a> ToRaw for EvaluateOpts<'a> {
@@ -3911,6 +3936,7 @@ impl<'a> ToRaw for EvaluateOpts<'a> {
             evaluate_flags: self.evaluate_flags,
             load_external_files: self.load_external_files,
             open_file_cb: self.open_file_cb.to_raw(),
+            normal_weighting: self.normal_weighting,
             _end_zero: 0,
         }
     }
@@ -3925,6 +3951,7 @@ impl<'a> ToRaw for EvaluateOpts<'a> {
             evaluate_flags: self.evaluate_flags,
             load_external_files: self.load_external_files,
             open_file_cb: self.open_file_cb.to_raw_mut(),
+            normal_weighting: self.normal_weighting,
             _end_zero: 0,
         }
     }
@@ -4120,6 +4147,7 @@ pub struct TessellateSurfaceOpts {
     pub span_subdivision_u: usize,
     pub span_subdivision_v: usize,
     pub skip_mesh_parts: bool,
+    pub normal_weighting: NormalWeighting,
 }
 
 impl ToRaw for TessellateSurfaceOpts {
@@ -4133,6 +4161,7 @@ impl ToRaw for TessellateSurfaceOpts {
             span_subdivision_u: self.span_subdivision_u,
             span_subdivision_v: self.span_subdivision_v,
             skip_mesh_parts: self.skip_mesh_parts,
+            normal_weighting: self.normal_weighting,
             _end_zero: 0,
         }
     }
@@ -4145,6 +4174,7 @@ impl ToRaw for TessellateSurfaceOpts {
             span_subdivision_u: self.span_subdivision_u,
             span_subdivision_v: self.span_subdivision_v,
             skip_mesh_parts: self.skip_mesh_parts,
+            normal_weighting: self.normal_weighting,
             _end_zero: 0,
         }
     }
@@ -4157,6 +4187,7 @@ pub struct SubdivideOpts {
     pub boundary: SubdivisionBoundary,
     pub uv_boundary: SubdivisionBoundary,
     pub ignore_normals: bool,
+    pub normal_weighting: NormalWeighting,
     pub interpolate_normals: bool,
     pub interpolate_tangents: bool,
     pub evaluate_source_vertices: bool,
@@ -4177,6 +4208,7 @@ impl ToRaw for SubdivideOpts {
             boundary: self.boundary,
             uv_boundary: self.uv_boundary,
             ignore_normals: self.ignore_normals,
+            normal_weighting: self.normal_weighting,
             interpolate_normals: self.interpolate_normals,
             interpolate_tangents: self.interpolate_tangents,
             evaluate_source_vertices: self.evaluate_source_vertices,
@@ -4196,6 +4228,7 @@ impl ToRaw for SubdivideOpts {
             boundary: self.boundary,
             uv_boundary: self.uv_boundary,
             ignore_normals: self.ignore_normals,
+            normal_weighting: self.normal_weighting,
             interpolate_normals: self.interpolate_normals,
             interpolate_tangents: self.interpolate_tangents,
             evaluate_source_vertices: self.evaluate_source_vertices,
@@ -5668,6 +5701,7 @@ pub fn compute_normals(
     positions: &VertexVec3,
     normal_indices: &[u32],
     normals: &mut [Vec3],
+    weighting: NormalWeighting,
 ) {
     let mut panic: Panic = Default::default();
     crate::native::api::catch_compute_normals_slices(
@@ -5676,6 +5710,7 @@ pub fn compute_normals(
         crate::native::view::View::<VertexVec3, crate::native::view::Const>::from_ref(positions),
         normal_indices,
         normals,
+        weighting,
     );
     if panic.did_panic {
         panic!("ufbx::compute_normals() {}", panic.message());

@@ -1,18 +1,18 @@
 //! Port of the `// -- Curve evaluation` / `// -- Animation evaluation` /
 //! `// -- Animation baking` banner sections of ufbx.c.
 //!
-//! Ported: the `// -- Curve evaluation` section (ufbx.c:25020-25634) —
+//! Ported: the `// -- Curve evaluation` section (ufbx.c:25100-25714) —
 //! `ufbxi_find_cubic_bezier_t`, `ufbxi_evaluate_skinning` (both
 //! `UFBXI_FEATURE_SKINNING_EVALUATION` arms), `ufbxi_fixup_opts_string`,
 //! `ufbxi_resolve_warning_elements`, `ufbxi_load_imp`, `ufbxi_free_temp`,
 //! `ufbxi_free_result` and `ufbxi_load` (the driver behind the `ufbx_load_*`
 //! entry points in `native::api`) — and the whole `// -- Animation evaluation` section
-//! (ufbx.c:25635-26678): the prop-override lookups, `ufbxi_combine_anim_layer`
+//! (ufbx.c:25715-26758): the prop-override lookups, `ufbxi_combine_anim_layer`
 //! and `ufbxi_evaluate_props`, the prop iterator, `ufbxi_evaluate_selected_props`,
 //! `ufbxi_extrapolate_curve`, the `UFBXI_FEATURE_SCENE_EVALUATION` block
 //! (`ufbxi_eval_context` .. `ufbxi_evaluate_scene`, `feature = "scene-eval"`)
 //! and the `ufbxi_create_anim_*` machinery — and the whole
-//! `// -- Animation baking` section (ufbx.c:26678-27775): `ufbxi_baked_anim_imp`
+//! `// -- Animation baking` section (ufbx.c:26758-27855): `ufbxi_baked_anim_imp`
 //! (which C declares OUTSIDE the feature `#if`, so it exists in every build for
 //! the `ufbx_retain_baked_anim` / `ufbx_free_baked_anim` pair) plus the
 //! `ufbxi_bake_context` .. `ufbxi_bake_anim_imp` block under
@@ -139,9 +139,9 @@ use crate::prelude::ListView;
 use crate::prelude::ScalarView;
 use crate::prelude::{List, OpenFileContext, RawStringView, Real, Ref, String, StringView};
 
-// -- Curve evaluation (ufbx.c:25020)
+// -- Curve evaluation (ufbx.c:25100)
 
-// ufbx.c:25022-25061 `ufbxi_find_cubic_bezier_t`
+// ufbx.c:25102-25141 `ufbxi_find_cubic_bezier_t`
 // C: `ufbxi_forceinline` — float order verbatim (PORTING.md "Floats"); all
 // libm via the `platform::math` shims.
 #[inline(always)]
@@ -205,7 +205,7 @@ pub(crate) fn find_cubic_bezier_t(p1: f64, p2: f64, x0: f64) -> f64 {
     t
 }
 
-// ufbx.c:25063-25177 `ufbxi_evaluate_skinning`
+// ufbx.c:25143-25257 `ufbxi_evaluate_skinning`
 // C forks on `#if UFBXI_FEATURE_SKINNING_EVALUATION` inside the function; the
 // arms are split into cfg-gated fns (the same split `ufbxi_obj_load` uses in
 // `native::obj`). C return type `int` (1 = success) → `Result<(), Fail>`.
@@ -219,6 +219,7 @@ pub(crate) fn evaluate_skinning(
     time: f64,
     load_caches: bool,
     cache_opts: &RawGeometryCacheDataOpts,
+    normal_weighting: crate::generated::NormalWeighting,
 ) -> Result<(), Fail> {
     let mut max_skinned_indices: usize = 0;
 
@@ -481,6 +482,7 @@ pub(crate) fn evaluate_skinning(
                     num_indices,
                     normal_data,
                     num_normals,
+                    normal_weighting,
                 );
                 (
                     List::from_raw_parts(normal_data, num_normals),
@@ -501,7 +503,7 @@ pub(crate) fn evaluate_skinning(
     Ok(())
 }
 
-// ufbx.c:25172-25176 `ufbxi_evaluate_skinning` (`#else` branch — feature
+// ufbx.c:25252-25256 `ufbxi_evaluate_skinning` (`#else` branch — feature
 // disabled). C parity, NOT a stub: `ufbxi_report_err_msg` records the error
 // and KEEPS GOING (PORTING.md trap #16); the `return 0` that follows carries
 // the report's recording witness.
@@ -515,9 +517,18 @@ pub(crate) fn evaluate_skinning(
     time: f64,
     load_caches: bool,
     cache_opts: &RawGeometryCacheDataOpts,
+    normal_weighting: crate::generated::NormalWeighting,
 ) -> Result<(), Fail> {
     // C: all parameters other than `error` are unreferenced in the `#else` arm.
-    let _ = (scene, buf_result, buf_tmp, time, load_caches, cache_opts);
+    let _ = (
+        scene,
+        buf_result,
+        buf_tmp,
+        time,
+        load_caches,
+        cache_opts,
+        normal_weighting,
+    );
     // SAFETY: the format string is a NUL-terminated literal with no
     // conversions.
     unsafe { ufbxi_fmt_err_info!(Some(error), "UFBX_ENABLE_SKINNING_EVALUATION") };
@@ -528,7 +539,7 @@ pub(crate) fn evaluate_skinning(
     ))
 }
 
-// ufbx.c:25179-25193 `ufbxi_fixup_opts_string`
+// ufbx.c:25259-25273 `ufbxi_fixup_opts_string`
 #[inline(never)]
 pub(crate) fn fixup_opts_string(uc: &Context, str: &RawStringView, push: bool) -> Result<(), Fail> {
     if str.length() > 0 {
@@ -557,7 +568,7 @@ pub(crate) fn fixup_opts_string(uc: &Context, str: &RawStringView, push: bool) -
     Ok(())
 }
 
-// ufbx.c:25195-25210 `ufbxi_resolve_warning_elements`
+// ufbx.c:25275-25290 `ufbxi_resolve_warning_elements`
 #[inline(never)]
 pub(crate) fn resolve_warning_elements(uc: &Context) -> Result<(), Fail> {
     let num_elements: usize = uc.tmp_element_id_view().num_items();
@@ -669,7 +680,7 @@ impl SceneMetadataView {
     }
 }
 
-// ufbx.c:25212-25418 `ufbxi_load_imp`
+// ufbx.c:25292-25498 `ufbxi_load_imp`
 // Stays `unsafe fn`: this is the load orchestrator, and nearly every statement
 // in it is a call to another `unsafe fn` taking the same `&Context`
 // (`load_strings`, `determine_format`, `read_root`, `finalize_scene`,
@@ -1064,9 +1075,10 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
                 0.0,
                 uc.opts_view().load_external_files() && uc.opts_view().evaluate_caches(),
                 &cache_opts,
+                uc.opts_view().normal_weighting(),
             )
             .is_ok(),
-            "ufbxi_evaluate_skinning(&uc->scene, &uc->error, &uc->result, &uc->tmp, 0.0, uc->opts.load_external_files && uc->opts.evaluate_caches, &cache_opts)"
+            "ufbxi_evaluate_skinning(&uc->scene, &uc->error, &uc->result, &uc->tmp, 0.0, uc->opts.load_external_files && uc->opts.evaluate_caches, &cache_opts, uc->opts.normal_weighting)"
         );
     }
 
@@ -1210,7 +1222,7 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:25420-25470 `ufbxi_free_temp`
+// ufbx.c:25500-25550 `ufbxi_free_temp`
 #[inline(never)]
 pub(crate) fn free_temp(uc: &Context) {
     // SAFETY: `thread_pool` is uc's own thread pool, valid by construction, and
@@ -1298,7 +1310,7 @@ pub(crate) fn free_temp(uc: &Context) {
     unsafe { free_ator(uc.ator_tmp_view()) };
 }
 
-// ufbx.c:25472-25478 `ufbxi_free_result`
+// ufbx.c:25552-25558 `ufbxi_free_result`
 #[inline(never)]
 pub(crate) fn free_result(uc: &Context) {
     // The buffers come from `uc` accessors; mirrors C `ufbxi_free_result`'s
@@ -1311,7 +1323,7 @@ pub(crate) fn free_result(uc: &Context) {
     unsafe { free_ator(uc.ator_result_view()) };
 }
 
-// ufbx.c:25480-25633 `ufbxi_load`
+// ufbx.c:25560-25713 `ufbxi_load`
 #[inline(never)]
 pub(crate) unsafe fn load(
     uc: &Context,
@@ -1628,9 +1640,9 @@ pub(crate) unsafe fn load(
     }
 }
 
-// -- Animation evaluation (ufbx.c:25635)
+// -- Animation evaluation (ufbx.c:25715)
 
-// ufbx.c:25637-25642 `ufbxi_override_less_than_prop`
+// ufbx.c:25717-25722 `ufbxi_override_less_than_prop`
 // C: `ufbxi_forceinline`.
 #[inline(always)]
 pub(crate) fn override_less_than_prop<MO: Mode, MP: Mode>(
@@ -1647,7 +1659,7 @@ pub(crate) fn override_less_than_prop<MO: Mode, MP: Mode>(
     // C: `return strcmp(over->prop_name.data, prop->name.data);` — the `int`
     // result converts to `bool` (nonzero == true), so ANY name difference
     // reports "less".
-    // PORT DIVERGENCE (ufbx.c:25641): upstream `strcmp` scans `prop.name` to a
+    // PORT DIVERGENCE (ufbx.c:25721): upstream `strcmp` scans `prop.name` to a
     // NUL, but on the NOT_FOUND path of `evaluate_prop_flags_len` it is the
     // caller's raw `_len` name and need not be NUL-terminated (over-read on an
     // element_id + `_internal_key` collision). `str_cmp` reads only `min(len)`
@@ -1655,7 +1667,7 @@ pub(crate) fn override_less_than_prop<MO: Mode, MP: Mode>(
     sp::str_cmp(over.prop_name_view().bytes(), prop.name_view().bytes()) != 0
 }
 
-// ufbx.c:25644-25649 `ufbxi_override_equals_to_prop`
+// ufbx.c:25724-25729 `ufbxi_override_equals_to_prop`
 // C: `ufbxi_forceinline`.
 #[inline(always)]
 pub(crate) fn override_equals_to_prop<MO: Mode, MP: Mode>(
@@ -1669,13 +1681,13 @@ pub(crate) fn override_equals_to_prop<MO: Mode, MP: Mode>(
     if over._internal_key() != prop._internal_key() {
         return false;
     }
-    // PORT DIVERGENCE (ufbx.c:25648): as in `override_less_than_prop` — the
+    // PORT DIVERGENCE (ufbx.c:25728): as in `override_less_than_prop` — the
     // upstream `strcmp` over-reads a non-NUL `_len` `prop.name`; use the
     // length-bounded `str_cmp` instead; reconcile once upstream lands the fix.
     sp::str_cmp(over.prop_name_view().bytes(), prop.name_view().bytes()) == 0
 }
 
-// ufbx.c:25651-25672 `ufbxi_find_prop_override`
+// ufbx.c:25731-25752 `ufbxi_find_prop_override`
 #[inline(never)]
 pub(crate) fn find_prop_override(
     overrides: &View<List<PropOverride>, Const>,
@@ -1713,7 +1725,7 @@ pub(crate) fn find_prop_override(
     }
 }
 
-// ufbx.c:25674-25687 `ufbxi_find_element_prop_overrides`
+// ufbx.c:25754-25767 `ufbxi_find_element_prop_overrides`
 #[inline(never)]
 pub(crate) fn find_element_prop_overrides(
     overrides: &View<List<PropOverride>, Const>,
@@ -1744,7 +1756,7 @@ pub(crate) fn find_element_prop_overrides(
     result
 }
 
-// ufbx.c:25689-25695 `ufbxi_anim_layer_combine_ctx`
+// ufbx.c:25769-25775 `ufbxi_anim_layer_combine_ctx`
 // C's `const ufbx_anim *anim` / `const ufbx_element *element` are read-only
 // borrows of the objects being evaluated, so the ctx carries them as frozen
 // `Const` views: the liveness contract is discharged once, at the view mint in
@@ -1760,7 +1772,7 @@ pub(crate) struct AnimLayerCombineCtx<'a> {
     pub has_rotation_order: bool,
 }
 
-// ufbx.c:25697-25703 `ufbxi_pow_abs`
+// ufbx.c:25777-25783 `ufbxi_pow_abs`
 #[inline(never)]
 pub(crate) fn pow_abs(v: f64, e: f64) -> f64 {
     if e <= 0.0 {
@@ -1828,9 +1840,9 @@ impl View<Vec3, Mut> {
 
 // Recursion is limited by the fact that we recurse only when the property name is "Lcl Rotation"
 // and when recursing we always evaluate the property "RotationOrder"
-// ufbx.c:25705-25757 `ufbxi_combine_anim_layer`
+// ufbx.c:25785-25837 `ufbxi_combine_anim_layer`
 // `ufbxi_recursive_function_void(ufbxi_combine_anim_layer, ..., 2, ...)`
-// (ufbx.c:25707-25708): under regression a thread-local depth guard wraps the
+// (ufbx.c:25787-25788): under regression a thread-local depth guard wraps the
 // recursive body; otherwise the macro is empty and the wrapper is a plain call.
 // C's `const char *prop_name` is a string-pool pointer compared for interned
 // identity only and never dereferenced, so it carries no contract and stays a
@@ -1860,7 +1872,7 @@ pub(crate) fn combine_anim_layer(
     combine_anim_layer_rec(ctx, layer, weight, prop_name, result, value);
 }
 
-// ufbx.c:25710-25757 `ufbxi_combine_anim_layer` body (the `_rec` half of the
+// ufbx.c:25790-25837 `ufbxi_combine_anim_layer` body (the `_rec` half of the
 // `ufbxi_recursive_function` body; see the wrapper above)
 #[inline(never)]
 fn combine_anim_layer_rec(
@@ -1949,7 +1961,7 @@ fn combine_anim_layer_rec(
     }
 }
 
-// ufbx.c:25759-25765 `ufbxi_anim_layer_might_contain_id`
+// ufbx.c:25839-25845 `ufbxi_anim_layer_might_contain_id`
 // C: `ufbxi_forceinline`.
 #[inline(always)]
 pub(crate) fn anim_layer_might_contain_id<M: Mode>(layer: &View<AnimLayer, M>, id: u32) -> bool {
@@ -1969,7 +1981,7 @@ pub(crate) fn anim_layer_might_contain_id<M: Mode>(layer: &View<AnimLayer, M>, i
 }
 
 // Sentinel-tolerant read of `ufbx_anim_prop.element`: `layer->anim_props` is
-// terminated by a zeroed sentinel entry (ufbx.c:22260, `num_anim_props + 1`)
+// terminated by a zeroed sentinel entry (ufbx.c:22340, `num_anim_props + 1`)
 // whose `element` slot is NULL, so the walk in `evaluate_props` reads the field
 // as bare pointer bits instead of through the non-null `Ref<Element>`.
 impl<M: Mode> View<AnimProp, M> {
@@ -1983,7 +1995,7 @@ impl<M: Mode> View<AnimProp, M> {
     }
 }
 
-// ufbx.c:25767-25826 `ufbxi_evaluate_props`
+// ufbx.c:25847-25906 `ufbxi_evaluate_props`
 #[inline(never)]
 pub(crate) unsafe fn evaluate_props(
     anim: *const Anim,
@@ -2019,7 +2031,7 @@ pub(crate) unsafe fn evaluate_props(
         // as the STORED pointer out of the ref list (never re-derived from a
         // read-only view), so it keeps the scene's write-capable provenance
         // that the callees' non-const `ufbx_anim_layer *` parameters
-        // (ufbx.c:19328, ufbx.c:25707) are entitled to.
+        // (ufbx.c:19408, ufbx.c:25787) are entitled to.
         // SAFETY: `layer_ix < num_layers` is the anim's own layer count, so the
         // slot is inside the list's `[data, data + count)` run; the non-null
         // `Ref<AnimLayer>` is read as bare pointer bits and names a live
@@ -2175,8 +2187,8 @@ pub(crate) unsafe fn evaluate_props(
 
 // Recursion limited by not calling `ufbx_evaluate_prop_len()` with a connected property,
 // meaning it will never call `ufbxi_evaluate_connected_prop()` again indirectly.
-// ufbx.c:25828-25853 `ufbxi_evaluate_connected_prop`
-// `ufbxi_recursive_function_void(..., 3, ...)` (ufbx.c:25831-25832): see
+// ufbx.c:25908-25933 `ufbxi_evaluate_connected_prop`
+// `ufbxi_recursive_function_void(..., 3, ...)` (ufbx.c:25911-25912): see
 // `combine_anim_layer` above for the guard shape.
 #[inline(never)]
 pub(crate) unsafe fn evaluate_connected_prop(
@@ -2223,7 +2235,7 @@ pub(crate) unsafe fn evaluate_connected_prop(
     evaluate_connected_prop_rec(prop, anim, element, name, time, flags)
 }
 
-// ufbx.c:25834-25853 `ufbxi_evaluate_connected_prop` body (the `_rec` half of
+// ufbx.c:25914-25933 `ufbxi_evaluate_connected_prop` body (the `_rec` half of
 // the `ufbxi_recursive_function` body; see the wrapper above)
 #[inline(never)]
 fn evaluate_connected_prop_rec(
@@ -2286,7 +2298,7 @@ fn connection_src_prop_key<'a>(conn: &'a View<Connection, Const>) -> ConnectionP
     }
 }
 
-// ufbx.c:25855-25859 `ufbxi_prop_iter`
+// ufbx.c:25935-25939 `ufbxi_prop_iter`
 #[repr(C)]
 pub(crate) struct PropIter {
     pub prop: *const Prop,
@@ -2327,7 +2339,7 @@ impl View<PropIter, Mut> {
     }
 }
 
-// ufbx.c:25861-25872 `ufbxi_init_prop_iter_slow`
+// ufbx.c:25941-25952 `ufbxi_init_prop_iter_slow`
 #[inline(never)]
 pub(crate) unsafe fn init_prop_iter_slow(
     iter: *mut PropIter,
@@ -2364,7 +2376,7 @@ pub(crate) unsafe fn init_prop_iter_slow(
     }
 }
 
-// ufbx.c:25874-25882 `ufbxi_init_prop_iter`
+// ufbx.c:25954-25962 `ufbxi_init_prop_iter`
 // C: `ufbxi_forceinline`.
 #[inline(always)]
 pub(crate) unsafe fn init_prop_iter(
@@ -2391,7 +2403,7 @@ pub(crate) unsafe fn init_prop_iter(
     }
 }
 
-// ufbx.c:25884-25922 `ufbxi_next_prop_slow`
+// ufbx.c:25964-26002 `ufbxi_next_prop_slow`
 ///
 /// # Safety
 /// `iter`'s cursors must be as `init_prop_iter` left them: its `prop`/`over`
@@ -2475,7 +2487,7 @@ pub(crate) unsafe fn next_prop_slow(iter: &View<PropIter, Mut>) -> *const Prop {
     }
 }
 
-// ufbx.c:25924-25932 `ufbxi_next_prop`
+// ufbx.c:26004-26012 `ufbxi_next_prop`
 // C: `ufbxi_forceinline`.
 #[inline(always)]
 pub(crate) unsafe fn next_prop(iter: *mut PropIter) -> *const Prop {
@@ -2502,7 +2514,7 @@ pub(crate) unsafe fn next_prop(iter: *mut PropIter) -> *const Prop {
     }
 }
 
-// ufbx.c:25934-25982 `ufbxi_evaluate_selected_props`
+// ufbx.c:26014-26062 `ufbxi_evaluate_selected_props`
 #[inline(never)]
 pub(crate) unsafe fn evaluate_selected_props(
     anim: *const Anim,
@@ -2671,8 +2683,8 @@ pub(crate) unsafe fn evaluate_selected_props(
 }
 
 // Recursion limited by not calling `ufbx_evaluate_curve()` with `UFBX_EVALUATE_FLAG_NO_EXTRAPOLATION`.
-// ufbx.c:25983-26050 `ufbxi_extrapolate_curve`
-// `ufbxi_recursive_function(ufbx_real, ..., 3, ...)` (ufbx.c:25985-25986): see
+// ufbx.c:26063-26130 `ufbxi_extrapolate_curve`
+// `ufbxi_recursive_function(ufbx_real, ..., 3, ...)` (ufbx.c:26065-26066): see
 // `combine_anim_layer` above for the guard shape.
 #[inline(never)]
 pub(crate) fn extrapolate_curve(
@@ -2697,7 +2709,7 @@ pub(crate) fn extrapolate_curve(
     extrapolate_curve_rec(curve, real_time, flags)
 }
 
-// ufbx.c:25987-26050 `ufbxi_extrapolate_curve` body (the `_rec` half of the
+// ufbx.c:26067-26130 `ufbxi_extrapolate_curve` body (the `_rec` half of the
 // `ufbxi_recursive_function` body; see the wrapper above)
 #[inline(never)]
 fn extrapolate_curve_rec(curve: &View<AnimCurve, Const>, real_time: f64, flags: u32) -> Real {
@@ -2796,10 +2808,10 @@ fn extrapolate_curve_rec(curve: &View<AnimCurve, Const>, real_time: f64, flags: 
     value
 }
 
-// C: `#if UFBXI_FEATURE_SCENE_EVALUATION` (ufbx.c:26052) — the whole eval
+// C: `#if UFBXI_FEATURE_SCENE_EVALUATION` (ufbx.c:26132) — the whole eval
 // context block below is gated on `feature = "scene-eval"`.
 
-// ufbx.c:26054-26076 `ufbxi_eval_context`
+// ufbx.c:26134-26156 `ufbxi_eval_context`
 #[cfg(feature = "scene-eval")]
 #[repr(C)]
 pub(crate) struct InnerEvalContext {
@@ -2870,6 +2882,11 @@ impl EvaluateOptsView {
     #[inline(always)]
     pub(crate) fn open_file_cb_ptr(&self) -> *const crate::generated::RawOpenFileCb {
         view_raw_const!(self, open_file_cb)
+    }
+
+    #[inline(always)]
+    pub(crate) fn normal_weighting(&self) -> crate::generated::NormalWeighting {
+        view_read!(self, normal_weighting)
     }
 }
 
@@ -3082,7 +3099,7 @@ impl EvalContext {
     }
 }
 
-// ufbx.c:26078-26081 `ufbxi_translate_element`
+// ufbx.c:26158-26161 `ufbxi_translate_element`
 // C: `ufbxi_forceinline`.
 #[cfg(feature = "scene-eval")]
 #[inline(always)]
@@ -3104,7 +3121,7 @@ pub(crate) unsafe fn translate_element(ec: &EvalContext, elem: *mut c_void) -> *
     }
 }
 
-// ufbx.c:26083-26095 `ufbxi_translate_element_list`
+// ufbx.c:26163-26175 `ufbxi_translate_element_list`
 #[cfg(feature = "scene-eval")]
 #[inline(never)]
 pub(crate) unsafe fn translate_element_list(
@@ -3133,7 +3150,7 @@ pub(crate) unsafe fn translate_element_list(
     Ok(())
 }
 
-// ufbx.c:26097-26102 `ufbxi_translate_maps`
+// ufbx.c:26177-26182 `ufbxi_translate_maps`
 // Stays `unsafe fn`: `Run` carries the initialized map slots, but not the
 // relational invariant that every stored texture belongs to `ec`'s source
 // scene, which is what `translate_element` requires.
@@ -3154,7 +3171,7 @@ pub(crate) unsafe fn translate_maps(ec: &EvalContext, maps: Run<'_, MaterialMap>
     }
 }
 
-// ufbx.c:26104-26111 `ufbxi_translate_anim`
+// ufbx.c:26184-26191 `ufbxi_translate_anim`
 // Stays `unsafe fn`: the slot type carries the slot's own liveness and write
 // capability, but not the one obligation the body leans on — that the
 // `ufbx_anim*` the slot HOLDS addresses a live source-scene `ufbx_anim`, which
@@ -3191,7 +3208,7 @@ pub(crate) unsafe fn translate_anim(
     Ok(())
 }
 
-// ufbx.c:26113-26452 `ufbxi_evaluate_imp`
+// ufbx.c:26193-26532 `ufbxi_evaluate_imp`
 // Stays `unsafe fn`: the body rebuilds a whole scene by *cross-allocation
 // provenance arithmetic*, rebasing every element's `connections_src/dst` with
 // `offset_from` between the source scene's run and the freshly pushed one, and
@@ -4381,6 +4398,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
             ec.time(),
             ec.opts_view().load_external_files() && ec.opts_view().evaluate_caches(),
             &cache_opts,
+            ec.opts_view().normal_weighting(),
         )?;
     }
 
@@ -4471,7 +4489,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:26454-26491 `ufbxi_evaluate_scene`
+// ufbx.c:26534-26571 `ufbxi_evaluate_scene`
 #[cfg(feature = "scene-eval")]
 #[inline(never)]
 pub(crate) unsafe fn evaluate_scene(
@@ -4580,10 +4598,10 @@ pub(crate) unsafe fn evaluate_scene(
     }
 }
 
-// C: `#endif` (ufbx.c:26493) — end of the `UFBXI_FEATURE_SCENE_EVALUATION`
+// C: `#endif` (ufbx.c:26573) — end of the `UFBXI_FEATURE_SCENE_EVALUATION`
 // block; the create-anim machinery below is unconditional in C.
 
-// ufbx.c:26495-26504 `ufbxi_create_anim_context`
+// ufbx.c:26575-26584 `ufbxi_create_anim_context`
 #[repr(C)]
 pub(crate) struct InnerCreateAnimContext {
     pub error: Error,
@@ -4801,7 +4819,7 @@ impl<M: Mode> View<RawPropOverrideDesc, M> {
     }
 }
 
-// ufbx.c:26506-26518 `ufbxi_check_string`
+// ufbx.c:26586-26598 `ufbxi_check_string`
 ///
 /// # Safety
 /// `src` must hold one of the two shapes this entry accepts: `length !=
@@ -4845,7 +4863,7 @@ pub(crate) unsafe fn check_string(
     Ok(())
 }
 
-// ufbx.c:26520-26534 `ufbxi_push_anim_string`
+// ufbx.c:26600-26614 `ufbxi_push_anim_string`
 #[inline(never)]
 pub(crate) fn push_anim_string(ac: &CreateAnimContext, str_: &StringView) -> Result<(), Fail> {
     let length: usize = str_.length();
@@ -4871,7 +4889,7 @@ pub(crate) fn push_anim_string(ac: &CreateAnimContext, str_: &StringView) -> Res
     Ok(())
 }
 
-// ufbx.c:26536-26542 `ufbxi_prop_override_prop_name_less`
+// ufbx.c:26616-26622 `ufbxi_prop_override_prop_name_less`
 pub(crate) unsafe extern "C" fn prop_override_prop_name_less(
     user: *mut c_void,
     va: *const c_void,
@@ -4893,7 +4911,7 @@ pub(crate) unsafe extern "C" fn prop_override_prop_name_less(
     str_less(a.prop_name_view().bytes(), b.prop_name_view().bytes())
 }
 
-// ufbx.c:26544-26551 `ufbxi_prop_override_less`
+// ufbx.c:26624-26631 `ufbxi_prop_override_less`
 pub(crate) unsafe extern "C" fn prop_override_less(
     user: *mut c_void,
     va: *const c_void,
@@ -4921,7 +4939,7 @@ pub(crate) unsafe extern "C" fn prop_override_less(
     unsafe { strcmp(a.prop_name().data, b.prop_name().data) < 0 }
 }
 
-// ufbx.c:26553-26558 `ufbxi_transform_override_less`
+// ufbx.c:26633-26638 `ufbxi_transform_override_less`
 pub(crate) unsafe extern "C" fn transform_override_less(
     user: *mut c_void,
     va: *const c_void,
@@ -4935,7 +4953,7 @@ pub(crate) unsafe extern "C" fn transform_override_less(
     unsafe { (*a).node_id < (*b).node_id }
 }
 
-// ufbx.c:26560-26676 `ufbxi_create_anim_imp`
+// ufbx.c:26640-26756 `ufbxi_create_anim_imp`
 #[inline(never)]
 pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<AnimImp>, Fail> {
     let scene: *const Scene = ac.scene();
@@ -5095,9 +5113,9 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
             // address of the frozen descriptor view above, and that view's own
             // freeze is what keeps the member unwritten for the call.
             // `check_string`'s string-shape obligation is NOT discharged here:
-            // `ufbx_prop_override_desc` (ufbx.h:4967-4979) documents no
+            // `ufbx_prop_override_desc` (ufbx.h:5000-5012) documents no
             // `SIZE_MAX` sentinel for these members, unlike `ufbx_load_opts`
-            // (ufbx.h:4794, 4919), yet ufbx.c:26508 `strlen`s that case
+            // (ufbx.h:4824, 4919), yet ufbx.c:26588 `strlen`s that case
             // regardless — so the obligation is the one `create_anim`'s own
             // `*const RawAnimOpts` contract passes through to the API caller,
             // exactly as the C does.
@@ -5282,15 +5300,15 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
     Ok(finished_imp)
 }
 
-// -- Animation baking (ufbx.c:26678)
+// -- Animation baking (ufbx.c:26758)
 
-// ufbx.c:26680-26684 `ufbxi_baked_anim_imp`
+// ufbx.c:26760-26764 `ufbxi_baked_anim_imp`
 // C declares this OUTSIDE the `#if UFBXI_FEATURE_ANIMATION_BAKING` guard
-// (opened at ufbx.c:26686) precisely so `ufbx_retain_baked_anim` /
-// `ufbx_free_baked_anim` (ufbx.c:31299-31317) compile in both builds; it
+// (opened at ufbx.c:26766) precisely so `ufbx_retain_baked_anim` /
+// `ufbx_free_baked_anim` (ufbx.c:31400-31418) compile in both builds; it
 // therefore carries no `cfg` here either. C declares no `ufbx_static_assert`
 // for it (contrast `ufbxi_scene_imp`), but `ufbxi_get_imp(ufbxi_baked_anim_imp,
-// bake)` (ufbx.c:31303) depends on the header-then-payload layout, so the
+// bake)` (ufbx.c:31404) depends on the header-then-payload layout, so the
 // offset is pinned here (same treatment as `ufbxi_anim_imp` in
 // `native::scene_process`).
 #[repr(C)]
@@ -5320,11 +5338,11 @@ unsafe impl crate::native::parse::ImpRecover for BakedAnimImp {
     }
 }
 
-// C: `#if UFBXI_FEATURE_ANIMATION_BAKING` (ufbx.c:26686, closed at
-// ufbx.c:27775) — every item from here to the end of the section carries
+// C: `#if UFBXI_FEATURE_ANIMATION_BAKING` (ufbx.c:26766, closed at
+// ufbx.c:27855) — every item from here to the end of the section carries
 // `#[cfg(feature = "baking")]`, the Rust spelling of that guard.
 
-// ufbx.c:26688-26691 `ufbxi_bake_time`
+// ufbx.c:26768-26771 `ufbxi_bake_time`
 #[cfg(feature = "baking")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -5333,7 +5351,7 @@ pub(crate) struct BakeTime {
     pub flags: u32,
 }
 
-// ufbx.c:26693 `UFBX_LIST_TYPE(ufbxi_bake_time_list, ufbxi_bake_time)`
+// ufbx.c:26773 `UFBX_LIST_TYPE(ufbxi_bake_time_list, ufbxi_bake_time)`
 // An internal list over an internal element type, so it is hand-ported here
 // rather than taken from `prelude`; `data` stays `*mut` because
 // `ufbxi_finalize_bake_times` hands back an array its callers keep mutating.
@@ -5423,7 +5441,7 @@ impl BakeTimeView {
     }
 }
 
-// ufbx.c:26695-26731 `ufbxi_bake_context`
+// ufbx.c:26775-26811 `ufbxi_bake_context`
 #[cfg(feature = "baking")]
 #[repr(C)]
 pub(crate) struct InnerBakeContext {
@@ -5981,7 +5999,7 @@ impl BakeContext {
     }
 }
 
-// ufbx.c:26733-26738 `ufbxi_bake_prop`
+// ufbx.c:26813-26818 `ufbxi_bake_prop`
 #[cfg(feature = "baking")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -6025,7 +6043,7 @@ impl<M: Mode> View<BakeProp, M> {
     }
 }
 
-// ufbx.c:26740-26749 `ufbxi_bake_prop_less`
+// ufbx.c:26820-26829 `ufbxi_bake_prop_less`
 #[cfg(feature = "baking")]
 pub(crate) unsafe extern "C" fn bake_prop_less(
     user: *mut c_void,
@@ -6057,7 +6075,7 @@ pub(crate) unsafe extern "C" fn bake_prop_less(
     false
 }
 
-// ufbx.c:26751-26753 `ufbx_static_assert(bake_step_left/right/key, ...)`
+// ufbx.c:26831-26833 `ufbx_static_assert(bake_step_left/right/key, ...)`
 #[cfg(feature = "baking")]
 const _: () = assert!(BakedKeyFlags::STEP_LEFT.raw() == 0x1);
 #[cfg(feature = "baking")]
@@ -6065,7 +6083,7 @@ const _: () = assert!(BakedKeyFlags::STEP_RIGHT.raw() == 0x2);
 #[cfg(feature = "baking")]
 const _: () = assert!(BakedKeyFlags::STEP_KEY.raw() == 0x4);
 
-// ufbx.c:26754-26762 `ufbxi_cmp_bake_time`
+// ufbx.c:26834-26842 `ufbxi_cmp_bake_time`
 // C: `ufbxi_forceinline`.
 #[cfg(feature = "baking")]
 #[inline(always)]
@@ -6087,7 +6105,7 @@ pub(crate) fn cmp_bake_time(a: BakeTime, b: BakeTime) -> i32 {
     0
 }
 
-// ufbx.c:26764-26771 `ufbxi_bake_push_time`
+// ufbx.c:26844-26851 `ufbxi_bake_push_time`
 // C returns `int` (1/0) and sets NO error of its own — the caller's
 // `ufbxi_check_err` does that. Mapping this to `Result` would swallow the
 // error entirely, so it stays a `bool` returned into `ufbxi_check_err!`.
@@ -6107,7 +6125,7 @@ pub(crate) fn bake_push_time(bc: &BakeContext, time: f64, flags: u32) -> bool {
     true
 }
 
-// ufbx.c:26773-26821 `ufbxi_bake_times`
+// ufbx.c:26853-26901 `ufbxi_bake_times`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) fn bake_times(
@@ -6209,7 +6227,7 @@ struct BakePropNameTable<const N: usize>([*const u8; N]);
 #[cfg(feature = "baking")]
 unsafe impl<const N: usize> Sync for BakePropNameTable<N> {}
 
-// ufbx.c:26823-26826 `ufbxi_transform_props`
+// ufbx.c:26903-26906 `ufbxi_transform_props`
 #[cfg(feature = "baking")]
 static TRANSFORM_PROPS: BakePropNameTable<10> = BakePropNameTable([
     sp::Lcl_Translation.as_ptr(),
@@ -6224,7 +6242,7 @@ static TRANSFORM_PROPS: BakePropNameTable<10> = BakePropNameTable([
     sp::RotationOrder.as_ptr(),
 ]);
 
-// ufbx.c:26828-26830 `ufbxi_complex_translation_props`
+// ufbx.c:26908-26910 `ufbxi_complex_translation_props`
 #[cfg(feature = "baking")]
 static COMPLEX_TRANSLATION_PROPS: BakePropNameTable<4> = BakePropNameTable([
     sp::ScalingPivot.as_ptr(),
@@ -6233,7 +6251,7 @@ static COMPLEX_TRANSLATION_PROPS: BakePropNameTable<4> = BakePropNameTable([
     sp::ScalingOffset.as_ptr(),
 ]);
 
-// ufbx.c:26832-26834 `ufbxi_complex_rotation_props`
+// ufbx.c:26912-26914 `ufbxi_complex_rotation_props`
 #[cfg(feature = "baking")]
 static COMPLEX_ROTATION_PROPS: BakePropNameTable<3> = BakePropNameTable([
     sp::PreRotation.as_ptr(),
@@ -6241,7 +6259,7 @@ static COMPLEX_ROTATION_PROPS: BakePropNameTable<3> = BakePropNameTable([
     sp::RotationOrder.as_ptr(),
 ]);
 
-// ufbx.c:26836-26838 `ufbxi_complex_rotation_sources`
+// ufbx.c:26916-26918 `ufbxi_complex_rotation_sources`
 #[cfg(feature = "baking")]
 static COMPLEX_ROTATION_SOURCES: BakePropNameTable<4> = BakePropNameTable([
     sp::Lcl_Rotation.as_ptr(),
@@ -6250,7 +6268,7 @@ static COMPLEX_ROTATION_SOURCES: BakePropNameTable<4> = BakePropNameTable([
     sp::RotationOrder.as_ptr(),
 ]);
 
-// ufbx.c:26840-26846 `ufbxi_in_list`
+// ufbx.c:26920-26926 `ufbxi_in_list`
 #[cfg(feature = "baking")]
 #[inline(never)]
 #[must_use]
@@ -6263,7 +6281,7 @@ pub(crate) fn in_list(items: &[*const u8], item: *const u8) -> bool {
     false
 }
 
-// ufbx.c:26848-26853 `ufbxi_sort_bake_times`
+// ufbx.c:26928-26933 `ufbxi_sort_bake_times`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) fn sort_bake_times(bc: &BakeContext, times: Run<'_, BakeTime>) -> Result<(), Fail> {
@@ -6302,7 +6320,7 @@ pub(crate) fn sort_bake_times(bc: &BakeContext, times: Run<'_, BakeTime>) -> Res
     Ok(())
 }
 
-// ufbx.c:26855-26976 `ufbxi_finalize_bake_times`
+// ufbx.c:26935-27056 `ufbxi_finalize_bake_times`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) fn finalize_bake_times(bc: &BakeContext, p_dst: &mut BakeTimeList) -> Result<(), Fail> {
@@ -6495,7 +6513,7 @@ pub(crate) fn finalize_bake_times(bc: &BakeContext, p_dst: &mut BakeTimeList) ->
     Ok(())
 }
 
-// ufbx.c:26978 `#define ufbxi_add_epsilon(a, epsilon)`
+// ufbx.c:27058 `#define ufbxi_add_epsilon(a, epsilon)`
 #[cfg(feature = "baking")]
 #[inline(always)]
 pub(crate) fn add_epsilon(a: f64, epsilon: f64) -> f64 {
@@ -6506,7 +6524,7 @@ pub(crate) fn add_epsilon(a: f64, epsilon: f64) -> f64 {
     }
 }
 
-// ufbx.c:26979 `#define ufbxi_sub_epsilon(a, epsilon)`
+// ufbx.c:27059 `#define ufbxi_sub_epsilon(a, epsilon)`
 #[cfg(feature = "baking")]
 #[inline(always)]
 pub(crate) fn sub_epsilon(a: f64, epsilon: f64) -> f64 {
@@ -6517,7 +6535,7 @@ pub(crate) fn sub_epsilon(a: f64, epsilon: f64) -> f64 {
     }
 }
 
-// ufbx.c:26981-27023 `ufbxi_postprocess_step`
+// ufbx.c:27061-27103 `ufbxi_postprocess_step`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) fn postprocess_step(
@@ -6585,7 +6603,7 @@ pub(crate) fn postprocess_step(
     }
 }
 
-// ufbx.c:27025-27105 `ufbxi_bake_postprocess_vec3`
+// ufbx.c:27105-27185 `ufbxi_bake_postprocess_vec3`
 //
 #[cfg(feature = "baking")]
 #[inline(never)]
@@ -6719,7 +6737,7 @@ pub(crate) fn bake_postprocess_vec3(
     Ok(())
 }
 
-// ufbx.c:27107-27207 `ufbxi_bake_postprocess_quat`
+// ufbx.c:27187-27287 `ufbxi_bake_postprocess_quat`
 //
 #[cfg(feature = "baking")]
 #[inline(never)]
@@ -6882,7 +6900,7 @@ pub(crate) fn bake_postprocess_quat(
     Ok(())
 }
 
-// ufbx.c:27209-27218 `ufbxi_bake_time_sample_time`
+// ufbx.c:27289-27298 `ufbxi_bake_time_sample_time`
 // C: `ufbxi_forceinline`.
 #[cfg(feature = "baking")]
 #[inline(always)]
@@ -6900,7 +6918,7 @@ pub(crate) fn bake_time_sample_time(time: BakeTime) -> f64 {
     }
 }
 
-// ufbx.c:27220-27239 `ufbxi_push_resampled_times`
+// ufbx.c:27300-27319 `ufbxi_push_resampled_times`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) fn push_resampled_times<M: Mode>(
@@ -6988,7 +7006,7 @@ impl View<BakedQuat, Mut> {
     }
 }
 
-// ufbx.c:27241-27498 `ufbxi_bake_node_imp`
+// ufbx.c:27321-27578 `ufbxi_bake_node_imp`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) unsafe fn bake_node_imp(
@@ -7584,7 +7602,7 @@ pub(crate) unsafe fn bake_node_imp(
     Ok(())
 }
 
-// ufbx.c:27500-27513 `ufbxi_bake_node`
+// ufbx.c:27580-27593 `ufbxi_bake_node`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) unsafe fn bake_node(
@@ -7612,7 +7630,7 @@ pub(crate) unsafe fn bake_node(
     Ok(())
 }
 
-// ufbx.c:27515-27554 `ufbxi_bake_anim_prop`
+// ufbx.c:27595-27634 `ufbxi_bake_anim_prop`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) unsafe fn bake_anim_prop(
@@ -7727,7 +7745,7 @@ pub(crate) unsafe fn bake_anim_prop(
     Ok(())
 }
 
-// ufbx.c:27556-27593 `ufbxi_bake_element`
+// ufbx.c:27636-27673 `ufbxi_bake_element`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) unsafe fn bake_element(
@@ -7810,7 +7828,7 @@ pub(crate) unsafe fn bake_element(
     Ok(())
 }
 
-// ufbx.c:27595-27600 `ufbxi_baked_node_less`
+// ufbx.c:27675-27680 `ufbxi_baked_node_less`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn baked_node_less(
@@ -7826,7 +7844,7 @@ pub(crate) unsafe extern "C" fn baked_node_less(
     unsafe { (*a).typed_id < (*b).typed_id }
 }
 
-// ufbx.c:27602-27607 `ufbxi_baked_element_less`
+// ufbx.c:27682-27687 `ufbxi_baked_element_less`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn baked_element_less(
@@ -7842,7 +7860,7 @@ pub(crate) unsafe extern "C" fn baked_element_less(
     unsafe { (*a).element_id < (*b).element_id }
 }
 
-// ufbx.c:27609-27713 `ufbxi_bake_anim`
+// ufbx.c:27689-27793 `ufbxi_bake_anim`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
@@ -8076,7 +8094,7 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:27715-27773 `ufbxi_bake_anim_imp`
+// ufbx.c:27795-27853 `ufbxi_bake_anim_imp`
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) unsafe fn bake_anim_imp(bc: &BakeContext, anim: *const Anim) -> Result<(), Fail> {

@@ -1,8 +1,8 @@
-//! Port of the `// -- Threading` banner section (ufbx.c:5966-6159), complete:
-//! the type definitions (ufbx.c:5968-6007) — required by `ufbxi_context`
+//! Port of the `// -- Threading` banner section (ufbx.c:5967-6160), complete:
+//! the type definitions (ufbx.c:5969-6008) — required by `ufbxi_context`
 //! (`native::parse`), which embeds `ufbxi_thread_pool` by value — plus the
 //! whole task ring: `ufbxi_thread_pool_execute`, the wait/flush helpers used
-//! by `ufbxi_read_objects_threaded` (`native::read`, ufbx.c:15132), `_init`,
+//! by `ufbxi_read_objects_threaded` (`native::read`, ufbx.c:15212), `_init`,
 //! `_free`, `_create_task` and `_run_task`. The public
 //! `ufbx_thread_pool_run_task` entry point delegating to
 //! `ufbxi_thread_pool_execute` lives in `native::api` with its `capi.rs` shim.
@@ -21,14 +21,14 @@ use crate::prelude::ThreadPoolContext;
 // ufbx.h:170 `#define UFBX_THREAD_GROUP_COUNT 4`
 pub(crate) const THREAD_GROUP_COUNT: usize = 4;
 
-// ufbx.c:5968-5969 (forward typedefs collapse into the struct definitions)
+// ufbx.c:5969-5970 (forward typedefs collapse into the struct definitions)
 
-// ufbx.c:5971 `typedef bool ufbxi_task_fn(ufbxi_task *task);`
+// ufbx.c:5972 `typedef bool ufbxi_task_fn(ufbxi_task *task);`
 // Internal fn-pointer typedef (PORTING.md "Callbacks"): C passes function
 // designators — plain `extern "C"` fn pointers, never closures.
 pub(crate) type TaskFn = unsafe extern "C" fn(task: *mut Task) -> bool;
 
-// ufbx.c:5973-5976 `ufbxi_task`
+// ufbx.c:5974-5977 `ufbxi_task`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Task {
@@ -36,7 +36,7 @@ pub(crate) struct Task {
     pub error: *const u8,
 }
 
-// ufbx.c:5978-5981 `ufbxi_task_imp`
+// ufbx.c:5979-5982 `ufbxi_task_imp`
 // C-parity: `fn` is a plain function pointer in C; `Option` only so the
 // zero-initialized pool (C callers memset the containing context) is
 // representable.
@@ -47,7 +47,7 @@ pub(crate) struct TaskImp {
     pub fn_: Option<TaskFn>,
 }
 
-// ufbx.c:5983-5986 `ufbxi_task_group`
+// ufbx.c:5984-5987 `ufbxi_task_group`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct TaskGroup {
@@ -55,7 +55,7 @@ pub(crate) struct TaskGroup {
     pub wait_index: u32,
 }
 
-// ufbx.c:5988-6007 `ufbxi_thread_pool`
+// ufbx.c:5989-6008 `ufbxi_thread_pool`
 #[repr(C)]
 pub(crate) struct ThreadPool {
     pub opts: RawThreadOpts,
@@ -78,7 +78,7 @@ pub(crate) struct ThreadPool {
     pub tasks: *mut TaskImp,
 }
 
-// ufbx.c:6009-6017 `ufbxi_thread_pool_execute`
+// ufbx.c:6010-6018 `ufbxi_thread_pool_execute`
 pub(crate) unsafe fn thread_pool_execute(pool: *mut ThreadPool, index: u32) {
     // Runs on a POOL THREAD while the loader thread keeps writing other fields
     // of the same `ThreadPool` (`flush_group`, `run_task`, ...), so no
@@ -106,7 +106,7 @@ pub(crate) unsafe fn thread_pool_execute(pool: *mut ThreadPool, index: u32) {
     }
 }
 
-// ufbx.c:6019-6029 `ufbxi_thread_pool_update_finished`
+// ufbx.c:6020-6030 `ufbxi_thread_pool_update_finished`
 #[inline(never)]
 pub(crate) unsafe fn thread_pool_update_finished(pool: *mut ThreadPool, max_index: u32) {
     // Other groups' tasks may still be executing on pool threads, so this
@@ -137,7 +137,7 @@ pub(crate) unsafe fn thread_pool_update_finished(pool: *mut ThreadPool, max_inde
     }
 }
 
-// ufbx.c:6031-6050 `ufbxi_thread_pool_wait_imp`
+// ufbx.c:6032-6051 `ufbxi_thread_pool_wait_imp`
 #[inline(never)]
 pub(crate) unsafe fn thread_pool_wait_imp(
     pool: *mut ThreadPool,
@@ -188,7 +188,7 @@ pub(crate) unsafe fn thread_pool_wait_imp(
     Ok(())
 }
 
-// ufbx.c:6052-6056 `ufbxi_thread_pool_wait_group`
+// ufbx.c:6053-6057 `ufbxi_thread_pool_wait_group`
 #[inline(never)]
 pub(crate) unsafe fn thread_pool_wait_group(pool: *mut ThreadPool) -> Result<(), Fail> {
     // SAFETY: `pool` is live per this fn's raw-param contract, which is also
@@ -197,7 +197,7 @@ pub(crate) unsafe fn thread_pool_wait_group(pool: *mut ThreadPool) -> Result<(),
     Ok(())
 }
 
-// ufbx.c:6058-6065 `ufbxi_thread_pool_wait_all`
+// ufbx.c:6059-6066 `ufbxi_thread_pool_wait_all`
 #[inline(never)]
 pub(crate) unsafe fn thread_pool_wait_all(pool: *mut ThreadPool) -> Result<(), Fail> {
     let mut i: u32 = 0;
@@ -213,7 +213,7 @@ pub(crate) unsafe fn thread_pool_wait_all(pool: *mut ThreadPool) -> Result<(), F
     Ok(())
 }
 
-// ufbx.c:6067-6091 `ufbxi_thread_pool_init`
+// ufbx.c:6068-6092 `ufbxi_thread_pool_init`
 #[inline(never)]
 pub(crate) unsafe fn thread_pool_init(
     pool: *mut ThreadPool,
@@ -284,7 +284,7 @@ pub(crate) unsafe fn thread_pool_init(
     Ok(())
 }
 
-// ufbx.c:6093-6108 `ufbxi_thread_pool_free`
+// ufbx.c:6094-6109 `ufbxi_thread_pool_free`
 #[inline(never)]
 pub(crate) unsafe fn thread_pool_free(pool: *mut ThreadPool) {
     // SAFETY: `pool` is the caller's live (at minimum zero-initialized) pool
@@ -322,7 +322,7 @@ pub(crate) unsafe fn thread_pool_free(pool: *mut ThreadPool) {
     // init failed earlier `tasks` is null: with `num_tasks == 0` (`init_fn`
     // failure) `free_size` early-returns, and with
     // `num_tasks != 0` (task-run allocation failure) it stops at its non-null
-    // assert — C-parity with ufbx.c:6107; no memory is accessed either way.
+    // assert — C-parity with ufbx.c:6108; no memory is accessed either way.
     unsafe {
         free::<TaskImp>(
             AllocatorView::from_ptr_opt((*pool).ator),
@@ -332,7 +332,7 @@ pub(crate) unsafe fn thread_pool_free(pool: *mut ThreadPool) {
     };
 }
 
-// ufbx.c:6110-6113 `ufbxi_thread_pool_available_tasks`
+// ufbx.c:6111-6114 `ufbxi_thread_pool_available_tasks`
 #[inline(never)]
 #[must_use]
 pub(crate) unsafe fn thread_pool_available_tasks(pool: *mut ThreadPool) -> u32 {
@@ -345,7 +345,7 @@ pub(crate) unsafe fn thread_pool_available_tasks(pool: *mut ThreadPool) -> u32 {
     }
 }
 
-// ufbx.c:6115-6128 `ufbxi_thread_pool_flush_group`
+// ufbx.c:6116-6129 `ufbxi_thread_pool_flush_group`
 #[inline(never)]
 pub(crate) unsafe fn thread_pool_flush_group(pool: *mut ThreadPool) {
     // SAFETY (all three reads): `pool` is a live initialized thread pool (fn
@@ -379,7 +379,7 @@ pub(crate) unsafe fn thread_pool_flush_group(pool: *mut ThreadPool) {
     unsafe { (*pool).group = (group + 1) % THREAD_GROUP_COUNT as u32 };
 }
 
-// ufbx.c:6130-6151 `ufbxi_thread_pool_create_task`
+// ufbx.c:6131-6152 `ufbxi_thread_pool_create_task`
 #[inline(never)]
 #[must_use]
 pub(crate) unsafe fn thread_pool_create_task(pool: *mut ThreadPool, fn_: TaskFn) -> *mut Task {
@@ -390,7 +390,7 @@ pub(crate) unsafe fn thread_pool_create_task(pool: *mut ThreadPool, fn_: TaskFn)
     let wait_index: u32 = unsafe { (*pool).wait_index };
     let num_tasks: u32 = unsafe { (*pool).num_tasks };
     if index.wrapping_sub(wait_index) >= num_tasks {
-        // C-parity: the C nests the same condition twice (ufbx.c:6133-6138) —
+        // C-parity: the C nests the same condition twice (ufbx.c:6134-6139) —
         // kept verbatim.
         if index.wrapping_sub(wait_index) >= num_tasks {
             // No space left
@@ -419,7 +419,7 @@ pub(crate) unsafe fn thread_pool_create_task(pool: *mut ThreadPool, fn_: TaskFn)
     unsafe { &raw mut (*imp).task }
 }
 
-// ufbx.c:6153-6159 `ufbxi_thread_pool_run_task`
+// ufbx.c:6154-6160 `ufbxi_thread_pool_run_task`
 pub(crate) unsafe fn thread_pool_run_task(pool: *mut ThreadPool, task: *mut Task) {
     // C: `(void)task;` — `task` is only read by the assert below.
     let _ = task;

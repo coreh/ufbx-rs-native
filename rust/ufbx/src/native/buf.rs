@@ -1,6 +1,6 @@
-//! Port of the `// -- Memory buffer` banner section (ufbx.c:3821-4361).
+//! Port of the `// -- Memory buffer` banner section (ufbx.c:3822-4362).
 //!
-//! C comment (ufbx.c:3821-3825):
+//! C comment (ufbx.c:3822-3826):
 //! General purpose memory buffer that can be used either as a chunked linear memory
 //! allocator or a non-contiguous stack. You can convert the contents of `ufbxi_buf`
 //! to a contiguous range of memory by calling `ufbxi_make_array[_all]()`
@@ -28,7 +28,7 @@ use core::marker::PhantomData;
 // ufbx.c:57 `#define UFBXI_HUGE_MAX_SCAN 16` (no UFBX_REGRESSION override)
 pub(crate) const HUGE_MAX_SCAN: usize = 16;
 
-// ufbx.c:3830-3833 `ufbxi_buf_padding`
+// ufbx.c:3831-3834 `ufbxi_buf_padding`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct BufPadding {
@@ -36,7 +36,7 @@ pub(crate) struct BufPadding {
     pub prev_padding: usize, // < Starting offset of the previous `ufbxi_buf_padding`
 }
 
-// ufbx.c:3835-3853 `ufbxi_buf_chunk`
+// ufbx.c:3836-3854 `ufbxi_buf_chunk`
 // C ends with a flexible array member `char data[];` — the Rust struct holds
 // the header only; `data` is reached by pointer arithmetic from the header end
 // (`chunk_data()` below). `size_of::<BufChunk>()` == C header size, pinned by
@@ -49,7 +49,7 @@ pub(crate) struct BufChunk {
     pub prev: *mut BufChunk,
     pub next: *mut BufChunk,
 
-    // C: union { size_t magic; void *align_0; } (ufbx.c:3842-3845) — the
+    // C: union { size_t magic; void *align_0; } (ufbx.c:3843-3846) — the
     // `align_0` member is an alignment device ("Align to 4x pointer size
     // (16/32 bytes)"); `size_t` and `void*` coincide in size/alignment on all
     // supported targets, so a plain `usize` field maps the union.
@@ -64,14 +64,14 @@ pub(crate) struct BufChunk {
 
 // C header size: 3 pointers + union(size_t/void*) + 4 size_t = 8 words.
 const _: () = assert!(size_of::<BufChunk>() == 8 * size_of::<usize>());
-// ufbx.c:3855 `ufbx_static_assert(buf_chunk_align, offsetof(ufbxi_buf_chunk, data) % 8 == 0);`
+// ufbx.c:3856 `ufbx_static_assert(buf_chunk_align, offsetof(ufbxi_buf_chunk, data) % 8 == 0);`
 // `data` begins at `size_of::<BufChunk>()` in the Rust mapping.
 const _: () = assert!(size_of::<BufChunk>() % 8 == 0);
 // The padding record written by `ufbxi_push_size` occupies a hardcoded 16
-// bytes (ufbx.c:4063-4065); the struct must fit in it.
+// bytes (ufbx.c:4064-4066); the struct must fit in it.
 const _: () = assert!(size_of::<BufPadding>() <= 16);
 
-// ufbx.c:3852 `char data[]` — flexible-array-member accessor.
+// ufbx.c:3853 `char data[]` — flexible-array-member accessor.
 // Stays `unsafe fn`: it never dereferences `chunk`, but `.add()` still
 // carries the same-allocation/in-bounds invariant on `chunk` that a
 // dereference would (offsetting a dangling/undersized pointer is UB even
@@ -276,7 +276,7 @@ unsafe fn free_chunk(ator: &AllocatorView, chunk: ChunkRef<'_>) {
     }
 }
 
-// ufbx.c:3857-3874 `ufbxi_buf`
+// ufbx.c:3858-3875 `ufbxi_buf`
 // NOT `Copy`/`Clone`: a `Buf` owns its chunk lists (freed via `free_all_chunks`
 // / `buf_free`), so a by-value copy aliases ownership — a latent double-free.
 // C copies the struct freely; the ported sites that genuinely move one
@@ -440,7 +440,7 @@ impl BufView {
     }
 }
 
-// ufbx.c:3876-3880 `ufbxi_buf_state`
+// ufbx.c:3877-3881 `ufbxi_buf_state`
 // C-parity: `ufbxi_buf_state` has no users in ufbx.c either (C does not warn on
 // an unreferenced typedef); kept so the `ufbxi_buf` type family is complete.
 #[allow(dead_code)]
@@ -452,7 +452,7 @@ pub(crate) struct BufState {
     pub num_items: usize,
 }
 
-// ufbx.c:3882-4024 `ufbxi_push_size_new_block`
+// ufbx.c:3883-4025 `ufbxi_push_size_new_block`
 //
 // Safe fn: the buf handle carries its own liveness and write-provenance in the
 // type (the `BufView` mint invariant), and the chunk this allocates is reached
@@ -502,7 +502,7 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
                 if size <= c.size() {
                     unsafe {
                         (*b).chunks[0] = chunk;
-                        // C-parity: C truncates through `(uint32_t)size` here (ufbx.c:3905).
+                        // C-parity: C truncates through `(uint32_t)size` here (ufbx.c:3906).
                         (*b).pos = size as u32 as usize;
                         (*b).size = c.size();
                     }
@@ -541,7 +541,7 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
                 // C-parity: unsigned wrap when `pos > chunk->size` (over-aligned
                 // position past the chunk end) would yield a huge `space`, making
                 // the `size <= space` check below PASS — identical to C
-                // (ufbx.c:3932-3933). Unreachable in practice: chunk sizes are
+                // (ufbx.c:3933-3934). Unreachable in practice: chunk sizes are
                 // 16-aligned and `align_mask <= 15`, so `pos <= chunk->size`
                 // always. Do not replace this with `checked_sub`: that would
                 // diverge from C.
@@ -689,7 +689,7 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
     (unsafe { chunk_data(new_chunk) }) as *mut c_void
 }
 
-// ufbx.c:4026-4079 `ufbxi_push_size`
+// ufbx.c:4027-4080 `ufbxi_push_size`
 //
 // Safe fn: the buf handle carries its own liveness and write-provenance in the
 // type (the `BufView` mint invariant), and the allocator this reaches is the
@@ -754,7 +754,7 @@ pub(crate) fn push_size(view: &BufView, size: usize, n: usize) -> *mut c_void {
         // is the `!b->unordered` (ordered) one.
         // SAFETY: `b` is the live `Buf`; reading its current position.
         let pos = align_to_mask(unsafe { (*b).pos }, 0xf);
-        // C-parity: `b->size - pos` (ufbx.c:4058) wraps if the 16-aligned
+        // C-parity: `b->size - pos` (ufbx.c:4059) wraps if the 16-aligned
         // position passed the chunk end, yielding a huge value that would make
         // the `<=` check PASS — identical to C. Unreachable in practice: chunk
         // sizes are 16-aligned, so `pos <= b->size` always. Do not replace this
@@ -796,7 +796,7 @@ pub(crate) fn push_size(view: &BufView, size: usize, n: usize) -> *mut c_void {
     } else {
         // Try to push to the current block. Allocate a new block
         // if the aligned size doesn't fit.
-        // C-parity: `b->size - pos` (ufbx.c:4072) wraps when `pos > b->size`
+        // C-parity: `b->size - pos` (ufbx.c:4073) wraps when `pos > b->size`
         // (aligned past the chunk end), yielding a huge value that would make
         // the `<=` check PASS — identical to C. Unreachable in practice: chunk
         // sizes are 16-aligned and `align_mask <= 15`, so `pos <= b->size`
@@ -817,7 +817,7 @@ pub(crate) fn push_size(view: &BufView, size: usize, n: usize) -> *mut c_void {
     }
 }
 
-// ufbx.c:4081-4112 `ufbxi_push_size_fast`
+// ufbx.c:4082-4113 `ufbxi_push_size_fast`
 //
 // Safe fn: the buf handle carries its own liveness and write-provenance in the
 // type (the `BufView` mint invariant), and the allocator this reaches is the
@@ -826,12 +826,12 @@ pub(crate) fn push_size(view: &BufView, size: usize, n: usize) -> *mut c_void {
 // as a raw pointer; DEREFERENCING it is the caller's obligation, under its own
 // narrow `unsafe`. The raw field ops below carry their own per-leaf vouches.
 //
-// The `size > 0 && n > 0` domain (ufbx.c:4084-4085) is a CALLER contract that
+// The `size > 0 && n > 0` domain (ufbx.c:4085-4086) is a CALLER contract that
 // the signature cannot carry: C states it with `ufbxi_regression_assert`, so
 // outside `UFBX_REGRESSION` a `size == 0` / `n == 0` call reaches
 // `b->chunks[0]->data + pos` with `total == 0`, and on a buf that owns no chunk
 // yet (`b.size == 0`, `chunks[0] == NULL`) that is C's own `NULL + 16`.
-// `ufbxi_push_size` is the entry point that tolerates `n == 0` (ufbx.c:4029, it
+// `ufbxi_push_size` is the entry point that tolerates `n == 0` (ufbx.c:4030, it
 // returns the shared zero-size buffer); the fast path deliberately does not.
 // Since the safe signature admits those arguments, the fast-path return below
 // forms its pointer with wrapping arithmetic instead of `chunk_data`'s
@@ -900,7 +900,7 @@ pub(crate) fn push_size_fast(view: &BufView, size: usize, n: usize) -> *mut c_vo
     }
 }
 
-// ufbx.c:4114-4119 `ufbxi_push_size_zero`
+// ufbx.c:4115-4120 `ufbxi_push_size_zero`
 //
 // Safe fn: the buf handle carries its own liveness and write-provenance in the
 // type (the `BufView` mint invariant), and the region zeroed below is the one
@@ -919,7 +919,7 @@ pub(crate) fn push_size_zero(view: &BufView, size: usize, n: usize) -> *mut c_vo
     ptr
 }
 
-// ufbx.c:4121-4131 `ufbxi_push_size_copy`
+// ufbx.c:4122-4132 `ufbxi_push_size_copy`
 //
 // # Safety
 //
@@ -955,7 +955,7 @@ pub(crate) unsafe fn push_size_copy(
     ptr
 }
 
-// ufbx.c:4133-4143 `ufbxi_push_size_copy_fast`
+// ufbx.c:4134-4144 `ufbxi_push_size_copy_fast`
 //
 // # Safety
 //
@@ -991,7 +991,7 @@ pub(crate) unsafe fn push_size_copy_fast(
     ptr
 }
 
-// ufbx.c:4145-4178 `ufbxi_buf_free_unused`
+// ufbx.c:4146-4179 `ufbxi_buf_free_unused`
 //
 // Idempotent teardown like `buf_free`/`buf_clear`, hence a safe fn: the C nulls
 // what it frees — the retired `->next` tail is unlinked from the active chunk,
@@ -1062,7 +1062,7 @@ pub(crate) fn buf_free_unused(view: &BufView) {
     }
 }
 
-// ufbx.c:4180-4267 `ufbxi_pop_size`
+// ufbx.c:4181-4268 `ufbxi_pop_size`
 //
 // # Safety
 //
@@ -1075,7 +1075,7 @@ pub(crate) fn buf_free_unused(view: &BufView) {
 // step of that is asserted. `ufbx_assert!` is always on in this port, and the
 // chunk walk asserts each chunk it is about to touch is non-null — on an
 // over-pop (or a pop with a different item size than was pushed) C
-// dereferences the null `chunks[0]`/`->prev` (ufbx.c:4206, 4212) and crashes;
+// dereferences the null `chunks[0]`/`->prev` (ufbx.c:4207, 4212) and crashes;
 // here the same condition is a panic.
 #[inline(never)]
 pub(crate) unsafe fn pop_size(view: &BufView, size: usize, n: usize, dst: *mut c_void, peek: bool) {
@@ -1236,7 +1236,7 @@ pub(crate) unsafe fn pop_size(view: &BufView, size: usize, n: usize, dst: *mut c
     }
 }
 
-// ufbx.c:4269-4275 `ufbxi_push_pop_size`
+// ufbx.c:4270-4276 `ufbxi_push_pop_size`
 //
 // Safe: the destination is the fresh `size * n` push, and `src`'s depth is
 // asserted by `pop_size` itself.
@@ -1256,7 +1256,7 @@ pub(crate) fn push_pop_size(dst: &BufView, src: &BufView, size: usize, n: usize)
     data
 }
 
-// ufbx.c:4277-4283 `ufbxi_push_peek_size`
+// ufbx.c:4278-4284 `ufbxi_push_peek_size`
 //
 // Safe for the same reason as [`push_pop_size`].
 #[inline(never)]
@@ -1272,7 +1272,7 @@ pub(crate) fn push_peek_size(dst: &BufView, src: &BufView, size: usize, n: usize
     data
 }
 
-// ufbx.c:4285-4304 `ufbxi_buf_free`
+// ufbx.c:4286-4305 `ufbxi_buf_free`
 //
 // Idempotent teardown, hence a safe fn: the C nulls `buf->chunks[i]` and
 // zeroes `pos`/`size`/`num_items`, so a second call walks two null chunk
@@ -1320,7 +1320,7 @@ pub(crate) fn buf_free(buf: &BufView) {
     }
 }
 
-// ufbx.c:4306-4351 `ufbxi_buf_clear`
+// ufbx.c:4307-4352 `ufbxi_buf_clear`
 //
 // Idempotent like `buf_free`, hence a safe fn too: this either delegates to it
 // or resets the chunk list in place, so a second call finds an already-cleared
@@ -1407,24 +1407,24 @@ pub(crate) fn buf_clear(view: &BufView) {
     }
 }
 
-// ufbx.c:4353-4361 typed wrappers. The C macros cast `ufbxi_push_size` &co to
+// ufbx.c:4354-4362 typed wrappers. The C macros cast `ufbxi_push_size` &co to
 // `type*` with `sizeof(type)`; the Rust mapping is generic `#[inline(always)]`
 // fns (PORTING.md "Macros & feature gates": expression macros → inline fns).
 // `ufbxi_maybe_null` is a clang-analyzer annotation — no Rust analogue.
 
-// ufbx.c:4353 `#define ufbxi_push(b, type, n)`
+// ufbx.c:4354 `#define ufbxi_push(b, type, n)`
 #[inline(always)]
 pub(crate) fn push<T>(b: &BufView, n: usize) -> *mut T {
     (push_size(b, size_of::<T>(), n)) as *mut T
 }
 
-// ufbx.c:4354 `#define ufbxi_push_zero(b, type, n)`
+// ufbx.c:4355 `#define ufbxi_push_zero(b, type, n)`
 #[inline(always)]
 pub(crate) fn push_zero<T>(b: &BufView, n: usize) -> *mut T {
     (push_size_zero(b, size_of::<T>(), n)) as *mut T
 }
 
-// ufbx.c:4355 `#define ufbxi_push_copy(b, type, n, data)`
+// ufbx.c:4356 `#define ufbxi_push_copy(b, type, n, data)`
 #[inline(always)]
 #[must_use]
 /// # Safety
@@ -1436,7 +1436,7 @@ pub(crate) unsafe fn push_copy<T>(b: &BufView, n: usize, data: *const T) -> *mut
     (unsafe { push_size_copy(b, size_of::<T>(), n, data as *const c_void) }) as *mut T
 }
 
-// ufbx.c:4356 `#define ufbxi_push_copy_fast(b, type, n, data)`
+// ufbx.c:4357 `#define ufbxi_push_copy_fast(b, type, n, data)`
 #[inline(always)]
 #[must_use]
 /// # Safety
@@ -1448,13 +1448,13 @@ pub(crate) unsafe fn push_copy_fast<T>(b: &BufView, n: usize, data: *const T) ->
     (unsafe { push_size_copy_fast(b, size_of::<T>(), n, data as *const c_void) }) as *mut T
 }
 
-// ufbx.c:4357 `#define ufbxi_push_fast(b, type, n)`
+// ufbx.c:4358 `#define ufbxi_push_fast(b, type, n)`
 #[inline(always)]
 pub(crate) fn push_fast<T>(b: &BufView, n: usize) -> *mut T {
     push_size_fast(b, size_of::<T>(), n) as *mut T
 }
 
-// ufbx.c:4358 `#define ufbxi_pop(b, type, n, dst)`
+// ufbx.c:4359 `#define ufbxi_pop(b, type, n, dst)`
 //
 // # Safety
 //
@@ -1467,7 +1467,7 @@ pub(crate) unsafe fn pop<T>(b: &BufView, n: usize, dst: *mut T) {
     unsafe { pop_size(b, size_of::<T>(), n, dst as *mut c_void, false) }
 }
 
-// ufbx.c:4359 `#define ufbxi_peek(b, type, n, dst)`
+// ufbx.c:4360 `#define ufbxi_peek(b, type, n, dst)`
 // C-parity: the `ufbxi_peek` macro has zero call sites in ufbx.c (only its
 // sibling `ufbxi_pop` is used); kept for 1:1 coverage of the pop/peek family.
 //
@@ -1481,7 +1481,7 @@ pub(crate) unsafe fn peek<T>(b: &BufView, n: usize, dst: *mut T) {
     unsafe { pop_size(b, size_of::<T>(), n, dst as *mut c_void, true) }
 }
 
-// ufbx.c:4360 `#define ufbxi_push_pop(dst, src, type, n)`
+// ufbx.c:4361 `#define ufbxi_push_pop(dst, src, type, n)`
 //
 // The returned run holds whatever bytes were popped: reading it as `T` is the
 // caller's (raw-pointer) obligation, as for any push result.
@@ -1490,7 +1490,7 @@ pub(crate) fn push_pop<T>(dst: &BufView, src: &BufView, n: usize) -> *mut T {
     push_pop_size(dst, src, size_of::<T>(), n) as *mut T
 }
 
-// ufbx.c:4361 `#define ufbxi_push_peek(dst, src, type, n)`
+// ufbx.c:4362 `#define ufbxi_push_peek(dst, src, type, n)`
 #[inline(always)]
 pub(crate) fn push_peek<T>(dst: &BufView, src: &BufView, n: usize) -> *mut T {
     push_peek_size(dst, src, size_of::<T>(), n) as *mut T

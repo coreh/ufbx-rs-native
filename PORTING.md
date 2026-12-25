@@ -56,7 +56,7 @@ Function→module routing: each module header lists the C banner section it owns
 
 **Not present in ufbx.c** (verified; no mapping rules needed): `goto` (0 uses),
 `setjmp`/`longjmp` (0), `alloca`/VLAs (0), bitfields (0 — bit packing is manual
-shifts/masks, e.g. `value_type_mask` ufbx.c:6192).
+shifts/masks, e.g. `value_type_mask` ufbx.c:6193).
 
 ## Core idiom mappings
 
@@ -66,7 +66,7 @@ Internal fallible fns return `Result<T, Fail>` (`Fail` zero-sized; the actual
 `ufbx_error` lives in the context, as in C). `?` replaces
 `ufbxi_check(ufbxi_inner(...))` chains.
 
-The complete macro family (ufbx.c:3554-3561 error-target forms, 6664-6671
+The complete macro family (ufbx.c:3555-3562 error-target forms, 6664-6671
 context forms). ALL of these must exist as Rust macros with matching semantics:
 
 | C macro (line) | Behavior |
@@ -77,14 +77,14 @@ context forms). ALL of these must exist as Rust macros with matching semantics:
 | `ufbxi_check_err_msg(err, cond, msg)` 3554 | fail with `"$msg\0<stringified cond>"` |
 | `ufbxi_check_return_err_msg(err, cond, ret, msg)` 3555 | ditto, return `ret` |
 | `ufbxi_fail_err_msg(err, desc, msg)` 3556 | unconditional, **desc is a verbatim literal, NOT stringified** |
-| `ufbxi_report_err_msg(err, desc, msg)` 3557 | **records the error and KEEPS GOING** (`(void)` result; used e.g. ufbx.c:24784). NOT a return. |
+| `ufbxi_report_err_msg(err, desc, msg)` 3557 | **records the error and KEEPS GOING** (`(void)` result; used e.g. ufbx.c:24864). NOT a return. |
 | `ufbxi_check(cond)` 6664 | uc-context form of check_err |
 | `ufbxi_check_return(cond, ret)` 6665 | |
 | `ufbxi_fail(desc)` 6666 | |
 | `ufbxi_fail_return(desc, ret)` 6667 | |
 | `ufbxi_check_msg(cond, msg)` 6669 | |
 | `ufbxi_check_return_msg(cond, ret, msg)` 6670 | |
-| `ufbxi_fail_msg(desc, msg)` 6671 | desc verbatim (e.g. `ufbxi_fail_msg("UFBXI_FEATURE_FORMAT_OBJ", "Feature disabled")` ufbx.c:18051) |
+| `ufbxi_fail_msg(desc, msg)` 6671 | desc verbatim (e.g. `ufbxi_fail_msg("UFBXI_FEATURE_FORMAT_OBJ", "Feature disabled")` ufbx.c:18131) |
 | `ufbxi_check_opts_ptr` / `ufbxi_check_opts_return` / `ufbxi_check_opts_return_no_error` (30313-30328) | public-entry-point options-validation guards |
 
 Rules:
@@ -97,10 +97,10 @@ Rules:
 - `_check*_msg` stringifies the condition via `ufbxi_cond_str`; `_fail*_msg`
   takes the description literal verbatim. Do not mix these up — it changes
   `ufbx_error_frame.description` bytes.
-- **First error wins**: `ufbxi_fail_imp_err` (ufbx.c:3457-3490) strips the `'$'`
+- **First error wins**: `ufbxi_fail_imp_err` (ufbx.c:3458-3491) strips the `'$'`
   prefix, pushes the stack frame, and sets `description` only if unset. It does
   NOT resolve the error type.
-- **`ufbxi_fix_error_type` (ufbx.c:3563-3618)** does the strcmp ladder, called
+- **`ufbxi_fix_error_type` (ufbx.c:3564-3619)** does the strcmp ladder, called
   from ~10 top-level entry points; it also substitutes per-entry-point DEFAULT
   descriptions ("Failed to load", "Failed to evaluate", …) when none was set.
   These literals are part of byte-exact error parity.
@@ -140,7 +140,7 @@ boundary only:
 
 ### Format-byte + `void *` out-params → typed `Option<T>` fetches
 
-`ufbxi_get_val_at` / `ufbxi_get_valN` / `ufbxi_find_valN` (ufbx.c:7725-7852)
+`ufbxi_get_val_at` / `ufbxi_get_valN` / `ufbxi_find_valN` (ufbx.c:7726-7853)
 pair a format byte (`'I'`, `'L'`, `'S'`, `'C'`, `'c'`, `'b'`, …) with an
 untyped out-pointer; the pairing is prose in C, and every call site vouched for
 it. The Rust mapping makes the pairing a type:
@@ -190,14 +190,14 @@ Ported byte-for-byte semantics; raw pointers throughout in the 1:1 phase.
 - `ufbxi_alloc(ator, type, n)` → `alloc::<T>(ator, n) -> *mut T` (same size/limit
   accounting, same zeroing rules).
 - Huge-allocation machinery: `UFBXI_HUGE_MAX_SCAN` (ufbx.c:57, value 16) bounds
-  the largest-chunk scan (3921, 4326); `ator->huge_size` (set at ufbx.c:6936,
+  the largest-chunk scan (3921, 4326); `ator->huge_size` (set at ufbx.c:6937,
   default `0x100000`, from `opts->huge_threshold`) is the per-allocator
   threshold. Two different mechanisms — keep both.
 - `ufbxi_buf` push/pop/`make_array` keep chunk geometry identical: same growth
   doubling, same alignment rounding. Any change shows up as allocation-count
   drift in the fuzz sweep.
 - `ufbxi_buf_chunk` ends with a C flexible array member (`char data[];`,
-  ufbx.c:3852): Rust struct holds the header only; data is reached by pointer
+  ufbx.c:3853): Rust struct holds the header only; data is reached by pointer
   arithmetic from the header end. `size_of::<BufChunk>()` == C header size
   (layout-pinned by const assert).
 - The `ufbxi_refcount` header trick (`ufbxi_get_imp` = pointer minus
@@ -240,8 +240,8 @@ compensates ±1 because `_InterlockedIncrement64` returns the new value). Port a
 `AtomicUsize::fetch_add/fetch_sub(1, Ordering::SeqCst)` — do not "optimize" to
 `Relaxed`. `ufbxi_atomic_counter_load` is `fetch_add(0)` (ufbx.c:647), port as
 `fetch_add(0, SeqCst)`. Use sites depend on the previous-value convention:
-the counter starts at 0 (`ufbxi_init_ref`, ufbx.c:30263, no self-retain), and
-`ufbxi_release_ref` (ufbx.c:30281) does `if dec(...) > 0 { return }` — the
+the counter starts at 0 (`ufbxi_init_ref`, ufbx.c:30364, no self-retain), and
+`ufbxi_release_ref` (ufbx.c:30382) does `if dec(...) > 0 { return }` — the
 object is freed when the previous value was 0.
 
 ### Integer semantics (TRAP-DENSE — see checklist)
@@ -252,10 +252,10 @@ object is freed when the previous value was 0.
 | `x >> n` where `n` may be ≥ 64 | C: `ufbxi_wrap_shr64` (ufbx.c:907-912; 10 uses, all in the DEFLATE fast path). The portable C branch masks `& 63`; the fast branch relies on x86/ARM implicit masking. **Rust: always `x >> (n & 63)`.** There is NO wrapping-left-shift helper; every `<<` in ufbx.c has statically bounded amounts — port as plain `<<`. |
 | `(int)size_t` / narrowing casts | `as` casts (truncating, C-equivalent) — do NOT use `try_into`. Exception: `ufbxi_to_size` (1129-1136) becomes an asserting function under `UFBX_REGRESSION`. |
 | **f64→i64 boundary** (`ufbxi_f64_to_i64`, 1121-1128) | At `value == +2^63` the C guard admits the value (`(double)INT64_MAX` rounds to 2^63) and the `(int64_t)` cast is UB with target-split results: x86-64 `cvttsd2si` → INT64_MIN, AArch64 `fcvtzs` → INT64_MAX. No portable port matches both C builds. **Decision: Rust `as` (saturating, = AArch64 behavior) on all targets.** Known, accepted divergence vs an x86-64-built C oracle for exactly this one input. `ufbxi_f64_to_i32` has no such boundary (`(double)INT32_MAX` is exact; 2^31 fails the guard). |
-| **bare `(uint8_t)`/`(int32_t)`/`(int64_t)` on a FLOAT operand** (i.e. NOT via `ufbxi_f64_to_i32`/`_i64`) | Out-of-range float→integer conversion is UB in C; for destinations of `int` width or narrower, clang -O2 on x86-64 emits a **32-bit** `cvttsd2si`/`cvttss2si` + narrow (probe-verified), so the oracle yields the low N bits of the 32-bit truncation: **modulo 2^N only for \|val\| < 2^31**; NaN and \|val\| >= 2^31 produce the integer-indefinite `0x80000000` (low byte `0x00`). Rust `as` **saturates** (NaN → 0). **Decision: plain `as` (saturating) everywhere** — same accepted-divergence class as the f64→i64 row, and the port is pinned to the oracle targets. Do NOT hand-roll a truncating helper. Known sites: `ufbxi_binary_convert_array` (ufbx.c:8701-8702, via the `ufbxi_cast_*` appliers in `parse_binary.rs`) and the `UFBXI_ASCII_FLOAT` `case 'c'` in `ufbxi_ascii_parse_node` (ufbx.c:10497, reachable via `Thumbnail`/`ImageData` whose `info->type` is `'c'`, ufbx.c:8097). Neighbouring `case 'i'`/`case 'l'` arms route through `ufbxi_f64_to_i32`/`_i64` and must keep doing so. Integer→integer narrowing casts stay exact and are unaffected. |
+| **bare `(uint8_t)`/`(int32_t)`/`(int64_t)` on a FLOAT operand** (i.e. NOT via `ufbxi_f64_to_i32`/`_i64`) | Out-of-range float→integer conversion is UB in C; for destinations of `int` width or narrower, clang -O2 on x86-64 emits a **32-bit** `cvttsd2si`/`cvttss2si` + narrow (probe-verified), so the oracle yields the low N bits of the 32-bit truncation: **modulo 2^N only for \|val\| < 2^31**; NaN and \|val\| >= 2^31 produce the integer-indefinite `0x80000000` (low byte `0x00`). Rust `as` **saturates** (NaN → 0). **Decision: plain `as` (saturating) everywhere** — same accepted-divergence class as the f64→i64 row, and the port is pinned to the oracle targets. Do NOT hand-roll a truncating helper. Known sites: `ufbxi_binary_convert_array` (ufbx.c:8703-8704, via the `ufbxi_cast_*` appliers in `parse_binary.rs`) and the `UFBXI_ASCII_FLOAT` `case 'c'` in `ufbxi_ascii_parse_node` (ufbx.c:10499, reachable via `Thumbnail`/`ImageData` whose `info->type` is `'c'`, ufbx.c:8098). Neighbouring `case 'i'`/`case 'l'` arms route through `ufbxi_f64_to_i32`/`_i64` and must keep doing so. Integer→integer narrowing casts stay exact and are unaffected. |
 | `if (ptr)` / `if (n)` truthiness | explicit `!ptr.is_null()` / `n != 0` |
 | `char` (storage) | `u8` everywhere; the C `(uint8_t)` casts at use sites become no-ops, but the **arithmetic still needs widening** (see promotion trap). |
-| **`char` (value, where signedness is observable)** | C `char` has implementation-defined signedness, and a bare `*val` on a `const char *` therefore feeds *signed* bytes into arithmetic on the oracle targets (x86-64 SysV, Apple AArch64: `char` = `signed char`). Where the converted value is observable, port the *dereference* as `*(p as *const i8)` — **the `u8` storage rule above does NOT apply to these reads**, and "fixing" them back to `u8` changes every byte ≥ 0x80. Known sites: `ufbxi_binary_convert_array`'s `case 'c'` source arms (ufbx.c:8706, 8726, 8738, 8749) and `ufbxi_convert_parse_switch`'s `case 'C'/'B'` (ufbx.c:8845) — a 0xFF byte converts to −1, not 255. Signedness is **hardcoded signed, not `cfg`-guarded**: on targets whose ABI makes C `char` unsigned (e.g. `aarch64-unknown-linux-gnu`, most ARM/PowerPC Linux ABIs) the port diverges from a C build on that same target. Same accepted-divergence class as the f64→i64 boundary row: the port is pinned to the oracle targets. Adding new `*(… as *const i8)` sites requires a C `char` dereference to justify it. |
+| **`char` (value, where signedness is observable)** | C `char` has implementation-defined signedness, and a bare `*val` on a `const char *` therefore feeds *signed* bytes into arithmetic on the oracle targets (x86-64 SysV, Apple AArch64: `char` = `signed char`). Where the converted value is observable, port the *dereference* as `*(p as *const i8)` — **the `u8` storage rule above does NOT apply to these reads**, and "fixing" them back to `u8` changes every byte ≥ 0x80. Known sites: `ufbxi_binary_convert_array`'s `case 'c'` source arms (ufbx.c:8708, 8726, 8738, 8749) and `ufbxi_convert_parse_switch`'s `case 'C'/'B'` (ufbx.c:8847) — a 0xFF byte converts to −1, not 255. Signedness is **hardcoded signed, not `cfg`-guarded**: on targets whose ABI makes C `char` unsigned (e.g. `aarch64-unknown-linux-gnu`, most ARM/PowerPC Linux ABIs) the port diverges from a C build on that same target. Same accepted-divergence class as the f64→i64 boundary row: the port is pinned to the oracle targets. Adding new `*(… as *const i8)` sites requires a C `char` dereference to justify it. |
 | `--x` / `x++` in expressions, `a = b = c` | decompose into statements preserving evaluation order |
 
 ### Byte order and unaligned access
@@ -264,7 +264,7 @@ object is freed when the previous value was 0.
 `from_le_bytes`. The `ufbxi_unaligned_*` / `ufbxi_aliasing_u32` typedef
 apparatus (763-790) has no Rust analogue and collapses away — do NOT reproduce
 the three-way cfg fork, and NEVER use `ptr::read` (aligned) on parse-buffer
-pointers. The big-endian path (`ufbxi_swap_endian*`, ufbx.c:8601-8662) is
+pointers. The big-endian path (`ufbxi_swap_endian*`, ufbx.c:8603-8664) is
 reachable on BE targets and test-exercised — port it. `ufbxi_swap`'s scratch
 union (1305-1311) is an alignment device → `#[repr(C, align(8))] struct { data: [u8; 256] }`.
 
@@ -278,9 +278,9 @@ union (1305-1311) is an alignment device → `#[repr(C, align(8))] struct { data
   floor, ceil, isnan. Route ALL of them through the port of `extra/ufbx_math.c`
   (bit-exact across platforms) — never platform libm. **`ufbx_rint` ≠
   `f64::round`** (rint = half-to-even; round = half-away-from-zero); rint is on
-  the keyframe-time quantization path (ufbx.c:26011-26012) — straight into the
+  the keyframe-time quantization path (ufbx.c:26091-26092) — straight into the
   hash oracle.
-- **The strtod runtime probe (ufbx.c:1800-1810) is `volatile`-load-bearing**:
+- **The strtod runtime probe (ufbx.c:1800-1811) is `volatile`-load-bearing**:
   `ufbxi_parse_double_init_flags` reads a `static volatile double` to detect
   x87 excess precision and selects between two strtod paths, gated on
   `UFBX_FLT_EVAL_METHOD` (derived ufbx.c:358-368). Port the read as
@@ -292,7 +292,7 @@ union (1305-1311) is an alignment device → `#[repr(C, align(8))] struct { data
 
 ### Printf and variadics
 
-ufbx.c ships its own printf (banner `// -- Printf`, ufbx.c:3284-3386) with a
+ufbx.c ships its own printf (banner `// -- Printf`, ufbx.c:3285-3387) with a
 restricted format subset; `ufbxi_vprint` calls `ufbxi_unreachable("Bad printf
 format")` on anything else. **Port `ufbxi_vprint`/`ufbxi_vsnprintf` byte-for-
 byte**; variadic entry points (`ufbxi_snprintf` 3375, `ufbxi_panicf_imp` 3384,
@@ -302,7 +302,7 @@ sites. A `%s` argument is `PrintArg::Str(&[u8])`: the scan stops at the first
 NUL, the `%.*s` precision, or the end of the slice (which reads as the
 terminator); a raw C string enters through the unsafe `PrintArg::c_str`. **Never substitute `format!`/`write!`** — truncation semantics and the
 returned length feed `ufbx_error.info_length` (3516, 4854) and geometry-cache
-frame filenames (`"Frame%uTick%u.%s"`, ufbx.c:24528-24530 — divergence changes
+frame filenames (`"Frame%uTick%u.%s"`, ufbx.c:24608-24610 — divergence changes
 which external files are opened).
 
 ### Callbacks (public function pointers)
@@ -316,7 +316,7 @@ The public callback structs (`ufbx_open_file_cb`, `ufbx_close_memory_cb`,
 - They are `extern "C"`; unwinding from user code aborts (Rust ≥1.81 semantics)
   — matches the C contract (no unwinding expected).
 - `ufbx_progress_cb` is invoked mid-parse; its return drives
-  `ufbxi_check_msg(result != UFBX_PROGRESS_CANCEL, "Cancelled")` (ufbx.c:6686)
+  `ufbxi_check_msg(result != UFBX_PROGRESS_CANCEL, "Cancelled")` (ufbx.c:6687)
   — cancellation ordering is fuzz-table-observable.
 
 ### Sorting & searching (two implementations, NOT interchangeable)
@@ -549,7 +549,7 @@ bind). The goal is not a zero unsafe count — it is that every residual
 7. **Float contraction/reassociation**: none. No `mul_add`. `ufbx_rint` ≠
    `round`. All libm via the ufbx_math port.
 8. **Integer promotion**: C computes `u8`/`u16` arithmetic in `int`. Real
-   example: `(uint32_t)(c + (10 - 'a'))` (ufbx.c:1838) is `c - 87` computed in
+   example: `(uint32_t)(c + (10 - 'a'))` (ufbx.c:1839) is `c - 87` computed in
    `int` — port as `(c as i32 + (10 - b'a' as i32)) as u32`, NOT `u8` math.
    Counter-example: byte-assembly reads (798-822) write promotions explicitly
    and port mechanically.

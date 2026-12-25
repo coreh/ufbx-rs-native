@@ -1273,6 +1273,7 @@ pub fn compute_normals(
     positions: &VertexVec3,
     normal_indices: &[u32],
     normals: &mut [Vec3],
+    weighting: NormalWeighting,
 ) {
     let mut panic: Panic = Default::default();
     crate::native::api::catch_compute_normals_slices(
@@ -1281,6 +1282,7 @@ pub fn compute_normals(
         crate::native::view::View::<VertexVec3, crate::native::view::Const>::from_ref(positions),
         normal_indices,
         normals,
+        weighting,
     );
     if panic.did_panic {
         panic!("ufbx::compute_normals() {}", panic.message());

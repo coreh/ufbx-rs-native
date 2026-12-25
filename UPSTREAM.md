@@ -3,10 +3,10 @@
 ## State
 
 - Upstream: https://github.com/ufbx/ufbx
-- **Last fully ported upstream commit:** `1d097696e33b367bb3152b175aeb2d95193f9b6e`
-  (upstream v0.23.1; the initial native Rust port was made against
+- **Last fully ported upstream commit:** `29903ab594e6c569e41ec1bf683aff23a5356116`
+  (upstream v0.25.0; the initial native Rust port was made against
   `fcc5d6ba444cfd3eb80677dba5e37e493941abe5`)
-<!-- line-ref-anchor-base: 1d097696e33b367bb3152b175aeb2d95193f9b6e -->
+<!-- line-ref-anchor-base: 29903ab594e6c569e41ec1bf683aff23a5356116 -->
 - Rust fuzz-check table generation state: _(not yet generated)_
 
 ## Delta-port workflow (per upstream sync)

@@ -641,7 +641,7 @@ fn struct_layouts_match_c() {
         40,
     );
     // ufbx_mesh
-    check_size::<Mesh>("Mesh", 1264, 648);
+    check_size::<Mesh>("Mesh", 1280, 656);
     check_off(offset_of!(Mesh, num_vertices), "Mesh.num_vertices", 128, 68);
     check_off(offset_of!(Mesh, num_indices), "Mesh.num_indices", 136, 72);
     check_off(offset_of!(Mesh, num_faces), "Mesh.num_faces", 144, 76);
@@ -691,193 +691,199 @@ fn struct_layouts_match_c() {
     );
     check_off(offset_of!(Mesh, face_group), "Mesh.face_group", 248, 128);
     check_off(offset_of!(Mesh, face_hole), "Mesh.face_hole", 264, 136);
-    check_off(offset_of!(Mesh, edges), "Mesh.edges", 280, 144);
+    check_off(
+        offset_of!(Mesh, face_smoothing_mask),
+        "Mesh.face_smoothing_mask",
+        280,
+        144,
+    );
+    check_off(offset_of!(Mesh, edges), "Mesh.edges", 296, 152);
     check_off(
         offset_of!(Mesh, edge_smoothing),
         "Mesh.edge_smoothing",
-        296,
-        152,
+        312,
+        160,
     );
-    check_off(offset_of!(Mesh, edge_crease), "Mesh.edge_crease", 312, 160);
+    check_off(offset_of!(Mesh, edge_crease), "Mesh.edge_crease", 328, 168);
     check_off(
         offset_of!(Mesh, edge_visibility),
         "Mesh.edge_visibility",
-        328,
-        168,
+        344,
+        176,
     );
     check_off(
         offset_of!(Mesh, vertex_indices),
         "Mesh.vertex_indices",
-        344,
-        176,
+        360,
+        184,
     );
-    check_off(offset_of!(Mesh, vertices), "Mesh.vertices", 360, 184);
+    check_off(offset_of!(Mesh, vertices), "Mesh.vertices", 376, 192);
     check_off(
         offset_of!(Mesh, vertex_first_index),
         "Mesh.vertex_first_index",
-        376,
-        192,
-    );
-    check_off(
-        offset_of!(Mesh, vertex_position),
-        "Mesh.vertex_position",
         392,
         200,
     );
     check_off(
+        offset_of!(Mesh, vertex_position),
+        "Mesh.vertex_position",
+        408,
+        208,
+    );
+    check_off(
         offset_of!(Mesh, vertex_normal),
         "Mesh.vertex_normal",
-        464,
-        236,
+        480,
+        244,
     );
-    check_off(offset_of!(Mesh, vertex_uv), "Mesh.vertex_uv", 536, 272);
+    check_off(offset_of!(Mesh, vertex_uv), "Mesh.vertex_uv", 552, 280);
     check_off(
         offset_of!(Mesh, vertex_tangent),
         "Mesh.vertex_tangent",
-        608,
-        308,
+        624,
+        316,
     );
     check_off(
         offset_of!(Mesh, vertex_bitangent),
         "Mesh.vertex_bitangent",
-        680,
-        344,
+        696,
+        352,
     );
     check_off(
         offset_of!(Mesh, vertex_color),
         "Mesh.vertex_color",
-        752,
-        380,
+        768,
+        388,
     );
     check_off(
         offset_of!(Mesh, vertex_crease),
         "Mesh.vertex_crease",
-        824,
-        416,
+        840,
+        424,
     );
-    check_off(offset_of!(Mesh, uv_sets), "Mesh.uv_sets", 896, 452);
-    check_off(offset_of!(Mesh, color_sets), "Mesh.color_sets", 912, 460);
-    check_off(offset_of!(Mesh, materials), "Mesh.materials", 928, 468);
-    check_off(offset_of!(Mesh, face_groups), "Mesh.face_groups", 944, 476);
+    check_off(offset_of!(Mesh, uv_sets), "Mesh.uv_sets", 912, 460);
+    check_off(offset_of!(Mesh, color_sets), "Mesh.color_sets", 928, 468);
+    check_off(offset_of!(Mesh, materials), "Mesh.materials", 944, 476);
+    check_off(offset_of!(Mesh, face_groups), "Mesh.face_groups", 960, 484);
     check_off(
         offset_of!(Mesh, material_parts),
         "Mesh.material_parts",
-        960,
-        484,
-    );
-    check_off(
-        offset_of!(Mesh, face_group_parts),
-        "Mesh.face_group_parts",
         976,
         492,
     );
     check_off(
-        offset_of!(Mesh, material_part_usage_order),
-        "Mesh.material_part_usage_order",
+        offset_of!(Mesh, face_group_parts),
+        "Mesh.face_group_parts",
         992,
         500,
     );
     check_off(
-        offset_of!(Mesh, skinned_is_local),
-        "Mesh.skinned_is_local",
+        offset_of!(Mesh, material_part_usage_order),
+        "Mesh.material_part_usage_order",
         1008,
         508,
     );
     check_off(
+        offset_of!(Mesh, skinned_is_local),
+        "Mesh.skinned_is_local",
+        1024,
+        516,
+    );
+    check_off(
         offset_of!(Mesh, skinned_position),
         "Mesh.skinned_position",
-        1016,
-        512,
+        1032,
+        520,
     );
     check_off(
         offset_of!(Mesh, skinned_normal),
         "Mesh.skinned_normal",
-        1088,
-        548,
+        1104,
+        556,
     );
     check_off(
         offset_of!(Mesh, skin_deformers),
         "Mesh.skin_deformers",
-        1160,
-        584,
-    );
-    check_off(
-        offset_of!(Mesh, blend_deformers),
-        "Mesh.blend_deformers",
         1176,
         592,
     );
     check_off(
-        offset_of!(Mesh, cache_deformers),
-        "Mesh.cache_deformers",
+        offset_of!(Mesh, blend_deformers),
+        "Mesh.blend_deformers",
         1192,
         600,
     );
     check_off(
-        offset_of!(Mesh, all_deformers),
-        "Mesh.all_deformers",
+        offset_of!(Mesh, cache_deformers),
+        "Mesh.cache_deformers",
         1208,
         608,
     );
     check_off(
-        offset_of!(Mesh, subdivision_preview_levels),
-        "Mesh.subdivision_preview_levels",
+        offset_of!(Mesh, all_deformers),
+        "Mesh.all_deformers",
         1224,
         616,
     );
     check_off(
+        offset_of!(Mesh, subdivision_preview_levels),
+        "Mesh.subdivision_preview_levels",
+        1240,
+        624,
+    );
+    check_off(
         offset_of!(Mesh, subdivision_render_levels),
         "Mesh.subdivision_render_levels",
-        1228,
-        620,
+        1244,
+        628,
     );
     check_off(
         offset_of!(Mesh, subdivision_display_mode),
         "Mesh.subdivision_display_mode",
-        1232,
-        624,
+        1248,
+        632,
     );
     check_off(
         offset_of!(Mesh, subdivision_boundary),
         "Mesh.subdivision_boundary",
-        1236,
-        628,
+        1252,
+        636,
     );
     check_off(
         offset_of!(Mesh, subdivision_uv_boundary),
         "Mesh.subdivision_uv_boundary",
-        1240,
-        632,
+        1256,
+        640,
     );
     check_off(
         offset_of!(Mesh, reversed_winding),
         "Mesh.reversed_winding",
-        1244,
-        636,
+        1260,
+        644,
     );
     check_off(
         offset_of!(Mesh, generated_normals),
         "Mesh.generated_normals",
-        1245,
-        637,
+        1261,
+        645,
     );
     check_off(
         offset_of!(Mesh, subdivision_evaluated),
         "Mesh.subdivision_evaluated",
-        1246,
-        638,
+        1262,
+        646,
     );
     check_off(
         offset_of!(Mesh, subdivision_result),
         "Mesh.subdivision_result",
-        1248,
-        640,
+        1264,
+        648,
     );
     check_off(
         offset_of!(Mesh, from_tessellated_nurbs),
         "Mesh.from_tessellated_nurbs",
-        1256,
-        644,
+        1272,
+        652,
     );
     // ufbx_light
     check_size::<Light>("Light", 224, 168);

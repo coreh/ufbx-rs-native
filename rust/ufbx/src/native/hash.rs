@@ -1,5 +1,5 @@
-//! Port of the `// -- Hash functions` banner section (ufbx.c:4709-4828) and
-//! the `// -- Hash map` banner section (ufbx.c:4363-4707: ufbxi_map struct,
+//! Port of the `// -- Hash functions` banner section (ufbx.c:4710-4829) and
+//! the `// -- Hash map` banner section (ufbx.c:4364-4708: ufbxi_map struct,
 //! AA-tree overflow storage, open-addressing Robin Hood grow/find/insert, the
 //! `ufbxi_map_cmp_*` comparators). The hash functions are kept first in this
 //! module; the hash map follows below them.
@@ -18,10 +18,10 @@ use crate::native::platform::{
 use crate::native::view::{view_project, view_read, view_write, Run};
 use crate::prelude::Ref;
 
-// ufbx.c:4695-4698 `ufbxi_ptr_id` — key type of the hash-map unit; kept up
+// ufbx.c:4696-4699 `ufbxi_ptr_id` — key type of the hash-map unit; kept up
 // here (out of C declaration order) because `ufbxi_hash_ptr_id` takes it by
 // value. The comparator
-// `ufbxi_map_cmp_ptr_id` (ufbx.c:4700-4707) lives with the map port below.
+// `ufbxi_map_cmp_ptr_id` (ufbx.c:4701-4708) lives with the map port below.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct PtrId {
@@ -29,7 +29,7 @@ pub(crate) struct PtrId {
     pub id: u64,
 }
 
-// ufbx.c:4711-4736 `ufbxi_hash_string`
+// ufbx.c:4712-4737 `ufbxi_hash_string`
 #[inline(never)]
 pub(crate) fn hash_string(str_: &[u8]) -> u32 {
     let mut length = str_.len();
@@ -74,7 +74,7 @@ pub(crate) fn hash_string(str_: &[u8]) -> u32 {
     hash
 }
 
-// ufbx.c:4739-4786 `ufbxi_hash_string_check_ascii`
+// ufbx.c:4740-4787 `ufbxi_hash_string_check_ascii`
 // NOTE: _Must_ match `ufbxi_hash_string()`
 #[inline(never)]
 pub(crate) fn hash_string_check_ascii(str_: &[u8], p_non_ascii: &mut bool) -> u32 {
@@ -126,7 +126,7 @@ pub(crate) fn hash_string_check_ascii(str_: &[u8], p_non_ascii: &mut bool) -> u3
 
         ascii_mask |= word;
         // C-parity: at length == 0 the C shift amount is 32 (UB in C,
-        // ufbx.c:4771; masks to `>> 0` on x86/ARM) and would be a debug-build
+        // ufbx.c:4772; masks to `>> 0` on x86/ARM) and would be a debug-build
         // overflow panic here. Unreachable today via the unconditional
         // `ufbx_assert!(length > 0)` above; if that assert is ever feature-
         // gated off (no-assert), this shift must gain a `& 31` mask.
@@ -147,7 +147,7 @@ pub(crate) fn hash_string_check_ascii(str_: &[u8], p_non_ascii: &mut bool) -> u3
     hash
 }
 
-// ufbx.c:4788-4796 `ufbxi_hash32`
+// ufbx.c:4789-4797 `ufbxi_hash32`
 #[inline(always)]
 pub(crate) fn hash32(mut x: u32) -> u32 {
     x ^= x >> 16;
@@ -158,7 +158,7 @@ pub(crate) fn hash32(mut x: u32) -> u32 {
     x
 }
 
-// ufbx.c:4798-4806 `ufbxi_hash64`
+// ufbx.c:4799-4807 `ufbxi_hash64`
 #[inline(always)]
 pub(crate) fn hash64(mut x: u64) -> u32 {
     x ^= x >> 32;
@@ -169,7 +169,7 @@ pub(crate) fn hash64(mut x: u64) -> u32 {
     x as u32
 }
 
-// ufbx.c:4808-4819 `ufbxi_hash_uptr`
+// ufbx.c:4809-4820 `ufbxi_hash_uptr`
 // The C three-way `UFBXI_UINTPTR_SIZE` fork (8 / 4 / unknown-at-preprocess)
 // maps to `target_pointer_width` cfgs; the runtime-sizeof fallback branch
 // (CHERI targets, ufbx.c:862) has no rustc analogue — the byte-hash arm below
@@ -191,14 +191,14 @@ pub(crate) fn hash_uptr(ptr: usize) -> u32 {
     }
 }
 
-// ufbx.c:4821-4825 `ufbxi_hash_ptr_id`
+// ufbx.c:4822-4826 `ufbxi_hash_ptr_id`
 #[inline(always)]
 pub(crate) fn hash_ptr_id(id: PtrId) -> u32 {
     // Trivial reduction is fine: Only `ptr` or `id` is defined.
     hash_uptr(id.ptr) ^ hash64(id.id)
 }
 
-// ufbx.c:4827 `#define ufbxi_hash_ptr(ptr) ufbxi_hash_uptr((uintptr_t)(ptr))`
+// ufbx.c:4828 `#define ufbxi_hash_ptr(ptr) ufbxi_hash_uptr((uintptr_t)(ptr))`
 macro_rules! hash_ptr {
     ($ptr:expr) => {
         $crate::native::hash::hash_uptr(($ptr) as usize)
@@ -206,7 +206,7 @@ macro_rules! hash_ptr {
 }
 pub(crate) use hash_ptr;
 
-// -- Hash map (ufbx.c:4363-4707)
+// -- Hash map (ufbx.c:4364-4708)
 //
 // The actual element comparison is left to the user of `ufbxi_map`, see usage below.
 //
@@ -214,11 +214,11 @@ pub(crate) use hash_ptr;
 //   ufbxi_map_insert() does not support duplicate values, use find first if duplicates are possible!
 //   Inserting duplicate elements fails with an assertion if `UFBX_REGRESSION` is enabled.
 
-// ufbx.c:4373 `typedef int ufbxi_cmp_fn(void *user, const void *a, const void *b);`
+// ufbx.c:4374 `typedef int ufbxi_cmp_fn(void *user, const void *a, const void *b);`
 pub(crate) type CmpFn =
     unsafe extern "C" fn(user: *mut c_void, a: *const c_void, b: *const c_void) -> i32;
 
-// ufbx.c:4371-4378 `ufbxi_aa_node`
+// ufbx.c:4372-4379 `ufbxi_aa_node`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct AaNode {
@@ -279,7 +279,7 @@ impl AaNodeView {
     }
 }
 
-// ufbx.c:4380-4398 `ufbxi_map`
+// ufbx.c:4381-4399 `ufbxi_map`
 // C-parity: `cmp_fn` is a plain (never-null after `ufbxi_map_init`) function
 // pointer in C; `Option` here only so a zero-initialized map (C callers memset
 // the containing context) is representable — call sites `expect` it: where C
@@ -423,7 +423,7 @@ impl MapView {
         view_project!(self, aa_buf)
     }
 
-    // Safe typed map operations over the view (ufbx.c:4664-4666 macros).
+    // Safe typed map operations over the view (ufbx.c:4665-4667 macros).
     //
     // Two caller disciplines stand behind these wrappers, both of them the C
     // macros' own (the C `ufbxi_map` is item-type-erased: `items` is a
@@ -441,7 +441,7 @@ impl MapView {
     //   NUL-terminated string) — callers must pass keys meeting that pointee
     //   contract.
 
-    // ufbx.c:4664 `ufbxi_map_grow(map, type, min_size)`
+    // ufbx.c:4665 `ufbxi_map_grow(map, type, min_size)`
     /// # Safety
     /// `T` must be this map's item type: `size_of::<T>()` is the element
     /// stride the map was created and is later indexed with (impl-level note).
@@ -451,7 +451,7 @@ impl MapView {
         unsafe { map_grow::<T>(self, min_size) }
     }
 
-    // ufbx.c:4665 `ufbxi_map_find(map, type, hash, key)`
+    // ufbx.c:4666 `ufbxi_map_find(map, type, hash, key)`
     /// # Safety
     /// `T` must be this map's item type (element stride), and `key` must meet
     /// the pointee contract of the comparator the map was initialized with —
@@ -462,7 +462,7 @@ impl MapView {
         unsafe { map_find::<T>(self, hash, key as *const K as *const c_void) }
     }
 
-    // ufbx.c:4666 `ufbxi_map_insert(map, type, hash, key)`
+    // ufbx.c:4667 `ufbxi_map_insert(map, type, hash, key)`
     /// # Safety
     /// As for [`Self::find`]: `T` is this map's item type and `key` meets the
     /// comparator's pointee contract.
@@ -474,12 +474,12 @@ impl MapView {
     }
 }
 
-// ufbx.c:4400-4426 `ufbxi_map_init`
+// ufbx.c:4401-4427 `ufbxi_map_init`
 //
 // `map` and `ator` are borrows, but `cmp_user` stays an untyped `void *` (C:
-// `map->cmp_user`, ufbx.c:4425): it is stored verbatim and handed back to
+// `map->cmp_user`, ufbx.c:4426): it is stored verbatim and handed back to
 // `cmp_fn` on every later `find`/`insert`, which may DEREFERENCE it (e.g.
-// `map_cmp_vertex` reads a `usize` through it, ufbx.c:30097). No Rust type
+// `map_cmp_vertex` reads a `usize` through it, ufbx.c:30198). No Rust type
 // carries that pointee-and-liveness contract, so the obligation is declared
 // here rather than silently dropped.
 //
@@ -556,7 +556,7 @@ pub(crate) unsafe fn map_init(
     unsafe { map.set_cmp(Some(cmp_fn), cmp_user) };
 }
 
-// ufbx.c:4428-4447 `ufbxi_map_free`
+// ufbx.c:4429-4448 `ufbxi_map_free`
 #[inline(never)]
 pub(crate) fn map_free(map: &MapView) {
     // The typed root is live exactly while its backing `aa_buf` arena is live,
@@ -604,8 +604,8 @@ pub(crate) fn map_free(map: &MapView) {
 }
 
 // Recursion limit: log2(2^64 / sizeof(ufbxi_aa_node))
-// ufbx.c:4450-4488 `ufbxi_aa_tree_insert`
-// `ufbxi_recursive_function(..., 59, ...)` (ufbx.c:4451-4452): under
+// ufbx.c:4451-4489 `ufbxi_aa_tree_insert`
+// `ufbxi_recursive_function(..., 59, ...)` (ufbx.c:4452-4453): under
 // regression, a thread-local depth guard wraps the recursive body (which C
 // splits into `ufbxi_aa_tree_insert_rec`); otherwise the macro is empty and
 // the wrapper is a plain call.
@@ -738,7 +738,7 @@ unsafe fn aa_tree_insert_rec(
     Some(node_ref)
 }
 
-// ufbx.c:4490-4505 `ufbxi_aa_tree_find`
+// ufbx.c:4491-4506 `ufbxi_aa_tree_find`
 //
 // # Safety
 // As `aa_tree_insert`: `value` points at a key of the map's own key discipline
@@ -777,7 +777,7 @@ pub(crate) unsafe fn aa_tree_find(
     core::ptr::null_mut()
 }
 
-// ufbx.c:4507-4581 `ufbxi_map_grow_size_imp`
+// ufbx.c:4508-4582 `ufbxi_map_grow_size_imp`
 //
 // # Safety
 // `item_size` is the map's element stride — the size the map's other typed
@@ -945,7 +945,7 @@ pub(crate) unsafe fn map_grow_size_imp(map: &MapView, item_size: usize, min_size
     true
 }
 
-// ufbx.c:4583-4595 `ufbxi_map_grow_size`
+// ufbx.c:4584-4596 `ufbxi_map_grow_size`
 //
 // # Safety
 // `size` is the map's element stride — the size the map's other typed
@@ -978,7 +978,7 @@ pub(crate) unsafe fn map_grow_size(map: &MapView, size: usize, min_size: usize) 
     unsafe { map_grow_size_imp(map, size, min_size) }
 }
 
-// ufbx.c:4597-4624 `ufbxi_map_find_size`
+// ufbx.c:4598-4625 `ufbxi_map_find_size`
 //
 // # Safety
 // `size` is the map's element stride — the size the map's other typed
@@ -1040,7 +1040,7 @@ pub(crate) unsafe fn map_find_size(
     }
 }
 
-// ufbx.c:4626-4662 `ufbxi_map_insert_size`
+// ufbx.c:4627-4663 `ufbxi_map_insert_size`
 //
 // # Safety
 // `size` is the map's element stride — the size the map's other typed
@@ -1146,9 +1146,9 @@ pub(crate) unsafe fn map_insert_size(
     items.subrun(size * index as usize, size).as_mut_ptr() as *mut c_void
 }
 
-// -- Typed wrappers (ufbx.c:4664-4666)
+// -- Typed wrappers (ufbx.c:4665-4667)
 
-// ufbx.c:4664 `ufbxi_map_grow(map, type, min_size)`
+// ufbx.c:4665 `ufbxi_map_grow(map, type, min_size)`
 //
 // # Safety
 // `T` is the map's item type — the C macro's `type` argument — so
@@ -1164,10 +1164,10 @@ pub(crate) unsafe fn map_grow<T>(map: &MapView, min_size: usize) -> bool {
     unsafe { map_grow_size(map, size_of::<T>(), min_size) }
 }
 
-// ufbx.c:4665 `ufbxi_map_find(map, type, hash, value)`
+// ufbx.c:4666 `ufbxi_map_find(map, type, hash, value)`
 // C-parity: the C macro passes `value` untyped into `const void*`; its pointee
 // type is usually unrelated to `type` (key pointer, e.g. `&fbx_id` as uint64_t*
-// with ufbxi_fbx_id_entry at ufbx.c:12306), so `value` is *const c_void here.
+// with ufbxi_fbx_id_entry at ufbx.c:12314), so `value` is *const c_void here.
 //
 // # Safety
 // `T` is the map's item type — the C macro's `type` argument — so
@@ -1184,7 +1184,7 @@ pub(crate) unsafe fn map_find<T>(map: &MapView, hash: u32, value: *const c_void)
     ufbxi_maybe_null!(unsafe { map_find_size(map, size_of::<T>(), hash, value) } as *mut T)
 }
 
-// ufbx.c:4666 `ufbxi_map_insert(map, type, hash, value)`
+// ufbx.c:4667 `ufbxi_map_insert(map, type, hash, value)`
 // C-parity: `value` is untyped in the C macro (see map_find above).
 //
 // # Safety
@@ -1201,7 +1201,7 @@ pub(crate) unsafe fn map_insert<T>(map: &MapView, hash: u32, value: *const c_voi
     ufbxi_maybe_null!(unsafe { map_insert_size(map, size_of::<T>(), hash, value) } as *mut T)
 }
 
-// ufbx.c:4668-4675 `ufbxi_map_cmp_uint64`
+// ufbx.c:4669-4676 `ufbxi_map_cmp_uint64`
 pub(crate) unsafe extern "C" fn map_cmp_uint64(
     user: *mut c_void,
     va: *const c_void,
@@ -1220,7 +1220,7 @@ pub(crate) unsafe extern "C" fn map_cmp_uint64(
     0
 }
 
-// ufbx.c:4677-4684 `ufbxi_map_cmp_const_char_ptr`
+// ufbx.c:4678-4685 `ufbxi_map_cmp_const_char_ptr`
 pub(crate) unsafe extern "C" fn map_cmp_const_char_ptr(
     user: *mut c_void,
     va: *const c_void,
@@ -1239,7 +1239,7 @@ pub(crate) unsafe extern "C" fn map_cmp_const_char_ptr(
     0
 }
 
-// ufbx.c:4686-4693 `ufbxi_map_cmp_uintptr`
+// ufbx.c:4687-4694 `ufbxi_map_cmp_uintptr`
 pub(crate) unsafe extern "C" fn map_cmp_uintptr(
     user: *mut c_void,
     va: *const c_void,
@@ -1258,10 +1258,10 @@ pub(crate) unsafe extern "C" fn map_cmp_uintptr(
     0
 }
 
-// (`ufbxi_ptr_id`, ufbx.c:4695-4698, is defined at the top of this file next
+// (`ufbxi_ptr_id`, ufbx.c:4696-4699, is defined at the top of this file next
 // to `ufbxi_hash_ptr_id` — see the note there.)
 
-// ufbx.c:4700-4707 `ufbxi_map_cmp_ptr_id`
+// ufbx.c:4701-4708 `ufbxi_map_cmp_ptr_id`
 pub(crate) unsafe extern "C" fn map_cmp_ptr_id(
     user: *mut c_void,
     va: *const c_void,
@@ -1609,7 +1609,7 @@ mod tests {
             #[cfg(not(feature = "regression"))]
             assert_eq!(ator.num_allocs, allocs_after_grow);
             // Regression counts every `ufbxi_map_grow_size` call as an
-            // allocation (ufbx.c:4585-4591).
+            // allocation (ufbx.c:4586-4592).
             #[cfg(feature = "regression")]
             assert_eq!(ator.num_allocs, allocs_after_grow + 1000);
             map_free(map);

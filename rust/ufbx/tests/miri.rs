@@ -714,6 +714,67 @@ fn load_constraint_connections_6100_binary() {
     );
 }
 
+/// Smoothing masks are parsed into the temporary buffer and copied out, the
+/// legacy flags are derived from them, and every normal weighting mode reads
+/// the same mesh and mapping.
+#[test]
+fn load_smoothing_masks_and_weight_normals() {
+    let scene = load("synthetic_smoothing_groups_high_bits_7400_binary.fbx");
+    assert!(walk(&scene).is_finite());
+    let mesh = scene.meshes.first().expect("missing mesh");
+    assert_eq!(mesh.face_smoothing_mask.len(), mesh.num_faces);
+    assert_eq!(mesh.face_smoothing.len(), mesh.num_faces);
+    assert!(mesh.face_smoothing_mask.iter().any(|&mask| mask > 0xff));
+    for (&mask, &smooth) in mesh.face_smoothing_mask.iter().zip(&mesh.face_smoothing) {
+        assert_eq!(mask != 0, smooth);
+    }
+
+    let mut topo = vec![ufbx::TopoEdge::default(); mesh.num_indices];
+    ufbx::compute_topology(mesh, &mut topo);
+    let mut indices = vec![0u32; mesh.num_indices];
+    let num_normals = ufbx::generate_normal_mapping(mesh, &topo, &mut indices, false);
+    for weighting in [
+        ufbx::NormalWeighting::Area,
+        ufbx::NormalWeighting::Angle,
+        ufbx::NormalWeighting::AngleAndArea,
+        ufbx::NormalWeighting::Uniform,
+    ] {
+        let mut normals = vec![ufbx::Vec3::default(); num_normals];
+        ufbx::compute_normals(
+            mesh,
+            &mesh.vertex_position,
+            &indices,
+            &mut normals,
+            weighting,
+        );
+        for n in &normals {
+            let len = (n.x * n.x + n.y * n.y + n.z * n.z) as f64;
+            assert!((len - 1.0).abs() < 1e-5);
+        }
+    }
+
+    let sub =
+        ufbx::subdivide_mesh(mesh, 1, ufbx::SubdivideOpts::default()).expect("subdivision failed");
+    assert_eq!(sub.face_smoothing_mask.len(), sub.num_faces);
+}
+
+/// Raw DOM strings that happen to be valid UTF-8 alias their blob.
+#[test]
+fn dom_raw_strings_report_valid_utf8() {
+    let data = read_data("synthetic_smoothing_groups_high_bits_7400_binary.fbx");
+    let opts = LoadOpts {
+        retain_dom: true,
+        ..Default::default()
+    };
+    let scene = ufbx::load_memory(&data, opts).expect("load with retain_dom");
+    let mesh = scene.meshes.first().expect("missing mesh");
+    let dom = mesh.element.dom_node.as_ref().expect("missing DOM node");
+    let kind = dom.values.last().expect("missing object type");
+    assert_eq!(kind.type_, ufbx::DomValueType::String);
+    assert_eq!(kind.value_str.as_ref(), "Mesh");
+    assert_eq!(kind.value_blob.as_ref(), b"Mesh");
+}
+
 /// Face-group IDs, parts, and derived mesh metrics are finalized together.
 #[test]
 fn load_face_group_ids_6100_ascii() {
@@ -2032,6 +2093,7 @@ fn tessellate_nurbs_surface() {
         &flipped_mesh.vertex_position,
         flipped_mesh.vertex_normal.indices.as_ref(),
         &mut unflipped_normals,
+        ufbx::NormalWeighting::Area,
     );
     assert_eq!(
         unflipped_normals.len(),
@@ -3038,7 +3100,13 @@ fn public_mesh_helpers_from_shared_refs() {
         z: 6.0,
     };
     let mut normals = vec![normal_tail; num_normals + 2];
-    ufbx::compute_normals(mesh, &mesh.vertex_position, &normal_indices, &mut normals);
+    ufbx::compute_normals(
+        mesh,
+        &mesh.vertex_position,
+        &normal_indices,
+        &mut normals,
+        ufbx::NormalWeighting::Area,
+    );
     assert!(normals[num_normals..]
         .iter()
         .all(|normal| normal.x == 0.0 && normal.y == 0.0 && normal.z == 0.0));
@@ -3060,6 +3128,7 @@ fn public_mesh_helpers_from_shared_refs() {
             &mesh.vertex_position,
             &normal_indices[..mesh.num_indices - 1],
             &mut untouched_normals,
+            ufbx::NormalWeighting::Area,
         );
     }));
     assert!(short_normals_result.is_err());
@@ -3083,6 +3152,7 @@ fn public_mesh_helpers_from_shared_refs() {
             &mesh.vertex_position,
             &invalid_indices,
             &mut invalid_output,
+            ufbx::NormalWeighting::Area,
         );
     }));
     assert!(invalid_result.is_err());

@@ -1,11 +1,11 @@
-//! Port of the `// -- Reading the parsed data` banner section (ufbx.c:11758-15314).
+//! Port of the `// -- Reading the parsed data` banner section (ufbx.c:11766-15394).
 //!
-//! Coverage: ufbx.c:11758-12214 — embedded blobs, the property reader with
+//! Coverage: ufbx.c:11766-12222 — embedded blobs, the property reader with
 //! its sort/dedup helpers, thumbnails, `SceneInfo`, the header extension
 //! (including the KTime-unit decision), exporter matching from the `Creator`
 //! string, the document root ID and the `Definitions` property templates.
 //!
-//! Coverage: ufbx.c:12216-12649 — the name-ID categories and synthetic-ID
+//! Coverage: ufbx.c:12224-12657 — the name-ID categories and synthetic-ID
 //! allocation, `Type::Name` splitting, the FBX-ID / FBX-attr hash maps, the
 //! element push foundations (`ufbxi_push_element_size` /
 //! `ufbxi_push_synthetic_element_size`), the tmp-connection builders, the
@@ -13,26 +13,26 @@
 //! node setup, and the first per-type readers (`Model`, the generic element
 //! reader and `Unknown`).
 //!
-//! Coverage: ufbx.c:12651-13133 — the index sentinels and index-error
+//! Coverage: ufbx.c:12659-13178 — the index sentinels and index-error
 //! handling (`ufbxi_fix_index` / `ufbxi_check_indices`), the vertex-attribute
 //! reader with its mapping-mode dispatch, truncated-array reading, the
 //! UV/color-set and blend-offset sorts, and the blend shape readers
 //! (`ufbxi_read_shape` / `ufbxi_read_synthetic_blend_shapes`).
 //!
-//! Coverage: ufbx.c:13135-13428 — index processing (`ufbxi_process_indices`
+//! Coverage: ufbx.c:13180-13473 — index processing (`ufbxi_process_indices`
 //! builds the face list, vertex-first-index table and the consecutive/zero
 //! index hints), `ufbxi_patch_mesh_reals`, and the face-group machinery
 //! (`ufbxi_assign_face_groups` / `ufbxi_update_face_groups`) with its loose
 //! hash dedup, `ufbxi_less_int32` unstable sort and mesh-part accounting.
 //!
-//! Coverage: ufbx.c:13430-13897 — `ufbxi_read_mesh` (the geometry node
+//! Coverage: ufbx.c:13475-13977 — `ufbxi_read_mesh` (the geometry node
 //! reader: vertices/indices, edges, the `LayerElement*` dispatch loop with the
 //! 6x00 mesh-texture layers, the `Layer` tangent/bitangent-to-UV-set binding
 //! and the subdivision properties) plus the NURBS readers
 //! (`ufbxi_read_nurbs_topology` / `ufbxi_read_nurbs_curve` /
 //! `ufbxi_read_nurbs_surface`).
 //!
-//! Coverage: ufbx.c:13899-14258 — `ufbxi_read_line` (segment splitting on
+//! Coverage: ufbx.c:13979-14338 — `ufbxi_read_line` (segment splitting on
 //! the complemented end-point indices), `ufbxi_read_transform_matrix` and the
 //! deformer readers (`ufbxi_read_bone`, `ufbxi_read_marker`,
 //! `ufbxi_read_skin`, `ufbxi_read_skin_cluster`, `ufbxi_read_blend_channel`),
@@ -40,13 +40,13 @@
 //! the three auto-tangent solvers, `ufbxi_solve_tcb` and
 //! `ufbxi_read_extrapolation`.
 //!
-//! Coverage: ufbx.c:14260-14774 — `ufbxi_read_animation_curve` (the
+//! Coverage: ufbx.c:14340-14854 — `ufbxi_read_animation_curve` (the
 //! run-length-encoded keyframe/tangent decoder), the material/texture/video
 //! readers with their filename fallback ladders, `ufbxi_read_anim_stack` (name
 //! map), `ufbxi_read_pose`, the shader binding table with its stable sort, and
 //! the selection set/node readers.
 //!
-//! Coverage: ufbx.c:14776-15313 (end of section) — the remaining leaf
+//! Coverage: ufbx.c:14856-15393 (end of section) — the remaining leaf
 //! readers (`ufbxi_read_character`, `ufbxi_read_audio_clip`,
 //! `ufbxi_read_constraint` with its type-name table), the 6x00
 //! node-attribute splitter `ufbxi_read_synthetic_attribute`,
@@ -57,7 +57,7 @@
 //!
 //! The `// -- Reading the parsed data` section is now fully ported.
 //!
-//! Coverage: ufbx.c:15315-15767 — the start of the
+//! Coverage: ufbx.c:15395-15847 — the start of the
 //! `// -- Pre-7000 "Take" based animation` banner section:
 //! `ufbxi_double_to_char` and the heterogenous-`double`-array keyframe decoder
 //! `ufbxi_read_take_anim_channel` (slope/weight mode ladder), the recursive
@@ -66,7 +66,7 @@
 //! stack + `BaseLayer` synthesis, plus the post-7000 time-only fallback) and
 //! the `ufbxi_read_takes` top-level loop.
 //!
-//! Coverage: ufbx.c:15769-16331 — `ufbxi_read_legacy_settings` (the pre-6000
+//! Coverage: ufbx.c:15849-16411 — `ufbxi_read_legacy_settings` (the pre-6000
 //! `Version5/Settings` frame-rate override), the root-node setup helpers
 //! (`ufbxi_unscaled_transform_to_matrix`, `ufbxi_setup_root_node`,
 //! `ufbxi_supports_version`) and the pre-6000 "legacy" object readers: the
@@ -76,7 +76,7 @@
 //! `ufbxi_read_legacy_camera`, `ufbxi_read_legacy_limb_node` and
 //! `ufbxi_read_legacy_mesh`, and the top-level driver `ufbxi_read_root`.
 //!
-//! Coverage: ufbx.c:16332-16764 (end of section) — the remaining pre-6000
+//! Coverage: ufbx.c:16412-16844 (end of section) — the remaining pre-6000
 //! readers `ufbxi_read_legacy_media` / `ufbxi_read_legacy_model`, the filename
 //! manipulation block (`ufbxi_trim_delimiters`, `ufbxi_init_file_paths`, the
 //! `ufbxi_strblob` string/blob overlay with its `raw`-discriminated accessors,
@@ -148,14 +148,14 @@ use crate::prelude::{
     StringView,
 };
 
-// ufbx.h:3618 `UFBX_ENUM_TYPE(ufbx_thumbnail_format, UFBX_THUMBNAIL_FORMAT, UFBX_THUMBNAIL_FORMAT_RGBA_32);`
+// ufbx.h:3619 `UFBX_ENUM_TYPE(ufbx_thumbnail_format, UFBX_THUMBNAIL_FORMAT, UFBX_THUMBNAIL_FORMAT_RGBA_32);`
 // expanding to `enum { UFBX_THUMBNAIL_FORMAT_COUNT = UFBX_THUMBNAIL_FORMAT_RGBA_32 + 1 }`.
 // Hand-duplicated from the generated enum's last variant so an upstream enum
 // change tracks automatically through regen (precedent: `ELEMENT_TYPE_COUNT`
 // in `native::parse`). `i32` because C compares it against an `int32_t`.
 pub(crate) const THUMBNAIL_FORMAT_COUNT: i32 = ThumbnailFormat::Rgba32 as i32 + 1;
 
-// ufbx.c:11760-11792 `ufbxi_read_embedded_blob`
+// ufbx.c:11768-11800 `ufbxi_read_embedded_blob`
 #[inline(never)]
 pub(crate) fn read_embedded_blob(
     uc: &Context,
@@ -221,7 +221,7 @@ pub(crate) fn read_embedded_blob(
     Ok(())
 }
 
-// ufbx.c:11794-11865 `ufbxi_read_property`
+// ufbx.c:11802-11873 `ufbxi_read_property`
 #[inline(never)]
 pub(crate) fn read_property(
     uc: &Context,
@@ -352,7 +352,7 @@ pub(crate) fn read_property(
     Ok(())
 }
 
-// ufbx.c:11867-11872 `ufbxi_prop_less`
+// ufbx.c:11875-11880 `ufbxi_prop_less`
 // Comparator over views: the sort adapter mints them (PORTING.md "Sorting").
 #[inline(always)]
 pub(crate) fn prop_less<M: Mode>(a: &View<Prop, M>, b: &View<Prop, M>) -> bool {
@@ -368,7 +368,7 @@ pub(crate) fn prop_less<M: Mode>(a: &View<Prop, M>, b: &View<Prop, M>) -> bool {
     cmp < 0
 }
 
-// ufbx.c:11874-11879 `ufbxi_sort_properties`
+// ufbx.c:11882-11887 `ufbxi_sort_properties`
 #[inline(never)]
 pub(crate) fn sort_properties(uc: &Context, props: Run<'_, Prop>) -> Result<(), Fail> {
     ufbxi_check!(
@@ -401,7 +401,7 @@ pub(crate) fn sort_properties(uc: &Context, props: Run<'_, Prop>) -> Result<(), 
     Ok(())
 }
 
-// ufbx.c:11881-11897 `ufbxi_deduplicate_properties`
+// ufbx.c:11889-11905 `ufbxi_deduplicate_properties`
 #[inline(never)]
 pub(crate) fn deduplicate_properties(list: &ListView<Prop>) {
     if list.count() >= 2 {
@@ -439,7 +439,7 @@ pub(crate) fn deduplicate_properties(list: &ListView<Prop>) {
     }
 }
 
-// ufbx.c:11899-11928 `ufbxi_read_properties`
+// ufbx.c:11907-11936 `ufbxi_read_properties`
 #[inline(never)]
 pub(crate) fn read_properties(
     uc: &Context,
@@ -531,7 +531,7 @@ impl ThumbnailView {
     }
 }
 
-// ufbx.c:11930-11963 `ufbxi_read_thumbnail`
+// ufbx.c:11938-11971 `ufbxi_read_thumbnail`
 #[inline(never)]
 pub(crate) fn read_thumbnail(
     uc: &Context,
@@ -596,7 +596,7 @@ fn thumbnail_format_from_raw(raw: i32) -> ThumbnailFormat {
     }
 }
 
-// ufbx.c:11965-11975 `ufbxi_read_scene_info`
+// ufbx.c:11973-11983 `ufbxi_read_scene_info`
 #[inline(never)]
 pub(crate) fn read_scene_info(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     read_properties(uc, node, uc.scene_view().metadata_view().props_view())?;
@@ -613,7 +613,7 @@ pub(crate) fn read_scene_info(uc: &Context, node: &NodeView) -> Result<(), Fail>
     Ok(())
 }
 
-// ufbx.c:11977-12029 `ufbxi_read_header_extension`
+// ufbx.c:11985-12037 `ufbxi_read_header_extension`
 #[inline(never)]
 pub(crate) fn read_header_extension(uc: &Context) -> Result<(), Fail> {
     let mut has_tc_definition = false;
@@ -673,7 +673,7 @@ pub(crate) fn read_header_extension(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:12031-12078 `ufbxi_match_version_string`
+// ufbx.c:12039-12086 `ufbxi_match_version_string`
 //
 // `p_version` holds one slot per `?` marker a pattern can carry (three); C
 // indexes the caller's `uint32_t version[3]` the same way.
@@ -758,7 +758,7 @@ pub(crate) fn match_version_string(fmt: &[u8], str_: &[u8], p_version: &mut [u32
     true
 }
 
-// ufbx.c:12080-12124 `ufbxi_match_exporter`
+// ufbx.c:12088-12132 `ufbxi_match_exporter`
 #[inline(never)]
 pub(crate) fn match_exporter(uc: &Context) -> Result<(), Fail> {
     let creator_bytes: &[u8] = uc.scene_view().metadata_view().creator_view().bytes();
@@ -823,7 +823,7 @@ pub(crate) fn match_exporter(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:12126-12145 `ufbxi_read_document`
+// ufbx.c:12134-12153 `ufbxi_read_document`
 #[inline(never)]
 pub(crate) fn read_document(uc: &Context) -> Result<(), Fail> {
     let mut found_root_id = false;
@@ -846,11 +846,11 @@ pub(crate) fn read_document(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// C string literal assigned to `tmpl->sub_type.data` at ufbx.c:12174 — the
+// C string literal assigned to `tmpl->sub_type.data` at ufbx.c:12182 — the
 // pointer must outlive the load, so it is a static here too.
 static LOD_GROUP: [u8; b"LodGroup\0".len()] = *b"LodGroup\0";
 
-// ufbx.c:12147-12189 `ufbxi_read_definitions`
+// ufbx.c:12155-12197 `ufbxi_read_definitions`
 #[inline(never)]
 pub(crate) fn read_definitions(uc: &Context) -> Result<(), Fail> {
     // C: `ufbxi_node *object;` — the `None` `tmp_buf` selects uc's own temp buffer,
@@ -936,7 +936,7 @@ pub(crate) fn read_definitions(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:12191-12214 `ufbxi_find_template`
+// ufbx.c:12199-12222 `ufbxi_find_template`
 // C-parity: `name` and `sub_type` are matched by POINTER IDENTITY against the
 // interned `tmpl->type` / `tmpl->sub_type.data` runs, so each slice borrows the
 // interned run itself; their lengths are never read.
@@ -973,7 +973,7 @@ pub(crate) fn find_template(uc: &Context, name: &[u8], sub_type: &[u8]) -> *mut 
 }
 
 // Name ID categories
-// ufbx.c:12216-12223
+// ufbx.c:12224-12231
 #[cfg(feature = "regression")]
 pub(crate) const MAXIMUM_FAST_POINTER_ID: u64 = 0x100;
 #[cfg(not(feature = "regression"))]
@@ -981,7 +981,7 @@ pub(crate) const MAXIMUM_FAST_POINTER_ID: u64 = 0x4000000000000000;
 pub(crate) const POINTER_ID_START: u64 = 0x8000000000000000;
 pub(crate) const SYNTHETIC_ID_START: u64 = POINTER_ID_START + MAXIMUM_FAST_POINTER_ID;
 
-// ufbx.c:12225-12228 `ufbxi_push_synthetic_id`
+// ufbx.c:12233-12236 `ufbxi_push_synthetic_id`
 #[inline(always)]
 pub(crate) fn push_synthetic_id(uc: &Context) -> u64 {
     // C: `return ++uc->synthetic_id_counter;` — pre-increment yields the NEW value.
@@ -989,7 +989,7 @@ pub(crate) fn push_synthetic_id(uc: &Context) -> u64 {
     uc.synthetic_id_counter()
 }
 
-// ufbx.c:12230-12244 `ufbxi_synthetic_id_from_ptr_id`
+// ufbx.c:12238-12252 `ufbxi_synthetic_id_from_ptr_id`
 #[inline(never)]
 pub(crate) fn synthetic_id_from_ptr_id(uc: &Context, ptr: usize, id: u64) -> u64 {
     let ptr_id = PtrId { ptr, id };
@@ -1014,7 +1014,7 @@ pub(crate) fn synthetic_id_from_ptr_id(uc: &Context, ptr: usize, id: u64) -> u64
     unsafe { (*entry).fbx_id }
 }
 
-// ufbx.c:12246-12254 `ufbxi_synthetic_id_from_string`
+// ufbx.c:12254-12262 `ufbxi_synthetic_id_from_string`
 #[inline(always)]
 // Safe fn: `str_` is used address-only (the interned pointer itself becomes the
 // synthetic id, directly or via `synthetic_id_from_ptr_id`); no byte behind it
@@ -1036,7 +1036,7 @@ pub(crate) fn synthetic_id_from_string(uc: &Context, str_: *const u8) -> u64 {
     }
 }
 
-// ufbx.c:12256-12265 `ufbxi_validate_fbx_id`
+// ufbx.c:12264-12273 `ufbxi_validate_fbx_id`
 #[inline(always)]
 pub(crate) fn validate_fbx_id(uc: &Context, p_fbx_id: &mut u64) -> Result<(), Fail> {
     let mut fbx_id: u64 = *p_fbx_id;
@@ -1048,7 +1048,7 @@ pub(crate) fn validate_fbx_id(uc: &Context, p_fbx_id: &mut u64) -> Result<(), Fa
     Ok(())
 }
 
-// ufbx.c:12267-12301 `ufbxi_split_type_and_name`
+// ufbx.c:12275-12309 `ufbxi_split_type_and_name`
 // The input view anchors the pooled string's readable byte run while the two
 // output locals receive re-interned slices of it.
 #[inline(never)]
@@ -1100,7 +1100,7 @@ pub(crate) fn split_type_and_name<M: Mode>(
     Ok(())
 }
 
-// ufbx.c:12303-12319 `ufbxi_insert_fbx_id`
+// ufbx.c:12311-12327 `ufbxi_insert_fbx_id`
 #[inline(never)]
 pub(crate) fn insert_fbx_id(uc: &Context, fbx_id: u64, element_id: u32) -> Result<(), Fail> {
     let hash = hash64(fbx_id);
@@ -1128,7 +1128,7 @@ pub(crate) fn insert_fbx_id(uc: &Context, fbx_id: u64, element_id: u32) -> Resul
     Ok(())
 }
 
-// ufbx.c:12321-12325 `ufbxi_find_fbx_id`
+// ufbx.c:12329-12333 `ufbxi_find_fbx_id`
 #[inline(never)]
 pub(crate) fn find_fbx_id(uc: &Context, fbx_id: u64) -> *mut FbxIdEntry {
     let hash = hash64(fbx_id);
@@ -1136,13 +1136,13 @@ pub(crate) fn find_fbx_id(uc: &Context, fbx_id: u64) -> *mut FbxIdEntry {
     unsafe { uc.fbx_id_map_view().find(hash, &fbx_id) }
 }
 
-// ufbx.c:12327-12330 `ufbxi_fbx_id_exists`
+// ufbx.c:12335-12338 `ufbxi_fbx_id_exists`
 #[inline(always)]
 pub(crate) fn fbx_id_exists(uc: &Context, fbx_id: u64) -> bool {
     !find_fbx_id(uc, fbx_id).is_null()
 }
 
-// ufbx.c:12332-12346 `ufbxi_insert_fbx_attr`
+// ufbx.c:12340-12354 `ufbxi_insert_fbx_attr`
 #[inline(never)]
 pub(crate) fn insert_fbx_attr(uc: &Context, fbx_id: u64, attrib_fbx_id: u64) -> Result<(), Fail> {
     let hash = hash64(fbx_id);
@@ -1193,20 +1193,20 @@ pub(crate) unsafe fn ref_ptr<T>(p: *const Ref<T>) -> *mut T {
     unsafe { *(p as *const *mut T) }
 }
 
-// ufbx.c:12348-12378 `ufbxi_push_element_size`
+// ufbx.c:12356-12386 `ufbxi_push_element_size`
 ///
 /// # Safety
 /// - `info` addresses a live, initialized `ufbxi_element_info`.
 /// - `size` is the size of the element struct C's `type_name` names for
 ///   `type_`. The element allocation is sized from `size` ALONE
-///   (`aligned_size`, ufbx.c:12350) while the header records `type_`
-///   (ufbx.c:12362), and finalize later casts that allocation to the struct
+///   (`aligned_size`, ufbx.c:12358) while the header records `type_`
+///   (ufbx.c:12370), and finalize later casts that allocation to the struct
 ///   `type_` names and writes through it — a `size` smaller than that struct
 ///   turns those writes into out-of-bounds writes.
 /// - `info->name`, `info->props` and `info->dom_node` are stored into the
-///   element BY POINTER (ufbx.c:12365-12367) and are read for as long as the
+///   element BY POINTER (ufbx.c:12373-12375) and are read for as long as the
 ///   scene lives, `name.data` past `name.length` (`strcmp` in
-///   `ufbxi_cmp_name_element_less`, ufbx.c:18558, and every C-ABI reader of the
+///   `ufbxi_cmp_name_element_less`, ufbx.c:18638, and every C-ABI reader of the
 ///   public `ufbx_string`). So `name.data` must be NUL-terminated and, with
 ///   `props` and `dom_node`, must stay live and unmoved for the scene's
 ///   lifetime — pooled strings and uc-owned buffers.
@@ -1306,13 +1306,13 @@ pub(crate) unsafe fn push_element_size(
     elem
 }
 
-// ufbx.c:12380-12410 `ufbxi_push_synthetic_element_size`
+// ufbx.c:12388-12418 `ufbxi_push_synthetic_element_size`
 ///
 /// # Safety
 /// `name` stays a raw pointer: it is null or NUL-terminated, and the pointer
 /// ITSELF is stored in `elem->name.data`, whose bytes are read past
 /// `name.length` — at minimum the terminator, by `ufbxi_cmp_name_element_less`
-/// (`strcmp`, ufbx.c:18558) and by every C-ABI reader of the public
+/// (`strcmp`, ufbx.c:18638) and by every C-ABI reader of the public
 /// NUL-terminated `ufbx_string`. A `&[u8]` parameter would narrow the escaping
 /// pointer's provenance to the `strlen` run and could not carry the
 /// scene-long lifetime either: the bytes must stay live and unmoved for as
@@ -1413,7 +1413,7 @@ pub(crate) unsafe fn push_synthetic_element_size(
     elem
 }
 
-// ufbx.c:12412 `#define ufbxi_push_element(uc, info, type_name, type_enum)`
+// ufbx.c:12420 `#define ufbxi_push_element(uc, info, type_name, type_enum)`
 ///
 /// # Safety
 /// The two obligations `push_element_size` documents, with `size` fixed to
@@ -1436,7 +1436,7 @@ pub(crate) unsafe fn push_element<T>(
     )
 }
 
-// ufbx.c:12413 `#define ufbxi_push_synthetic_element(uc, p_fbx_id, node, name, type_name, type_enum)`
+// ufbx.c:12421 `#define ufbxi_push_synthetic_element(uc, p_fbx_id, node, name, type_name, type_enum)`
 ///
 /// # Safety
 /// `name` stays a raw pointer for the reason `push_synthetic_element_size`
@@ -1462,7 +1462,7 @@ pub(crate) unsafe fn push_synthetic_element<T>(
     } as *mut T)
 }
 
-// ufbx.c:12415-12423 `ufbxi_connect_oo`
+// ufbx.c:12423-12431 `ufbxi_connect_oo`
 #[inline(never)]
 pub(crate) fn connect_oo(uc: &Context, src: u64, dst: u64) -> Result<(), Fail> {
     let conn: *mut TmpConnection = uc.tmp_connections_view().push::<TmpConnection>(1);
@@ -1479,7 +1479,7 @@ pub(crate) fn connect_oo(uc: &Context, src: u64, dst: u64) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:12425-12434 `ufbxi_connect_op`
+// ufbx.c:12433-12442 `ufbxi_connect_op`
 #[inline(never)]
 pub(crate) unsafe fn connect_op(
     uc: &Context,
@@ -1500,7 +1500,7 @@ pub(crate) unsafe fn connect_op(
     Ok(())
 }
 
-// ufbx.c:12436-12445 `ufbxi_connect_pp`
+// ufbx.c:12444-12453 `ufbxi_connect_pp`
 #[inline(never)]
 pub(crate) unsafe fn connect_pp(
     uc: &Context,
@@ -1533,7 +1533,7 @@ fn synthetic_name_length(name: &'static [u8]) -> usize {
         .expect("synthetic property name must contain NUL")
 }
 
-// ufbx.c:12447-12459 `ufbxi_init_synthetic_int_prop`
+// ufbx.c:12455-12467 `ufbxi_init_synthetic_int_prop`
 #[inline(never)]
 pub(crate) fn init_synthetic_int_prop(
     dst: &mut Prop,
@@ -1560,7 +1560,7 @@ pub(crate) fn init_synthetic_int_prop(
     dst._internal_key = get_name_key(&name[..4]);
 }
 
-// ufbx.c:12461-12473 `ufbxi_init_synthetic_real_prop`
+// ufbx.c:12469-12481 `ufbxi_init_synthetic_real_prop`
 #[inline(never)]
 pub(crate) fn init_synthetic_real_prop(
     dst: &mut Prop,
@@ -1585,7 +1585,7 @@ pub(crate) fn init_synthetic_real_prop(
     dst._internal_key = get_name_key(&name[..4]);
 }
 
-// ufbx.c:12475-12487 `ufbxi_init_synthetic_vec3_prop`
+// ufbx.c:12483-12495 `ufbxi_init_synthetic_vec3_prop`
 #[inline(never)]
 pub(crate) fn init_synthetic_vec3_prop(
     dst: &PropView,
@@ -1618,7 +1618,7 @@ pub(crate) fn init_synthetic_vec3_prop(
     dst.set_internal_key(get_name_key(&name[..4]));
 }
 
-// ufbx.c:12489-12501 `ufbxi_set_own_prop_vec3_uniform`
+// ufbx.c:12497-12509 `ufbxi_set_own_prop_vec3_uniform`
 #[inline(never)]
 pub(crate) fn set_own_prop_vec3_uniform(props: &PropsView, name: &[u8], value: Real) {
     // C: `ufbx_props local_props = *props;` — struct memcpy; `Props` is not
@@ -1652,7 +1652,7 @@ pub(crate) fn set_own_prop_vec3_uniform(props: &PropsView, name: &[u8], value: R
     core::mem::forget(local_props);
 }
 
-// ufbx.c:12503-12506 `ufbxi_node_extra`
+// ufbx.c:12511-12514 `ufbxi_node_extra`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct NodeExtra {
@@ -1660,7 +1660,7 @@ pub(crate) struct NodeExtra {
     pub scale_helper_id: u32,
 }
 
-// ufbx.c:12508-12542 `ufbxi_setup_geometry_transform_helper`
+// ufbx.c:12516-12550 `ufbxi_setup_geometry_transform_helper`
 #[inline(never)]
 pub(crate) fn setup_geometry_transform_helper(
     uc: &Context,
@@ -1760,7 +1760,7 @@ pub(crate) fn setup_geometry_transform_helper(
     Ok(())
 }
 
-// ufbx.c:12544-12547 `ufbxi_scale_helper_prop`
+// ufbx.c:12552-12555 `ufbxi_scale_helper_prop`
 #[repr(C)]
 pub(crate) struct ScaleHelperProp {
     // C: `const char *name` — a borrow of the interned `ufbxi_*` static, which
@@ -1769,7 +1769,7 @@ pub(crate) struct ScaleHelperProp {
     pub default_value: Vec3,
 }
 
-// ufbx.c:12549-12554 `ufbxi_scale_helper_props`
+// ufbx.c:12557-12562 `ufbxi_scale_helper_props`
 static SCALE_HELPER_PROPS: [ScaleHelperProp; 4] = [
     ScaleHelperProp {
         name: &sp::GeometricRotation,
@@ -1805,7 +1805,7 @@ static SCALE_HELPER_PROPS: [ScaleHelperProp; 4] = [
     },
 ];
 
-// ufbx.c:12556-12595 `ufbxi_setup_scale_helper`
+// ufbx.c:12564-12603 `ufbxi_setup_scale_helper`
 #[inline(never)]
 pub(crate) fn setup_scale_helper(
     uc: &Context,
@@ -1921,7 +1921,7 @@ pub(crate) fn setup_scale_helper(
     Ok(())
 }
 
-// ufbx.c:12597-12623 `ufbxi_read_model`
+// ufbx.c:12605-12631 `ufbxi_read_model`
 #[inline(never)]
 pub(crate) fn read_model(
     uc: &Context,
@@ -1970,7 +1970,7 @@ pub(crate) fn read_model(
     Ok(())
 }
 
-// ufbx.c:12625-12631 `ufbxi_read_element`
+// ufbx.c:12633-12639 `ufbxi_read_element`
 ///
 /// # Safety
 /// `push_element_size`'s contract, passed straight through: `info` addresses a
@@ -1993,7 +1993,7 @@ pub(crate) unsafe fn read_element(
     Ok(())
 }
 
-// ufbx.c:12633-12649 `ufbxi_read_unknown`
+// ufbx.c:12641-12657 `ufbxi_read_unknown`
 // `node_name` is the interned run itself: its pointer is stored into
 // `unknown->super_type.data` (the pointer-identity carrier) and its length is
 // measured by `strlen`, exactly as C does.
@@ -2044,7 +2044,7 @@ pub(crate) unsafe fn read_unknown(
     Ok(())
 }
 
-// ufbx.c:12651-12654 `typedef struct { ufbx_vertex_vec3 elem; uint32_t index; } ufbxi_tangent_layer;`
+// ufbx.c:12659-12662 `typedef struct { ufbx_vertex_vec3 elem; uint32_t index; } ufbxi_tangent_layer;`
 #[repr(C)]
 pub(crate) struct TangentLayer {
     pub elem: VertexVec3,
@@ -2083,7 +2083,7 @@ impl View<TangentLayer> {
     }
 }
 
-// ufbx.c:12656 `static ufbx_real ufbxi_zero_element[8] = { 0 };`
+// ufbx.c:12664 `static ufbx_real ufbxi_zero_element[8] = { 0 };`
 // C-parity: the C datum is NOT `const` — its address is stored into
 // `attrib->values.data` (a non-const `ufbx_real *`), so the port needs an
 // interior-mutable static rather than a plain immutable one. Nothing ever
@@ -2094,13 +2094,13 @@ unsafe impl Sync for ZeroElement {}
 static ZERO_ELEMENT: ZeroElement = ZeroElement(core::cell::UnsafeCell::new([0.0; 8]));
 
 // Sentinel pointers used for zero/sequential index buffers
-// ufbx.c:12658-12660 `ufbxi_sentinel_index_zero` / `ufbxi_sentinel_index_consecutive`
+// ufbx.c:12666-12668 `ufbxi_sentinel_index_zero` / `ufbxi_sentinel_index_consecutive`
 // (compared by ADDRESS, never dereferenced through the attribute; the payload
 // values are debug tells).
 pub(crate) static SENTINEL_INDEX_ZERO: [u32; 1] = [100000000];
 pub(crate) static SENTINEL_INDEX_CONSECUTIVE: [u32; 1] = [123456789];
 
-// ufbx.c:12662-12686 `ufbxi_fix_index`
+// ufbx.c:12670-12694 `ufbxi_fix_index`
 #[inline(never)]
 pub(crate) fn fix_index(
     uc: &Context,
@@ -2171,7 +2171,7 @@ pub(crate) fn fix_index(
     Ok(())
 }
 
-// ufbx.c:12688-12724 `ufbxi_check_indices`
+// ufbx.c:12696-12732 `ufbxi_check_indices`
 /// # Safety
 /// `indices` must address `num_indices` initialized `u32`s and be writable when
 /// `owns_indices` is true. `dst.count()` must equal `num_indexers`. Any input
@@ -2244,13 +2244,13 @@ pub(crate) unsafe fn check_indices(
     Ok(())
 }
 
-// ufbx.c:12726-12729 `ufbx_static_assert(vertex_{real,vec2,vec3,vec4}_size, ...)`
+// ufbx.c:12734-12737 `ufbx_static_assert(vertex_{real,vec2,vec3,vec4}_size, ...)`
 const _: () = assert!(size_of::<VertexReal>() == size_of::<VertexAttrib>());
 const _: () = assert!(size_of::<VertexVec2>() == size_of::<VertexAttrib>());
 const _: () = assert!(size_of::<VertexVec3>() == size_of::<VertexAttrib>());
 const _: () = assert!(size_of::<VertexVec4>() == size_of::<VertexAttrib>());
 
-// ufbx.c:12731-12735 `ufbxi_warn_polygon_mapping`
+// ufbx.c:12739-12743 `ufbxi_warn_polygon_mapping`
 //
 // `data_name` and `mapping` stay raw: they feed the two `%s` conversions and
 // nothing else, so the printf scans each to its terminator and neither a
@@ -2322,7 +2322,7 @@ impl<M: Mode> View<VertexAttrib, M> {
     }
 }
 
-// ufbx.c:12737-12922 `ufbxi_read_vertex_element`
+// ufbx.c:12745-12930 `ufbxi_read_vertex_element`
 //
 // `data_name` / `index_name` / `w_name` are the interned name runs themselves:
 // their POINTERS are the identity keys `ufbxi_find_array` matches on, and
@@ -2704,7 +2704,7 @@ pub(crate) unsafe fn read_vertex_element(
     Ok(())
 }
 
-// ufbx.c:12924-12956 `ufbxi_read_truncated_array`
+// ufbx.c:12932-12964 `ufbxi_read_truncated_array`
 /// # Safety
 /// `fmt` must select array elements with the same size, alignment and value
 /// validity as `T`. The source array payload, or the result-buffer copy made
@@ -2796,7 +2796,87 @@ pub(crate) unsafe fn read_truncated_array<T>(
     Ok(())
 }
 
-// ufbx.c:12958-12963 `ufbxi_uv_set_less`
+// ufbx.c:12966-13001 `ufbxi_get_truncated_int_array`
+// C's `ufbx_uint32_list *dst` out-param is the returned value.
+/// Fetch an `'i'` array as `size` values, extending a short one. The result is
+/// empty with a null `data` when the array is missing; otherwise it addresses
+/// `size` initialized values in the parse buffer.
+///
+/// # Safety
+/// `name` must point at a NUL-terminated run (it feeds the warnings' `%s`). The
+/// result lives in `uc`'s temporary parse buffers: it must be read before they
+/// are next cleared.
+#[inline(never)]
+pub(crate) unsafe fn get_truncated_int_array(
+    uc: &Context,
+    node: &NodeView,
+    name: *const u8,
+    size: usize,
+) -> Result<List<u32>, Fail> {
+    let arr: Option<&View<ValueArray>> = find_array(node, name, b'i');
+    let Some(arr) = arr else {
+        ufbxi_check!(
+            uc,
+            ufbxi_warnf!(
+                uc,
+                WarningType::MissingGeometryData,
+                "Missing geometry data: %s",
+                // SAFETY: `name` is a NUL-terminated run (fn contract).
+                unsafe { crate::native::printf::PrintArg::c_str(name) },
+            )
+            .is_ok(),
+            "ufbxi_warnf_imp(&uc->warnings, UFBX_WARNING_MISSING_GEOMETRY_DATA, ~0u, \"Missing geometry data: %s\", name)"
+        );
+        // SAFETY: an empty list addresses no elements.
+        return Ok(unsafe { List::from_raw_parts(core::ptr::null_mut(), 0) });
+    };
+
+    let data: *mut u32 = arr.data() as *mut u32;
+    if arr.size() < size {
+        ufbxi_check!(
+            uc,
+            ufbxi_warnf!(
+                uc,
+                WarningType::TruncatedArray,
+                "Truncated array: %s",
+                // SAFETY: `name` is a NUL-terminated run (fn contract).
+                unsafe { crate::native::printf::PrintArg::c_str(name) }
+            )
+            .is_ok(),
+            "ufbxi_warnf_imp(&uc->warnings, UFBX_WARNING_TRUNCATED_ARRAY, ~0u, \"Truncated array: %s\", name)"
+        );
+
+        let new_data: *mut u32 = uc.tmp_parse_view().push::<u32>(size);
+        ufbxi_check!(uc, !new_data.is_null(), "dst->data");
+
+        // SAFETY: an `'i'` array holds `arr.size` 32-bit integers at `data`, and
+        // `new_data` is the fresh `size`-element run checked above, with
+        // `arr.size < size`; the two are distinct objects.
+        unsafe { core::ptr::copy_nonoverlapping(data, new_data, arr.size()) };
+        // Extend the array with the last element if possible
+        if arr.size() > 0 {
+            // SAFETY: the `arr.size > 0` leading slots were just copied, and
+            // `i < size` bounds every write inside the run.
+            unsafe {
+                let last: u32 = *new_data.add(arr.size() - 1);
+                for i in arr.size()..size {
+                    *new_data.add(i) = last;
+                }
+            }
+        } else {
+            // SAFETY: `new_data` is the fresh `size`-element run.
+            unsafe { core::ptr::write_bytes(new_data, 0, size) };
+        }
+        // SAFETY: all `size` elements were initialized above.
+        Ok(unsafe { List::from_raw_parts(new_data, size) })
+    } else {
+        // SAFETY: the array payload holds `arr.size >= size` initialized 32-bit
+        // integers.
+        Ok(unsafe { List::from_raw_parts(data, size) })
+    }
+}
+
+// ufbx.c:13003-13008 `ufbxi_uv_set_less`
 #[inline(never)]
 pub(crate) unsafe extern "C" fn uv_set_less(
     user: *mut c_void,
@@ -2811,7 +2891,7 @@ pub(crate) unsafe extern "C" fn uv_set_less(
     unsafe { (*a).index < (*b).index }
 }
 
-// ufbx.c:12965-12970 `ufbxi_color_set_less`
+// ufbx.c:13010-13015 `ufbxi_color_set_less`
 #[inline(never)]
 pub(crate) unsafe extern "C" fn color_set_less(
     user: *mut c_void,
@@ -2826,7 +2906,7 @@ pub(crate) unsafe extern "C" fn color_set_less(
     unsafe { (*a).index < (*b).index }
 }
 
-// ufbx.c:12972-12977 `ufbxi_sort_uv_sets`
+// ufbx.c:13017-13022 `ufbxi_sort_uv_sets`
 #[inline(never)]
 pub(crate) fn sort_uv_sets(uc: &Context, sets: Run<'_, UvSet>) -> Result<(), Fail> {
     ufbxi_check!(
@@ -2861,7 +2941,7 @@ pub(crate) fn sort_uv_sets(uc: &Context, sets: Run<'_, UvSet>) -> Result<(), Fai
     Ok(())
 }
 
-// ufbx.c:12979-12984 `ufbxi_sort_color_sets`
+// ufbx.c:13024-13029 `ufbxi_sort_color_sets`
 #[inline(never)]
 pub(crate) fn sort_color_sets(uc: &Context, sets: Run<'_, ColorSet>) -> Result<(), Fail> {
     ufbxi_check!(
@@ -2896,7 +2976,7 @@ pub(crate) fn sort_color_sets(uc: &Context, sets: Run<'_, ColorSet>) -> Result<(
     Ok(())
 }
 
-// ufbx.c:12986-12990 `ufbxi_blend_offset`
+// ufbx.c:13031-13035 `ufbxi_blend_offset`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct BlendOffset {
@@ -2905,7 +2985,7 @@ pub(crate) struct BlendOffset {
     pub normal_offset: Vec3,
 }
 
-// ufbx.c:12992-12997 `ufbxi_blend_offset_less`
+// ufbx.c:13037-13042 `ufbxi_blend_offset_less`
 #[inline(never)]
 pub(crate) unsafe extern "C" fn blend_offset_less(
     user: *mut c_void,
@@ -2921,7 +3001,7 @@ pub(crate) unsafe extern "C" fn blend_offset_less(
     unsafe { (*a).vertex < (*b).vertex }
 }
 
-// ufbx.c:12999-13004 `ufbxi_sort_blend_offsets`
+// ufbx.c:13044-13049 `ufbxi_sort_blend_offsets`
 #[inline(never)]
 pub(crate) fn sort_blend_offsets(uc: &Context, offsets: Run<'_, BlendOffset>) -> Result<(), Fail> {
     ufbxi_check!(
@@ -2956,7 +3036,7 @@ pub(crate) fn sort_blend_offsets(uc: &Context, offsets: Run<'_, BlendOffset>) ->
     Ok(())
 }
 
-// ufbx.c:13006-13071 `ufbxi_read_shape`
+// ufbx.c:13051-13116 `ufbxi_read_shape`
 #[inline(never)]
 pub(crate) fn read_shape(
     uc: &Context,
@@ -3165,7 +3245,7 @@ impl ElementInfoView {
     }
 }
 
-// ufbx.c:13073-13133 `ufbxi_read_synthetic_blend_shapes`
+// ufbx.c:13118-13178 `ufbxi_read_synthetic_blend_shapes`
 #[inline(never)]
 pub(crate) fn read_synthetic_blend_shapes(
     uc: &Context,
@@ -3320,7 +3400,7 @@ pub(crate) fn read_synthetic_blend_shapes(
     Ok(())
 }
 
-// ufbx.c:13135-13213 `ufbxi_process_indices`
+// ufbx.c:13180-13258 `ufbxi_process_indices`
 #[inline(never)]
 pub(crate) fn process_indices(uc: &Context, mesh: &View<Mesh>) -> Result<(), Fail> {
     // The mesh header describes the mutable polygon-index run installed by the
@@ -3473,7 +3553,7 @@ pub(crate) fn process_indices(uc: &Context, mesh: &View<Mesh>) -> Result<(), Fai
     Ok(())
 }
 
-// ufbx.c:13215-13236 `ufbxi_patch_mesh_reals`
+// ufbx.c:13260-13281 `ufbxi_patch_mesh_reals`
 #[inline(never)]
 pub(crate) fn patch_mesh_reals(mesh: &View<Mesh>) {
     mesh.vertex_position().set_value_reals(3);
@@ -3499,7 +3579,7 @@ pub(crate) fn patch_mesh_reals(mesh: &View<Mesh>) {
     }
 }
 
-// ufbx.c:13238-13240 `typedef struct { uint32_t id, index; } ufbxi_id_group;`
+// ufbx.c:13283-13285 `typedef struct { uint32_t id, index; } ufbxi_id_group;`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct IdGroup {
@@ -3507,7 +3587,7 @@ pub(crate) struct IdGroup {
     pub index: u32,
 }
 
-// ufbx.c:13242-13247 `ufbxi_less_int32`
+// ufbx.c:13287-13292 `ufbxi_less_int32`
 pub(crate) unsafe extern "C" fn less_int32(
     user: *mut c_void,
     va: *const c_void,
@@ -3524,20 +3604,20 @@ pub(crate) unsafe extern "C" fn less_int32(
     a < b
 }
 
-// ufbx.c:13249 `ufbx_static_assert(mesh_mat_point_faces, ...)`
+// ufbx.c:13294 `ufbx_static_assert(mesh_mat_point_faces, ...)`
 const _: () = assert!(
     core::mem::offset_of!(MeshPart, num_point_faces)
         - core::mem::offset_of!(MeshPart, num_empty_faces)
         == size_of::<usize>()
 );
-// ufbx.c:13250 `ufbx_static_assert(mesh_mat_line_faces, ...)`
+// ufbx.c:13295 `ufbx_static_assert(mesh_mat_line_faces, ...)`
 const _: () = assert!(
     core::mem::offset_of!(MeshPart, num_line_faces)
         - core::mem::offset_of!(MeshPart, num_empty_faces)
         == 2 * size_of::<usize>()
 );
 
-// ufbx.c:13251-13261 `ufbxi_mesh_part_add_face`
+// ufbx.c:13296-13306 `ufbxi_mesh_part_add_face`
 #[inline(always)]
 pub(crate) fn mesh_part_add_face(part: &View<MeshPart>, num_indices: u32) {
     part.set_num_faces(part.num_faces().wrapping_add(1));
@@ -3565,7 +3645,7 @@ pub(crate) fn mesh_part_add_face(part: &View<MeshPart>, num_indices: u32) {
 // C: `ufbxi_id_group seen_ids[1 << UFBXI_FACE_GROUP_HASH_BITS];`
 const SEEN_IDS_COUNT: usize = 1usize << FACE_GROUP_HASH_BITS;
 
-// ufbx.c:13263-13393 `ufbxi_assign_face_groups`
+// ufbx.c:13308-13438 `ufbxi_assign_face_groups`
 #[inline(never)]
 pub(crate) fn assign_face_groups(
     buf: &BufView,
@@ -3853,7 +3933,7 @@ pub(crate) fn assign_face_groups(
     Ok(())
 }
 
-// ufbx.c:13395-13428 `ufbxi_update_face_groups`
+// ufbx.c:13440-13473 `ufbxi_update_face_groups`
 #[inline(never)]
 pub(crate) fn update_face_groups(
     buf: &BufView,
@@ -3959,7 +4039,7 @@ fn subdivision_boundary_from_raw(raw: i32) -> SubdivisionBoundary {
     }
 }
 
-// ufbx.c:13430-13807 `ufbxi_read_mesh`
+// ufbx.c:13475-13887 `ufbxi_read_mesh`
 // C-parity: the C local is `ufbx_mesh *ufbxi_restrict mesh` — `restrict` has no
 // Rust analogue and collapses away.
 #[inline(never)]
@@ -4460,36 +4540,78 @@ pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -
                 if mesh.edge_smoothing().count != 0 {
                     continue;
                 }
-                // SAFETY: `b'b'` has the size, alignment and value validity of
-                // the explicit `T = bool`; its payload stays live with the
-                // loader, and the destination is the mesh's own list field.
-                unsafe {
-                    read_truncated_array::<bool>(
-                        uc,
-                        mesh.edge_smoothing_view(),
-                        n,
-                        sp::Smoothing.as_ptr(),
-                        b'b',
-                        mesh.num_edges(),
-                    )
+
+                // SAFETY: the interned name run is NUL-terminated.
+                let masks: List<u32> = unsafe {
+                    get_truncated_int_array(uc, n, sp::Smoothing.as_ptr(), mesh.num_edges())
                 }?;
+
+                if masks.count > 0 {
+                    // SAFETY: a non-empty `masks` addresses `count` initialized
+                    // values in `uc`'s parse buffer, untouched until after this
+                    // element has been read.
+                    let mask_run =
+                        unsafe { Run::<u32, Const>::from_const_raw_parts(masks.data, masks.count) };
+                    let smoothing_data: *mut bool = uc.result_view().push::<bool>(masks.count);
+                    ufbxi_check!(uc, !smoothing_data.is_null(), "smoothing.data");
+
+                    // SAFETY: the fresh non-null `masks.count`-element result
+                    // push above; the loop initializes every slot, and the run
+                    // stays live and unmoved with the scene.
+                    let smoothing = unsafe {
+                        let run = Run::<bool>::from_raw_parts(smoothing_data, masks.count);
+                        for i in 0..masks.count {
+                            run.write_at(i, mask_run.copy_at(i) != 0);
+                        }
+                        List::from_raw_parts(smoothing_data, masks.count)
+                    };
+
+                    mesh.edge_smoothing_view().set(smoothing);
+                }
             } else if mapping == sp::ByPolygon.as_ptr() {
-                if mesh.face_smoothing().count != 0 {
+                if mesh.face_smoothing_mask().count != 0 {
                     continue;
                 }
-                // SAFETY: `b'b'` has the size, alignment and value validity of
-                // the explicit `T = bool`; its payload stays live with the
-                // loader, and the destination is the mesh's own list field.
-                unsafe {
-                    read_truncated_array::<bool>(
-                        uc,
-                        mesh.face_smoothing_view(),
-                        n,
-                        sp::Smoothing.as_ptr(),
-                        b'b',
-                        mesh.num_faces(),
-                    )
+
+                // SAFETY: the interned name run is NUL-terminated.
+                let masks: List<u32> = unsafe {
+                    get_truncated_int_array(uc, n, sp::Smoothing.as_ptr(), mesh.num_faces())
                 }?;
+
+                if masks.count > 0 {
+                    // SAFETY: a non-empty `masks` addresses `count` initialized
+                    // values in `uc`'s parse buffer, untouched until after this
+                    // element has been read.
+                    let mask_run =
+                        unsafe { Run::<u32, Const>::from_const_raw_parts(masks.data, masks.count) };
+                    // SAFETY: `masks` is that same readable run, distinct from
+                    // the fresh result push it is copied into.
+                    let mask_data: *mut u32 = unsafe {
+                        uc.result_view()
+                            .push_copy_raw::<u32>(masks.count, masks.data)
+                    };
+                    ufbxi_check!(uc, !mask_data.is_null(), "mesh->face_smoothing_mask.data");
+                    // SAFETY: the checked `masks.count`-element initialized
+                    // result copy, which stays live and unmoved with the scene.
+                    mesh.face_smoothing_mask_view()
+                        .set(unsafe { List::from_raw_parts(mask_data, masks.count) });
+
+                    // Patch the old `face_smoothing` attribute for any non-zero smoothing masks
+                    let smoothing_data: *mut bool = uc.result_view().push::<bool>(masks.count);
+                    ufbxi_check!(uc, !smoothing_data.is_null(), "smoothing");
+
+                    // SAFETY: the fresh non-null `masks.count`-element result
+                    // push above; the loop initializes every slot, and the run
+                    // stays live and unmoved with the scene.
+                    let smoothing = unsafe {
+                        let run = Run::<bool>::from_raw_parts(smoothing_data, masks.count);
+                        for i in 0..masks.count {
+                            run.write_at(i, mask_run.copy_at(i) != 0);
+                        }
+                        List::from_raw_parts(smoothing_data, masks.count)
+                    };
+                    mesh.face_smoothing_view().set(smoothing);
+                }
             } else {
                 // SAFETY: `mapping` is either the empty static or a NUL-terminated
                 // interned parse-tree string written by the `'c'` fetch above.
@@ -4908,7 +5030,7 @@ pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -
     Ok(())
 }
 
-// ufbx.c:13809-13819 `ufbxi_read_nurbs_topology`
+// ufbx.c:13889-13899 `ufbxi_read_nurbs_topology`
 #[inline(never)]
 pub(crate) fn read_nurbs_topology(form: &[u8]) -> NurbsTopology {
     // C: `strcmp(form, "Open")` over the NUL-terminated `'C'` value — `c_strcmp`
@@ -4923,7 +5045,7 @@ pub(crate) fn read_nurbs_topology(form: &[u8]) -> NurbsTopology {
     NurbsTopology::Open
 }
 
-// ufbx.c:13821-13849 `ufbxi_read_nurbs_curve`
+// ufbx.c:13901-13929 `ufbxi_read_nurbs_curve`
 #[inline(never)]
 pub(crate) fn read_nurbs_curve(
     uc: &Context,
@@ -4998,7 +5120,7 @@ pub(crate) fn read_nurbs_curve(
     Ok(())
 }
 
-// ufbx.c:13851-13897 `ufbxi_read_nurbs_surface`
+// ufbx.c:13931-13977 `ufbxi_read_nurbs_surface`
 #[inline(never)]
 pub(crate) fn read_nurbs_surface(
     uc: &Context,
@@ -5117,7 +5239,7 @@ pub(crate) fn read_nurbs_surface(
     Ok(())
 }
 
-// ufbx.c:13899-13958 `ufbxi_read_line`
+// ufbx.c:13979-14038 `ufbxi_read_line`
 #[inline(never)]
 pub(crate) fn read_line(uc: &Context, node: &NodeView, info: &ElementInfoView) -> Result<(), Fail> {
     // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
@@ -5288,7 +5410,7 @@ impl MatrixView {
     }
 }
 
-// ufbx.c:13960-13966 `ufbxi_read_transform_matrix`
+// ufbx.c:14040-14046 `ufbxi_read_transform_matrix`
 #[inline(never)]
 pub(crate) fn read_transform_matrix(m: &MatrixView, data: &[Real; 16]) {
     m.set_m00(data[0]);
@@ -5305,7 +5427,7 @@ pub(crate) fn read_transform_matrix(m: &MatrixView, data: &[Real; 16]) {
     m.set_m23(data[14]);
 }
 
-// ufbx.c:13968-13980 `ufbxi_read_bone`
+// ufbx.c:14048-14060 `ufbxi_read_bone`
 #[inline(never)]
 pub(crate) fn read_bone(
     uc: &Context,
@@ -5334,7 +5456,7 @@ pub(crate) fn read_bone(
     Ok(())
 }
 
-// ufbx.c:13982-13993 `ufbxi_read_marker`
+// ufbx.c:14062-14073 `ufbxi_read_marker`
 #[inline(never)]
 pub(crate) fn read_marker(
     uc: &Context,
@@ -5361,7 +5483,7 @@ pub(crate) fn read_marker(
     Ok(())
 }
 
-// ufbx.c:13995-14025 `ufbxi_read_skin`
+// ufbx.c:14075-14105 `ufbxi_read_skin`
 #[inline(never)]
 pub(crate) fn read_skin(uc: &Context, node: &NodeView, info: &ElementInfoView) -> Result<(), Fail> {
     // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
@@ -5414,7 +5536,7 @@ pub(crate) fn read_skin(uc: &Context, node: &NodeView, info: &ElementInfoView) -
     Ok(())
 }
 
-// ufbx.c:14027-14055 `ufbxi_read_skin_cluster`
+// ufbx.c:14107-14135 `ufbxi_read_skin_cluster`
 #[inline(never)]
 pub(crate) fn read_skin_cluster(
     uc: &Context,
@@ -5484,7 +5606,7 @@ pub(crate) fn read_skin_cluster(
     Ok(())
 }
 
-// ufbx.c:14057-14089 `ufbxi_read_blend_channel`
+// ufbx.c:14137-14169 `ufbxi_read_blend_channel`
 #[inline(never)]
 pub(crate) fn read_blend_channel(
     uc: &Context,
@@ -5562,12 +5684,12 @@ pub(crate) fn read_blend_channel(
     Ok(())
 }
 
-// ufbx.c:14091-14107 `typedef enum { ... } ufbxi_key_flags;`
-// C-parity: `UFBXI_KEY_INTERPOLATION_LINEAR` (ufbx.c:14093) and
-// `UFBXI_KEY_TANGENT_AUTO` (ufbx.c:14095) are enumerators defined for
+// ufbx.c:14171-14187 `typedef enum { ... } ufbxi_key_flags;`
+// C-parity: `UFBXI_KEY_INTERPOLATION_LINEAR` (ufbx.c:14173) and
+// `UFBXI_KEY_TANGENT_AUTO` (ufbx.c:14175) are enumerators defined for
 // completeness with zero references in ufbx.c, and `UFBXI_KEY_VELOCITY_RIGHT` /
-// `UFBXI_KEY_VELOCITY_NEXT_LEFT` (ufbx.c:14105-14106) are referenced only from
-// the `#if 0` block at ufbx.c:14359-14375 (ported as the commented-out block
+// `UFBXI_KEY_VELOCITY_NEXT_LEFT` (ufbx.c:14185-14186) are referenced only from
+// the `#if 0` block at ufbx.c:14439-14455 (ported as the commented-out block
 // below). C does not warn on unreferenced enumerators.
 pub(crate) const KEY_INTERPOLATION_CONSTANT: u32 = 0x2;
 #[allow(dead_code)]
@@ -5589,7 +5711,7 @@ pub(crate) const KEY_VELOCITY_RIGHT: u32 = 0x10000000;
 #[allow(dead_code)]
 pub(crate) const KEY_VELOCITY_NEXT_LEFT: u32 = 0x20000000;
 
-// ufbx.c:14109-14170 `ufbxi_solve_auto_tangent`
+// ufbx.c:14189-14250 `ufbxi_solve_auto_tangent`
 #[inline(never)]
 pub(crate) fn solve_auto_tangent(
     uc: &Context,
@@ -5695,7 +5817,7 @@ pub(crate) fn solve_auto_tangent(
     slope as f32
 }
 
-// ufbx.c:14172-14193 `ufbxi_solve_auto_tangent_left`
+// ufbx.c:14252-14273 `ufbxi_solve_auto_tangent_left`
 pub(crate) fn solve_auto_tangent_left(
     uc: &Context,
     prev_time: f64,
@@ -5729,7 +5851,7 @@ pub(crate) fn solve_auto_tangent_left(
     slope as f32
 }
 
-// ufbx.c:14195-14216 `ufbxi_solve_auto_tangent_right`
+// ufbx.c:14275-14296 `ufbxi_solve_auto_tangent_right`
 pub(crate) fn solve_auto_tangent_right(
     uc: &Context,
     time: f64,
@@ -5763,7 +5885,7 @@ pub(crate) fn solve_auto_tangent_right(
     slope as f32
 }
 
-// ufbx.c:14218-14228 `ufbxi_solve_tcb`
+// ufbx.c:14298-14308 `ufbxi_solve_tcb`
 pub(crate) fn solve_tcb(
     p_slope_left: &mut f32,
     p_slope_right: &mut f32,
@@ -5811,7 +5933,7 @@ impl View<Extrapolation> {
     }
 }
 
-// ufbx.c:14230-14258 `ufbxi_read_extrapolation`
+// ufbx.c:14310-14338 `ufbxi_read_extrapolation`
 // `name` is the interned static run itself: `ufbxi_find_child` compares names by
 // pointer VALUE, so the run's own address is the identity and the bytes are never
 // dereferenced.
@@ -5857,7 +5979,7 @@ pub(crate) fn read_extrapolation(
     p_extrapolation.set_repeat_count(repeat_count);
 }
 
-// ufbx.c:14260-14535 `ufbxi_read_animation_curve`
+// ufbx.c:14340-14615 `ufbxi_read_animation_curve`
 #[inline(never)]
 pub(crate) fn read_animation_curve(
     uc: &Context,
@@ -5977,7 +6099,7 @@ pub(crate) fn read_animation_curve(
         unsafe { slice_from_ptr(attr_flags.data() as *const i32, attr_flags.size()) };
     // C-parity: `(float*)attrs->data` reinterprets the `'?'` (any-type) payload.
     // SAFETY: the array parser types a `KeyAttrDataFloat` array as `'i'` or `'f'`
-    // (ufbx.c:8180-8183), both four-byte elements laid out 8-aligned, so `size`
+    // (ufbx.c:8181-8184), both four-byte elements laid out 8-aligned, so `size`
     // `f32`s cover exactly the bytes of the payload run.
     let attrs_data: &[f32] = unsafe { slice_from_ptr(attrs.data() as *const f32, attrs.size()) };
     // SAFETY: as for `attr_flags` — the `'i'` payload is a run of `size` `int32_t`.
@@ -6350,7 +6472,7 @@ pub(crate) fn read_animation_curve(
     Ok(())
 }
 
-// ufbx.c:14537-14549 `ufbxi_read_material`
+// ufbx.c:14617-14629 `ufbxi_read_material`
 #[inline(never)]
 pub(crate) fn read_material(
     uc: &Context,
@@ -6380,7 +6502,7 @@ pub(crate) fn read_material(
     Ok(())
 }
 
-// ufbx.c:14551-14573 `ufbxi_read_texture`
+// ufbx.c:14631-14653 `ufbxi_read_texture`
 #[inline(never)]
 pub(crate) fn read_texture(
     uc: &Context,
@@ -6433,7 +6555,7 @@ pub(crate) fn read_texture(
     Ok(())
 }
 
-// ufbx.c:14575-14602 `ufbxi_read_layered_texture`
+// ufbx.c:14655-14682 `ufbxi_read_layered_texture`
 #[inline(never)]
 pub(crate) fn read_layered_texture(
     uc: &Context,
@@ -6485,7 +6607,7 @@ pub(crate) fn read_layered_texture(
     Ok(())
 }
 
-// ufbx.c:14604-14627 `ufbxi_read_video`
+// ufbx.c:14684-14707 `ufbxi_read_video`
 #[inline(never)]
 pub(crate) fn read_video(
     uc: &Context,
@@ -6538,7 +6660,7 @@ pub(crate) fn read_video(
     Ok(())
 }
 
-// ufbx.c:14629-14646 `ufbxi_read_anim_stack`
+// ufbx.c:14709-14726 `ufbxi_read_anim_stack`
 #[inline(never)]
 pub(crate) fn read_anim_stack(
     uc: &Context,
@@ -6584,7 +6706,7 @@ pub(crate) fn read_anim_stack(
     Ok(())
 }
 
-// ufbx.c:14648-14690 `ufbxi_read_pose`
+// ufbx.c:14728-14770 `ufbxi_read_pose`
 #[inline(never)]
 pub(crate) fn read_pose(
     uc: &Context,
@@ -6691,7 +6813,7 @@ pub(crate) fn read_pose(
     Ok(())
 }
 
-// ufbx.c:14692-14698 `ufbxi_sort_shader_prop_bindings`
+// ufbx.c:14772-14778 `ufbxi_sort_shader_prop_bindings`
 #[inline(never)]
 pub(crate) fn sort_shader_prop_bindings(
     uc: &Context,
@@ -6733,7 +6855,7 @@ pub(crate) fn sort_shader_prop_bindings(
     Ok(())
 }
 
-// ufbx.c:14701-14738 `ufbxi_read_binding_table`
+// ufbx.c:14781-14818 `ufbxi_read_binding_table`
 #[inline(never)]
 pub(crate) fn read_binding_table(
     uc: &Context,
@@ -6810,7 +6932,7 @@ pub(crate) fn read_binding_table(
     Ok(())
 }
 
-// ufbx.c:14740-14748 `ufbxi_read_selection_set`
+// ufbx.c:14820-14828 `ufbxi_read_selection_set`
 #[inline(never)]
 pub(crate) fn read_selection_set(
     uc: &Context,
@@ -6831,7 +6953,7 @@ pub(crate) fn read_selection_set(
     Ok(())
 }
 
-// ufbx.c:14750-14757 `ufbxi_find_uint32_list`
+// ufbx.c:14830-14837 `ufbxi_find_uint32_list`
 // `name` stays a raw `*const u8`: it is an interned pooled-string pointer
 // compared by IDENTITY inside `find_child` (never dereferenced), the same
 // convention `find_array`/`find_val1` carry as safe fns.
@@ -6857,7 +6979,7 @@ pub(crate) unsafe fn find_uint32_list(
     }
 }
 
-// ufbx.c:14759-14774 `ufbxi_read_selection_node`
+// ufbx.c:14839-14854 `ufbxi_read_selection_node`
 #[inline(never)]
 pub(crate) fn read_selection_node(
     uc: &Context,
@@ -6898,7 +7020,7 @@ pub(crate) fn read_selection_node(
     Ok(())
 }
 
-// ufbx.c:14776-14786 `ufbxi_read_character`
+// ufbx.c:14856-14866 `ufbxi_read_character`
 #[inline(never)]
 pub(crate) fn read_character(
     uc: &Context,
@@ -6920,7 +7042,7 @@ pub(crate) fn read_character(
     Ok(())
 }
 
-// ufbx.c:14788-14801 `ufbxi_read_audio_clip`
+// ufbx.c:14868-14881 `ufbxi_read_audio_clip`
 #[inline(never)]
 pub(crate) fn read_audio_clip(
     uc: &Context,
@@ -6952,7 +7074,7 @@ pub(crate) fn read_audio_clip(
     Ok(())
 }
 
-// ufbx.c:14803-14806 `typedef struct { ufbx_constraint_type type; const char *name; } ufbxi_constraint_type;`
+// ufbx.c:14883-14886 `typedef struct { ufbx_constraint_type type; const char *name; } ufbxi_constraint_type;`
 // Named `ConstraintTypeEntry` rather than the mechanical `ConstraintType`
 // because the public `ufbx_constraint_type` already owns that Rust name in
 // `generated.rs`.
@@ -6965,7 +7087,7 @@ pub(crate) struct ConstraintTypeEntry {
 // string literals, so sharing is sound (same rationale as `ScaleHelperProp`).
 unsafe impl Sync for ConstraintTypeEntry {}
 
-// ufbx.c:14808-14815 `ufbxi_constraint_types`
+// ufbx.c:14888-14895 `ufbxi_constraint_types`
 static CONSTRAINT_TYPES: [ConstraintTypeEntry; 6] = [
     ConstraintTypeEntry {
         type_: ConstraintType::Aim,
@@ -6993,7 +7115,7 @@ static CONSTRAINT_TYPES: [ConstraintTypeEntry; 6] = [
     },
 ];
 
-// ufbx.c:14817-14838 `ufbxi_read_constraint`
+// ufbx.c:14897-14918 `ufbxi_read_constraint`
 #[inline(never)]
 pub(crate) fn read_constraint(
     uc: &Context,
@@ -7045,7 +7167,7 @@ pub(crate) fn read_constraint(
     Ok(())
 }
 
-// ufbx.c:14840-14942 `ufbxi_read_synthetic_attribute`
+// ufbx.c:14920-15022 `ufbxi_read_synthetic_attribute`
 //
 // # Safety
 // `sub_type` and `super_type` must each be NUL-terminated within their own run:
@@ -7341,14 +7463,14 @@ pub(crate) unsafe fn read_synthetic_attribute(
     Ok(())
 }
 
-// ufbx.c:14944-14948 `ufbxi_read_global_settings`
+// ufbx.c:15024-15028 `ufbxi_read_global_settings`
 #[inline(never)]
 pub(crate) fn read_global_settings(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     read_properties(uc, node, uc.scene_view().settings_view().props_view())?;
     Ok(())
 }
 
-// ufbx.c:14950-15102 `ufbxi_read_object`
+// ufbx.c:15030-15182 `ufbxi_read_object`
 #[inline(never)]
 pub(crate) fn read_object(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     // SAFETY: `ElementInfo` is a plain C aggregate of scalars, pointers and
@@ -7749,7 +7871,7 @@ pub(crate) fn read_object(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:15104-15124 `ufbxi_read_objects`
+// ufbx.c:15184-15204 `ufbxi_read_objects`
 #[inline(never)]
 pub(crate) fn read_objects(uc: &Context) -> Result<(), Fail> {
     loop {
@@ -7776,7 +7898,7 @@ pub(crate) fn read_objects(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:15126-15130 `typedef struct { ufbxi_node **nodes; size_t num_nodes; uint32_t task_index; } ufbxi_object_batch;`
+// ufbx.c:15206-15210 `typedef struct { ufbxi_node **nodes; size_t num_nodes; uint32_t task_index; } ufbxi_object_batch;`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct ObjectBatch {
@@ -7785,7 +7907,7 @@ pub(crate) struct ObjectBatch {
     pub task_index: u32,
 }
 
-// ufbx.c:15132-15237 `ufbxi_read_objects_threaded`
+// ufbx.c:15212-15317 `ufbxi_read_objects_threaded`
 //
 // Stays `unsafe fn`: it drives the thread pool. `ufbxi_thread_pool` is read and
 // written by pool threads while this loop runs, so it is reached ONLY through
@@ -8000,7 +8122,7 @@ pub(crate) unsafe fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:15239-15313 `ufbxi_read_connections`
+// ufbx.c:15319-15393 `ufbxi_read_connections`
 #[inline(never)]
 pub(crate) fn read_connections(uc: &Context) -> Result<(), Fail> {
     // Read the connections to the list first
@@ -8173,10 +8295,10 @@ pub(crate) fn read_connections(uc: &Context) -> Result<(), Fail> {
 }
 
 // -- Pre-7000 "Take" based animation
-// ufbx.c:15315 banner. The `// -- Reading the parsed data` section above ENDS
-// at ufbx.c:15313 (`ufbxi_read_connections`).
+// ufbx.c:15395 banner. The `// -- Reading the parsed data` section above ENDS
+// at ufbx.c:15393 (`ufbxi_read_connections`).
 
-// ufbx.c:15317-15324 `ufbxi_double_to_char`
+// ufbx.c:15397-15404 `ufbxi_double_to_char`
 #[inline(always)]
 pub(crate) fn double_to_char(value: f64) -> u8 {
     if value >= 0.0 && value <= 127.0 {
@@ -8191,7 +8313,7 @@ pub(crate) fn double_to_char(value: f64) -> u8 {
     }
 }
 
-// ufbx.c:15326-15586 `ufbxi_read_take_anim_channel`
+// ufbx.c:15406-15666 `ufbxi_read_take_anim_channel`
 ///
 /// # Safety
 /// `name` stays a raw pointer for the reason `push_synthetic_element`
@@ -8559,9 +8681,9 @@ pub(crate) unsafe fn read_take_anim_channel(
 
 // Recursion limited as it is further called only for `name="T"/"R"/"S"` and
 // cannot enter the `name=="Transform"` branch.
-// ufbx.c:15590-15667 `ufbxi_read_take_prop_channel`
+// ufbx.c:15670-15747 `ufbxi_read_take_prop_channel`
 // `ufbxi_recursive_function(int, ufbxi_read_take_prop_channel, ..., 2, ...)`
-// (ufbx.c:15591-15592): under regression a thread-local depth guard wraps the
+// (ufbx.c:15671-15672): under regression a thread-local depth guard wraps the
 // recursive body; otherwise the macro is empty and the wrapper is a plain call.
 #[inline(never)]
 pub(crate) unsafe fn read_take_prop_channel(
@@ -8595,7 +8717,7 @@ pub(crate) unsafe fn read_take_prop_channel(
     }
 }
 
-// ufbx.c:15593-15667 `ufbxi_read_take_prop_channel_rec` (the
+// ufbx.c:15673-15747 `ufbxi_read_take_prop_channel_rec` (the
 // `ufbxi_recursive_function` body; see the wrapper above)
 #[inline(never)]
 unsafe fn read_take_prop_channel_rec(
@@ -8707,7 +8829,7 @@ unsafe fn read_take_prop_channel_rec(
         }
 
         let mut value_fbx_id: u64 = 0;
-        // Upstream does NOT `ufbxi_check(value)` here (ufbx.c:15653); the
+        // Upstream does NOT `ufbxi_check(value)` here (ufbx.c:15733); the
         // deliberate null check after this call is documented below.
         // SAFETY: `&raw mut value_fbx_id` is a live local `uint64_t` slot and
         // `name.data` is the caller's NUL-terminated interned name; `AnimValue` is
@@ -8721,7 +8843,7 @@ unsafe fn read_take_prop_channel_rec(
                 ElementType::AnimValue,
             )
         };
-        // PORT DIVERGENCE (ufbx.c:15655): C omits this check, so a null `value`
+        // PORT DIVERGENCE (ufbx.c:15735): C omits this check, so a null `value`
         // from an allocation failure (a failed `push_synthetic_element` does not
         // force the `connect_oo` below to fail) reaches the projection in the
         // loop and is dereferenced. Guard it here, matching every other
@@ -8763,7 +8885,7 @@ unsafe fn read_take_prop_channel_rec(
     Ok(())
 }
 
-// ufbx.c:15669-15689 `ufbxi_read_take_object`
+// ufbx.c:15749-15769 `ufbxi_read_take_object`
 #[inline(never)]
 pub(crate) fn read_take_object(
     uc: &Context,
@@ -8805,7 +8927,7 @@ pub(crate) fn read_take_object(
     Ok(())
 }
 
-// ufbx.c:15691-15752 `ufbxi_read_take`
+// ufbx.c:15771-15832 `ufbxi_read_take`
 #[inline(never)]
 pub(crate) fn read_take(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     // SAFETY: `ufbx_prop` is a plain C aggregate of strings, scalars and enum
@@ -8951,7 +9073,7 @@ pub(crate) fn read_take(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:15754-15767 `ufbxi_read_takes`
+// ufbx.c:15834-15847 `ufbxi_read_takes`
 #[inline(never)]
 pub(crate) fn read_takes(uc: &Context) -> Result<(), Fail> {
     // C: `ufbxi_node *node;` — the `None` `tmp_buf` selects uc's own temp buffer,
@@ -8966,7 +9088,7 @@ pub(crate) fn read_takes(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:15769-15819 `ufbxi_read_legacy_settings`
+// ufbx.c:15849-15899 `ufbxi_read_legacy_settings`
 #[inline(never)]
 pub(crate) fn read_legacy_settings(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     if uc.read_legacy_settings() {
@@ -9062,7 +9184,7 @@ pub(crate) fn read_legacy_settings(uc: &Context, node: &NodeView) -> Result<(), 
     Ok(())
 }
 
-// ufbx.c:15821-15828 `ufbxi_unscaled_transform_to_matrix`
+// ufbx.c:15901-15908 `ufbxi_unscaled_transform_to_matrix`
 #[inline(never)]
 pub(crate) fn unscaled_transform_to_matrix<M: Mode>(t: &View<Transform, M>) -> Matrix {
     // C: `ufbx_transform transform = *t;` — the three leaves copied off the view.
@@ -9077,7 +9199,7 @@ pub(crate) fn unscaled_transform_to_matrix<M: Mode>(t: &View<Transform, M>) -> M
     transform_to_matrix(View::<Transform, Const>::from_ref(&transform))
 }
 
-// ufbx.c:15830-15840 `ufbxi_setup_root_node`
+// ufbx.c:15910-15920 `ufbxi_setup_root_node`
 #[inline(never)]
 pub(crate) fn setup_root_node(uc: &Context, root: &View<UfbxNode, Mut>) {
     if uc.opts_view().use_root_transform() {
@@ -9094,13 +9216,13 @@ pub(crate) fn setup_root_node(uc: &Context, root: &View<UfbxNode, Mut>) {
     root.set_is_root(true);
 }
 
-// ufbx.c:15842-15845 `ufbxi_supports_version`
+// ufbx.c:15922-15925 `ufbxi_supports_version`
 #[inline(always)]
 pub(crate) fn supports_version(version: u32) -> bool {
     version >= 3000 && version <= 7700
 }
 
-// ufbx.c:15847-15939 `ufbxi_read_root`
+// ufbx.c:15927-16019 `ufbxi_read_root`
 #[inline(never)]
 pub(crate) fn read_root(uc: &Context) -> Result<(), Fail> {
     // FBXHeaderExtension: Some metadata (optional)
@@ -9265,7 +9387,7 @@ pub(crate) fn read_root(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:15941-15946 `typedef struct { const char *prop_name; ufbx_prop_type prop_type; const char *node_name; const char *node_fmt; } ufbxi_legacy_prop;`
+// ufbx.c:16021-16026 `typedef struct { const char *prop_name; ufbx_prop_type prop_type; const char *node_name; const char *node_fmt; } ufbxi_legacy_prop;`
 #[repr(C)]
 pub(crate) struct LegacyProp {
     prop_name: *const u8,
@@ -9300,7 +9422,7 @@ impl LegacyProp {
 // C: `ufbxi_arraycount(ufbxi_legacy_light_props)`
 const LEGACY_LIGHT_PROPS_COUNT: usize = 7;
 
-// ufbx.c:15949-15957 `ufbxi_legacy_light_props`
+// ufbx.c:16029-16037 `ufbxi_legacy_light_props`
 // Must be alphabetically sorted!
 static LEGACY_LIGHT_PROPS: [LegacyProp; LEGACY_LIGHT_PROPS_COUNT] = [
     LegacyProp {
@@ -9350,7 +9472,7 @@ static LEGACY_LIGHT_PROPS: [LegacyProp; LEGACY_LIGHT_PROPS_COUNT] = [
 // C: `ufbxi_arraycount(ufbxi_legacy_camera_props)`
 const LEGACY_CAMERA_PROPS_COUNT: usize = 11;
 
-// ufbx.c:15960-15972 `ufbxi_legacy_camera_props`
+// ufbx.c:16040-16052 `ufbxi_legacy_camera_props`
 // Must be alphabetically sorted!
 static LEGACY_CAMERA_PROPS: [LegacyProp; LEGACY_CAMERA_PROPS_COUNT] = [
     LegacyProp {
@@ -9424,7 +9546,7 @@ static LEGACY_CAMERA_PROPS: [LegacyProp; LEGACY_CAMERA_PROPS_COUNT] = [
 // C: `ufbxi_arraycount(ufbxi_legacy_bone_props)`
 const LEGACY_BONE_PROPS_COUNT: usize = 1;
 
-// ufbx.c:15975-15977 `ufbxi_legacy_bone_props`
+// ufbx.c:16055-16057 `ufbxi_legacy_bone_props`
 // Must be alphabetically sorted!
 static LEGACY_BONE_PROPS: [LegacyProp; LEGACY_BONE_PROPS_COUNT] = [LegacyProp {
     prop_name: sp::Size.as_ptr(),
@@ -9436,7 +9558,7 @@ static LEGACY_BONE_PROPS: [LegacyProp; LEGACY_BONE_PROPS_COUNT] = [LegacyProp {
 // C: `ufbxi_arraycount(ufbxi_legacy_material_props)`
 const LEGACY_MATERIAL_PROPS_COUNT: usize = 6;
 
-// ufbx.c:15980-15987 `ufbxi_legacy_material_props`
+// ufbx.c:16060-16067 `ufbxi_legacy_material_props`
 // Must be alphabetically sorted!
 static LEGACY_MATERIAL_PROPS: [LegacyProp; LEGACY_MATERIAL_PROPS_COUNT] = [
     LegacyProp {
@@ -9477,7 +9599,7 @@ static LEGACY_MATERIAL_PROPS: [LegacyProp; LEGACY_MATERIAL_PROPS_COUNT] = [
     },
 ];
 
-// ufbx.c:15989-16049 `ufbxi_read_legacy_prop`
+// ufbx.c:16069-16129 `ufbxi_read_legacy_prop`
 // C returns `int` 0/1 without ever touching `uc->error` (callers do
 // `if (!ufbxi_read_legacy_prop(...)) continue;`), so this is a predicate, not
 // a `Result` — same shape as `ufbxi_get_val_at`.
@@ -9583,7 +9705,7 @@ pub(crate) fn read_legacy_prop(node: &NodeView, prop: &PropView, legacy_prop: &L
     true
 }
 
-// ufbx.c:16051-16071 `ufbxi_read_legacy_props`
+// ufbx.c:16131-16151 `ufbxi_read_legacy_props`
 #[inline(never)]
 #[must_use]
 pub(crate) fn read_legacy_props(
@@ -9616,7 +9738,7 @@ pub(crate) fn read_legacy_props(
     num_props
 }
 
-// ufbx.c:16073-16089 `ufbxi_read_legacy_material`
+// ufbx.c:16153-16169 `ufbxi_read_legacy_material`
 ///
 /// # Safety
 /// `name` stays a raw pointer for the reason `push_synthetic_element`
@@ -9669,7 +9791,7 @@ pub(crate) unsafe fn read_legacy_material(
     Ok(())
 }
 
-// ufbx.c:16091-16120 `ufbxi_read_legacy_link`
+// ufbx.c:16171-16200 `ufbxi_read_legacy_link`
 ///
 /// # Safety
 /// `name` stays a raw pointer for the reason `push_synthetic_element`
@@ -9753,7 +9875,7 @@ pub(crate) unsafe fn read_legacy_link(
     Ok(())
 }
 
-// ufbx.c:16122-16135 `ufbxi_read_legacy_light`
+// ufbx.c:16202-16215 `ufbxi_read_legacy_light`
 #[inline(never)]
 pub(crate) fn read_legacy_light(
     uc: &Context,
@@ -9788,7 +9910,7 @@ pub(crate) fn read_legacy_light(
     Ok(())
 }
 
-// ufbx.c:16137-16150 `ufbxi_read_legacy_camera`
+// ufbx.c:16217-16230 `ufbxi_read_legacy_camera`
 #[inline(never)]
 pub(crate) fn read_legacy_camera(
     uc: &Context,
@@ -9823,7 +9945,7 @@ pub(crate) fn read_legacy_camera(
     Ok(())
 }
 
-// ufbx.c:16152-16170 `ufbxi_read_legacy_limb_node`
+// ufbx.c:16232-16250 `ufbxi_read_legacy_limb_node`
 #[inline(never)]
 pub(crate) fn read_legacy_limb_node(
     uc: &Context,
@@ -9863,7 +9985,7 @@ pub(crate) fn read_legacy_limb_node(
     Ok(())
 }
 
-// ufbx.c:16172-16330 `ufbxi_read_legacy_mesh`
+// ufbx.c:16252-16410 `ufbxi_read_legacy_mesh`
 #[inline(never)]
 pub(crate) fn read_legacy_mesh(
     uc: &Context,
@@ -10237,7 +10359,7 @@ pub(crate) fn read_legacy_mesh(
     Ok(())
 }
 
-// ufbx.c:16332-16347 `ufbxi_read_legacy_media`
+// ufbx.c:16412-16427 `ufbxi_read_legacy_media`
 #[inline(never)]
 pub(crate) fn read_legacy_media(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     let videos = find_child(node, sp::Video.as_ptr());
@@ -10273,7 +10395,7 @@ pub(crate) fn read_legacy_media(uc: &Context, node: &NodeView) -> Result<(), Fai
     Ok(())
 }
 
-// ufbx.c:16349-16420 `ufbxi_read_legacy_model`
+// ufbx.c:16429-16500 `ufbxi_read_legacy_model`
 #[inline(never)]
 pub(crate) fn read_legacy_model(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     // C: `ufbx_string type_and_name, type, name;` — all three are written
@@ -10420,7 +10542,7 @@ pub(crate) fn read_legacy_model(uc: &Context, node: &NodeView) -> Result<(), Fai
     Ok(())
 }
 
-// ufbx.c:16423-16482 `ufbxi_read_legacy_root`
+// ufbx.c:16503-16562 `ufbxi_read_legacy_root`
 #[inline(never)]
 pub(crate) fn read_legacy_root(uc: &Context) -> Result<(), Fail> {
     init_node_prop_names(uc)?;
@@ -10536,7 +10658,7 @@ pub(crate) fn read_legacy_root(uc: &Context) -> Result<(), Fail> {
 
 // Filename manipulation
 
-// ufbx.c:16486-16497 `ufbxi_trim_delimiters`
+// ufbx.c:16566-16577 `ufbxi_trim_delimiters`
 #[inline(never)]
 #[must_use]
 pub(crate) fn trim_delimiters(uc: &Context, data: &[u8]) -> usize {
@@ -10556,7 +10678,7 @@ pub(crate) fn trim_delimiters(uc: &Context, data: &[u8]) -> usize {
     length
 }
 
-// ufbx.c:16499-16528 `ufbxi_init_file_paths`
+// ufbx.c:16579-16608 `ufbxi_init_file_paths`
 #[inline(never)]
 pub(crate) fn init_file_paths(uc: &Context) -> Result<(), Fail> {
     let filename = uc.opts_view().filename_view();
@@ -10640,7 +10762,7 @@ pub(crate) fn init_file_paths(uc: &Context) -> Result<(), Fail> {
     Ok(())
 }
 
-// ufbx.c:16530-16533 `ufbxi_strblob` — untagged overlay discriminated by the
+// ufbx.c:16610-16613 `ufbxi_strblob` — untagged overlay discriminated by the
 // sibling `raw` argument threaded through every accessor (PORTING.md "Unions").
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -10678,18 +10800,18 @@ impl<M: Mode> View<Blob, M> {
     }
 }
 
-// ufbx.c:16546-16554 `ufbxi_strblob_data` + `ufbxi_strblob_length` as one run:
+// ufbx.c:16626-16634 `ufbxi_strblob_data` + `ufbxi_strblob_length` as one run:
 // the `raw`-selected member's bytes, borrowed for the view's own lifetime.
 #[inline(always)]
 pub(crate) fn strblob_bytes<M: Mode>(strblob: &View<Strblob, M>, raw: bool) -> &[u8] {
     // SAFETY: per the mint's per-leaf discipline the `raw`-selected member is
     // a valid `ufbx_string` / `ufbx_blob`: `data` addresses `length` / `size`
     // readable bytes that stay live and unwritten while this view borrow lasts
-    // (interned pool strings are never moved or rewritten; ufbx.c:4904).
+    // (interned pool strings are never moved or rewritten; ufbx.c:4905).
     unsafe { slice_from_ptr(strblob_data(strblob, raw), strblob_length(strblob, raw)) }
 }
 
-// ufbx.c:16535-16544 `ufbxi_strblob_set` string member
+// ufbx.c:16615-16624 `ufbxi_strblob_set` string member
 #[inline(never)]
 pub(crate) fn strblob_set_string(dst: &View<Strblob>, value: String) {
     // C canonicalizes an empty string to `ufbxi_empty_char`, regardless of the
@@ -10704,7 +10826,7 @@ pub(crate) fn strblob_set_string(dst: &View<Strblob>, value: String) {
     str_.set(value);
 }
 
-// ufbx.c:16535-16544 `ufbxi_strblob_set` blob member
+// ufbx.c:16615-16624 `ufbxi_strblob_set` blob member
 #[inline(never)]
 pub(crate) fn strblob_set_blob(dst: &View<Strblob>, value: Blob) {
     // The projected member covers the whole layout-identical union descriptor.
@@ -10712,7 +10834,7 @@ pub(crate) fn strblob_set_blob(dst: &View<Strblob>, value: Blob) {
     blob.set(value);
 }
 
-// ufbx.c:16546-16549 `ufbxi_strblob_data`
+// ufbx.c:16626-16629 `ufbxi_strblob_data`
 #[inline(always)]
 pub(crate) fn strblob_data<M: Mode>(strblob: &View<Strblob, M>, raw: bool) -> *const u8 {
     // `raw` selects the same member used by the typed `strblob_set_*` calls.
@@ -10723,7 +10845,7 @@ pub(crate) fn strblob_data<M: Mode>(strblob: &View<Strblob, M>, raw: bool) -> *c
     }
 }
 
-// ufbx.c:16551-16554 `ufbxi_strblob_length`
+// ufbx.c:16631-16634 `ufbxi_strblob_length`
 #[inline(always)]
 pub(crate) fn strblob_length<M: Mode>(strblob: &View<Strblob, M>, raw: bool) -> usize {
     // `raw` selects the same member used by the typed `strblob_set_*` calls.
@@ -10734,7 +10856,7 @@ pub(crate) fn strblob_length<M: Mode>(strblob: &View<Strblob, M>, raw: bool) -> 
     }
 }
 
-// ufbx.c:16556-16564 `ufbxi_is_absolute_path`
+// ufbx.c:16636-16644 `ufbxi_is_absolute_path`
 #[inline(never)]
 #[must_use]
 pub(crate) fn is_absolute_path(path: &[u8]) -> bool {
@@ -10746,7 +10868,7 @@ pub(crate) fn is_absolute_path(path: &[u8]) -> bool {
     false
 }
 
-// ufbx.c:16566-16649 `ufbxi_resolve_relative_filename`
+// ufbx.c:16646-16729 `ufbxi_resolve_relative_filename`
 #[inline(never)]
 pub(crate) fn resolve_relative_filename<M: Mode>(
     uc: &Context,
@@ -10922,7 +11044,7 @@ pub(crate) fn resolve_relative_filename<M: Mode>(
 
 // Open file utility
 
-// ufbx.c:16653-16668 `ufbxi_open_file`
+// ufbx.c:16733-16748 `ufbxi_open_file`
 ///
 /// # Safety
 /// `cb` must be null or point at a live `ufbx_open_file_cb`, `stream` at a live
@@ -10981,7 +11103,7 @@ pub(crate) unsafe fn open_file<M: Mode>(
     unsafe { ((*cb).fn_.unwrap())((*cb).user, stream, path, path_len, info) }
 }
 
-// ufbx.c:16670-16673 `#define ufbxi_patch_zero(dst, src)`
+// ufbx.c:16750-16753 `#define ufbxi_patch_zero(dst, src)`
 macro_rules! ufbxi_patch_zero {
     ($dst:expr, $src:expr) => {{
         let src = $src;
@@ -10990,7 +11112,7 @@ macro_rules! ufbxi_patch_zero {
     }};
 }
 
-// ufbx.c:16675-16688 `ufbxi_update_vertex_first_index`
+// ufbx.c:16755-16768 `ufbxi_update_vertex_first_index`
 pub(crate) fn update_vertex_first_index(mesh: &View<Mesh>) {
     // C: `ufbxi_for_list(uint32_t, p_vx_ix, mesh->vertex_first_index)`
     let vertex_first_index = Run::from_list(mesh.vertex_first_index_view());
@@ -11013,7 +11135,7 @@ pub(crate) fn update_vertex_first_index(mesh: &View<Mesh>) {
     }
 }
 
-// ufbx.c:16690-16764 `ufbxi_finalize_mesh`
+// ufbx.c:16770-16844 `ufbxi_finalize_mesh`
 #[inline(never)]
 pub(crate) fn finalize_mesh(
     buf: &BufView,

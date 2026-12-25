@@ -1,7 +1,7 @@
-//! Port of the `// -- Subdivision` banner section (ufbx.c:28829-30090).
+//! Port of the `// -- Subdivision` banner section (ufbx.c:28919-30191).
 //!
 //! The whole section is gated on `UFBXI_FEATURE_SUBDIVISION`
-//! (`#[cfg(feature = "subdivision")]`); the `#else` arm at ufbx.c:30077-30089
+//! (`#[cfg(feature = "subdivision")]`); the `#else` arm at ufbx.c:30178-30190
 //! keeps `ufbxi_subdivide_mesh` present and reporting
 //! `UFBX_ERROR_FEATURE_DISABLED`, ported here as well so the module's contract
 //! is complete in both feature configurations.
@@ -59,7 +59,7 @@ use core::mem::{size_of, MaybeUninit};
 
 // -- Subdivision
 
-// ufbx.c:28833-28836 `ufbxi_subdivide_input`
+// ufbx.c:28923-28926 `ufbxi_subdivide_input`
 #[cfg(feature = "subdivision")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -89,7 +89,7 @@ impl View<SubdivideInput> {
     }
 }
 
-// ufbx.c:28838 `typedef int ufbxi_subdivide_sum_fn(void *user, void *output,
+// ufbx.c:28928 `typedef int ufbxi_subdivide_sum_fn(void *user, void *output,
 // const ufbxi_subdivide_input *inputs, size_t num_inputs);`
 // C passes function designators (`&ufbxi_subdivide_sum_vec3`) — fn pointers,
 // never closures (PORTING.md "Callbacks"). The `int` return is the C check
@@ -103,7 +103,7 @@ pub(crate) type SubdivideSumFn = unsafe extern "C" fn(
     num_inputs: usize,
 ) -> i32;
 
-// ufbx.c:28840-28854 `ufbxi_subdivide_layer_input`
+// ufbx.c:28930-28944 `ufbxi_subdivide_layer_input`
 // C: `sum_fn` is a possibly-NULL function pointer (`ufbxi_real_sum_fns[0]`),
 // hence `Option<...>` — the niche makes the layout identical.
 #[cfg(feature = "subdivision")]
@@ -169,7 +169,7 @@ impl<M: Mode> View<SubdivideLayerInput, M> {
     }
 }
 
-// ufbx.c:28856-28862 `ufbxi_subdivide_layer_output`
+// ufbx.c:28946-28952 `ufbxi_subdivide_layer_output`
 #[cfg(feature = "subdivision")]
 #[repr(C)]
 pub(crate) struct SubdivideLayerOutput {
@@ -206,7 +206,7 @@ impl<M: Mode> View<SubdivideLayerOutput, M> {
     }
 }
 
-// ufbx.c:28864-28867 `ufbxi_subdivision_vertex_weights`
+// ufbx.c:28954-28957 `ufbxi_subdivision_vertex_weights`
 #[cfg(feature = "subdivision")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -268,7 +268,7 @@ impl View<SubdivisionVertexWeights> {
     }
 }
 
-// ufbx.c:28869-28897 `ufbxi_subdivide_context`
+// ufbx.c:28959-28987 `ufbxi_subdivide_context`
 #[cfg(feature = "subdivision")]
 #[repr(C)]
 pub(crate) struct InnerSubdivideContext {
@@ -337,6 +337,11 @@ impl SubdivideOptsView {
     #[inline(always)]
     pub(crate) fn ignore_normals(&self) -> bool {
         view_read!(self, ignore_normals)
+    }
+
+    #[inline(always)]
+    pub(crate) fn normal_weighting(&self) -> crate::generated::NormalWeighting {
+        view_read!(self, normal_weighting)
     }
 
     #[inline(always)]
@@ -663,7 +668,7 @@ impl SubdivideContext {
     }
 }
 
-// ufbx.c:28899-28912 `ufbxi_subdivide_sum_vec2`
+// ufbx.c:28989-29002 `ufbxi_subdivide_sum_vec2`
 #[cfg(feature = "subdivision")]
 pub(crate) unsafe extern "C" fn subdivide_sum_vec2(
     user: *mut c_void,
@@ -705,7 +710,7 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vec2(
     1
 }
 
-// ufbx.c:28914-28928 `ufbxi_subdivide_sum_vec3`
+// ufbx.c:29004-29018 `ufbxi_subdivide_sum_vec3`
 #[cfg(feature = "subdivision")]
 pub(crate) unsafe extern "C" fn subdivide_sum_vec3(
     user: *mut c_void,
@@ -752,7 +757,7 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vec3(
     1
 }
 
-// ufbx.c:28930-28945 `ufbxi_subdivide_sum_vec4`
+// ufbx.c:29020-29035 `ufbxi_subdivide_sum_vec4`
 #[cfg(feature = "subdivision")]
 pub(crate) unsafe extern "C" fn subdivide_sum_vec4(
     user: *mut c_void,
@@ -801,7 +806,7 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vec4(
     1
 }
 
-// ufbx.c:28947-28954 `ufbxi_subdivision_weight_less`
+// ufbx.c:29037-29044 `ufbxi_subdivision_weight_less`
 #[cfg(feature = "subdivision")]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn subdivision_weight_less(
@@ -825,7 +830,7 @@ pub(crate) unsafe extern "C" fn subdivision_weight_less(
     a.index < b.index
 }
 
-// ufbx.c:28956-29013 `ufbxi_subdivide_sum_vertex_weights`
+// ufbx.c:29046-29103 `ufbxi_subdivide_sum_vertex_weights`
 #[cfg(feature = "subdivision")]
 pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
     user: *mut c_void,
@@ -989,7 +994,7 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
     1
 }
 
-// ufbx.c:29015-29020 `ufbxi_real_sum_fns`
+// ufbx.c:29105-29110 `ufbxi_real_sum_fns`
 #[cfg(feature = "subdivision")]
 pub(crate) static REAL_SUM_FNS: [Option<SubdivideSumFn>; 4] = [
     None,
@@ -998,7 +1003,7 @@ pub(crate) static REAL_SUM_FNS: [Option<SubdivideSumFn>; 4] = [
     Some(subdivide_sum_vec4),
 ];
 
-// ufbx.c:29022-29042 `ufbxi_is_edge_split`
+// ufbx.c:29112-29132 `ufbxi_is_edge_split`
 #[cfg(feature = "subdivision")]
 #[inline(never)]
 /// # Safety
@@ -1060,7 +1065,7 @@ pub(crate) unsafe fn is_edge_split(
     false
 }
 
-// ufbx.c:29044-29050 `ufbxi_edge_crease`
+// ufbx.c:29134-29140 `ufbxi_edge_crease`
 #[cfg(feature = "subdivision")]
 pub(crate) fn edge_crease(
     mesh: &MeshView,
@@ -1084,7 +1089,7 @@ pub(crate) fn edge_crease(
     0.0
 }
 
-// ufbx.c:29052-29470 `ufbxi_subdivide_layer`
+// ufbx.c:29142-29560 `ufbxi_subdivide_layer`
 // Safe `fn`: the layer input/output arrive as views and checked runs carry the
 // topology, corner-index and initialized face-value reads. Residual raw ops
 // address owned arena pushes, dynamically grown scratch inputs, uncounted value
@@ -1247,7 +1252,7 @@ pub(crate) fn subdivide_layer(
         SubdivisionBoundary::SharpInterior => {
             sharp_all = true;
         }
-        // C `default:` (ufbx.c:29114-29115) — unreachable in Rust because the
+        // C `default:` (ufbx.c:29204-29205) — unreachable in Rust because the
         // match above is exhaustive over the enum, but kept for diff parity.
         #[allow(unreachable_patterns)]
         _ => {
@@ -2034,7 +2039,7 @@ pub(crate) fn subdivide_layer(
     Ok(())
 }
 
-// ufbx.c:29472-29497 `ufbxi_subdivide_attrib`
+// ufbx.c:29562-29587 `ufbxi_subdivide_attrib`
 // Safe `fn`: the attribute arrives as a view; the residual raw ops initialize
 // and mint views over the two `MaybeUninit` locals this fn owns. Completed
 // output fields and attribute list headers use checked view accessors.
@@ -2101,7 +2106,7 @@ pub(crate) fn subdivide_attrib(
     Ok(())
 }
 
-// ufbx.c:29499-29511 `ufbxi_subdivision_copy_weights`
+// ufbx.c:29589-29601 `ufbxi_subdivision_copy_weights`
 // Safe `fn`: source ranges and weights arrive as viewed lists, every stored
 // span is bounds-checked, and the sole raw mint covers the fresh destination
 // run initialized below.
@@ -2143,7 +2148,7 @@ pub(crate) fn subdivision_copy_weights<RM: Mode, WM: Mode>(
     dst
 }
 
-// ufbx.c:29513-29527 `ufbxi_init_source_vertex_weights`
+// ufbx.c:29603-29617 `ufbxi_init_source_vertex_weights`
 #[cfg(feature = "subdivision")]
 #[inline(never)]
 pub(crate) fn init_source_vertex_weights(
@@ -2185,7 +2190,7 @@ pub(crate) fn init_source_vertex_weights(
     dst
 }
 
-// ufbx.c:29529-29554 `ufbxi_init_skin_weights`
+// ufbx.c:29619-29644 `ufbxi_init_skin_weights`
 #[cfg(feature = "subdivision")]
 #[inline(never)]
 pub(crate) fn init_skin_weights<M: Mode>(
@@ -2256,7 +2261,7 @@ pub(crate) fn init_skin_weights<M: Mode>(
     dst
 }
 
-// ufbx.c:29556-29602 `ufbxi_subdivide_weights`
+// ufbx.c:29646-29692 `ufbxi_subdivide_weights`
 #[cfg(feature = "subdivision")]
 #[inline(never)]
 /// # Safety
@@ -2332,7 +2337,7 @@ pub(crate) unsafe fn subdivide_weights(
         .result_view()
         .push::<SubdivisionWeight>(sc.total_weights());
     // C-parity: upstream checks the OUT parameters `ranges && weights`, not the
-    // freshly pushed `dst_ranges && dst_weights` (ufbx.c:29581); both call
+    // freshly pushed `dst_ranges && dst_weights` (ufbx.c:29671); both call
     // sites pass the address of a list field, so the condition holds for every
     // caller and the reference parameters carry it in the type.
 
@@ -2399,7 +2404,7 @@ pub(crate) unsafe fn subdivide_weights(
     Ok(())
 }
 
-// ufbx.c:29604-29637 `ufbxi_subdivide_vertex_crease`
+// ufbx.c:29694-29727 `ufbxi_subdivide_vertex_crease`
 // Safe `fn`: both crease attributes arrive as views; source reads use checked
 // list access and the fresh destination runs use bounds-checked writes.
 #[cfg(feature = "subdivision")]
@@ -2493,7 +2498,7 @@ fn normalize_vec3_list(values: &ListView<Vec3>) {
     }
 }
 
-// ufbx.c:29639-29933 `ufbxi_subdivide_mesh_level`
+// ufbx.c:29729-30034 `ufbxi_subdivide_mesh_level`
 // Stays `unsafe fn`: the mesh fields run through `MeshView`, but topology
 // construction and subdivision-weight propagation consume raw source runs
 // whose relational validity comes from the source mesh/subdivision data.
@@ -2821,7 +2826,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
 
             let weights: *mut SubdivisionVertexWeights;
             // C-parity: the guard reads `source_vertex_ranges` here too
-            // (ufbx.c:29758), not `skin_cluster_ranges`.
+            // (ufbx.c:29848), not `skin_cluster_ranges`.
             if let Some(sub) = mesh_sub_view.filter(|sub| sub.source_vertex_ranges().count > 0) {
                 weights = subdivision_copy_weights(
                     sc,
@@ -3043,6 +3048,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
     let face_smoothing: &ListView<bool> = result.face_smoothing_view();
     let face_group: &ListView<u32> = result.face_group_view();
     let face_hole: &ListView<bool> = result.face_hole_view();
+    let face_smoothing_mask: &ListView<u32> = result.face_smoothing_mask_view();
 
     if !mesh.face_material().data.is_null() {
         // SAFETY: `data` is a `result.num_faces() == mesh.num_indices()`
@@ -3112,6 +3118,23 @@ pub(crate) unsafe fn subdivide_mesh_level(
             "result->face_hole.data"
         );
     }
+    if !mesh.face_smoothing_mask().data.is_null() {
+        // SAFETY: `data` is a `result.num_faces() == mesh.num_indices()`
+        // element result push whose null result is checked on the next line.
+        // The per-face loop below fills `face.num_indices` slots per source
+        // face at a running offset; this fn's contract that source face
+        // ranges tile `num_indices` makes those writes cover every slot
+        // before the list is read.
+        unsafe {
+            face_smoothing_mask.set_count(result.num_faces());
+            face_smoothing_mask.set_data(sc.result_view().push::<u32>(result.num_faces()));
+        }
+        ufbxi_check_err!(
+            sc.error_view(),
+            !face_smoothing_mask.data().is_null(),
+            "result->face_smoothing_mask.data"
+        );
+    }
 
     if result.material_parts().count > 0 {
         let material_parts: &ListView<MeshPart> = result.material_parts_view();
@@ -3119,7 +3142,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
         // the source mesh and `data` is a zeroed push of exactly that many
         // `MeshPart`s (all-zero is a valid empty part) in the result arena.
         // The check that follows is C's, on `result->materials.data`
-        // (ufbx.c:29890); this vouch does not cover a failed push here.
+        // (ufbx.c:29985); this vouch does not cover a failed push here.
         unsafe {
             material_parts.set_data(
                 sc.result_view()
@@ -3127,7 +3150,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
             );
         }
         // C-parity: upstream checks `result->materials.data` here
-        // (ufbx.c:29890), not the freshly pushed `material_parts.data`.
+        // (ufbx.c:29985), not the freshly pushed `material_parts.data`.
         ufbxi_check_err!(
             sc.error_view(),
             !result.materials().data.is_null(),
@@ -3179,6 +3202,15 @@ pub(crate) unsafe fn subdivide_mesh_level(
                 ci += 1;
             }
         }
+        if !mesh.face_smoothing_mask().data.is_null() {
+            let mask = mesh.face_smoothing_mask_view().copy_at(i);
+            let run = Run::from_list(face_smoothing_mask);
+            let mut ci: usize = 0;
+            while ci < face.num_indices as usize {
+                run.write_at(index_offset.wrapping_add(ci), mask);
+                ci += 1;
+            }
+        }
         index_offset = index_offset.wrapping_add(face.num_indices as usize);
         i += 1;
     }
@@ -3194,7 +3226,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
     Ok(())
 }
 
-// ufbx.c:29935-30042 `ufbxi_subdivide_mesh_imp`
+// ufbx.c:30036-30143 `ufbxi_subdivide_mesh_imp`
 #[cfg(feature = "subdivision")]
 #[inline(never)]
 pub(crate) fn subdivide_mesh_imp(
@@ -3350,6 +3382,7 @@ pub(crate) fn subdivide_mesh_imp(
                 mesh.num_indices(),
                 normal_data,
                 num_normals,
+                sc.opts_view().normal_weighting(),
             );
 
             (
@@ -3434,7 +3467,7 @@ pub(crate) fn subdivide_mesh_imp(
     Ok(finished_imp)
 }
 
-// ufbx.c:30044-30075 `ufbxi_subdivide_mesh`
+// ufbx.c:30145-30176 `ufbxi_subdivide_mesh`
 #[cfg(feature = "subdivision")]
 #[inline(never)]
 pub(crate) unsafe fn subdivide_mesh(
@@ -3499,7 +3532,7 @@ pub(crate) unsafe fn subdivide_mesh(
     }
 }
 
-// ufbx.c:30079-30087 `ufbxi_subdivide_mesh` (`#else` — feature disabled)
+// ufbx.c:30180-30188 `ufbxi_subdivide_mesh` (`#else` — feature disabled)
 #[cfg(not(feature = "subdivision"))]
 #[inline(never)]
 pub(crate) unsafe fn subdivide_mesh(

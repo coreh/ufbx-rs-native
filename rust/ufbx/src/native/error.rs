@@ -1,12 +1,12 @@
-//! Port of the `// -- Errors` banner section (ufbx.c:3368-3618), plus the
+//! Port of the `// -- Errors` banner section (ufbx.c:3369-3619), plus the
 //! check-macro family this unit owns per the porting plan:
-//! - the error-target macros (ufbx.c:3554-3561),
-//! - the `uc`-context macros (ufbx.c:6638-6657; C defines them next to
+//! - the error-target macros (ufbx.c:3555-3562),
+//! - the `uc`-context macros (ufbx.c:6639-6658; C defines them next to
 //!   `ufbxi_context` — the Rust forms take the context as an explicit first
 //!   argument because `macro_rules!` hygiene cannot capture a call-site `uc`),
-//! - the options-validation guards (ufbx.c:30310-30336).
+//! - the options-validation guards (ufbx.c:30411-30437).
 //!
-//! Also hosts the panic entry points (`ufbxi_panicf_imp` ufbx.c:3388-3407 and
+//! Also hosts the panic entry points (`ufbxi_panicf_imp` ufbx.c:3389-3408 and
 //! the default panic handler ufbx.c:387-397) and the small libc string shims
 //! (`strlen`/`strcmp` — C uses libc via the string.h shim, ufbx.c:721-731).
 //!
@@ -221,7 +221,7 @@ pub(crate) unsafe fn strncmp(a: *const u8, b: *const u8, n: usize) -> i32 {
 // cargo-world analogue is runtime registration via `crate::set_panic_handler`
 // (an atomic fn-pointer read paid only on the panic path). Matching C: a user
 // handler that RETURNS makes the ufbxi_panicf caller take its graceful
-// bail-out path (ufbx.c:3409-3410), so the registered handler is not required
+// bail-out path (ufbx.c:3410-3411), so the registered handler is not required
 // to abort.
 static USER_PANIC_HANDLER: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
@@ -261,10 +261,10 @@ unsafe fn default_panic_handler(message: *const u8) {
     ufbx_assert!(false, "ufbx panic: See stderr for more information");
 }
 
-// ufbx.c:3370 `static const char ufbxi_empty_char[1] = { '\0' };`
+// ufbx.c:3371 `static const char ufbxi_empty_char[1] = { '\0' };`
 pub(crate) static EMPTY_CHAR: [u8; 1] = *b"\0";
 
-// ufbx.c:3372-3377 `ufbxi_vsnprintf`
+// ufbx.c:3373-3378 `ufbxi_vsnprintf`
 #[inline(never)]
 pub(crate) unsafe fn vsnprintf(
     buf: *mut u8,
@@ -286,9 +286,9 @@ pub(crate) unsafe fn vsnprintf(
     min_sz(buffer.pos, buf_size.wrapping_sub(1)) as i32
 }
 
-// ufbx.c:3379-3386 `ufbxi_snprintf` (the variadic entry point; the `...` /
+// ufbx.c:3380-3387 `ufbxi_snprintf` (the variadic entry point; the `...` /
 // `va_list` pair collapses into the `args` slice — see `ufbxi_snprintf!`).
-// C: `va_list args; // ufbxi_uninit` (ufbx.c:3381) — collapsed into `args`.
+// C: `va_list args; // ufbxi_uninit` (ufbx.c:3382) — collapsed into `args`.
 #[inline(never)]
 pub(crate) unsafe fn snprintf(
     buf: *mut u8,
@@ -312,8 +312,8 @@ macro_rules! ufbxi_snprintf {
 }
 pub(crate) use ufbxi_snprintf;
 
-// ufbx.c:3388-3407 `ufbxi_panicf_imp`
-// C: `va_list args; // ufbxi_uninit` (ufbx.c:3392) — collapsed into `args`.
+// ufbx.c:3389-3408 `ufbxi_panicf_imp`
+// C: `va_list args; // ufbxi_uninit` (ufbx.c:3393) — collapsed into `args`.
 #[inline(never)]
 // Safe fn: `panic` is C's nullable catch-me out-param, modernized to
 // `Option<&mut Panic>` — unlike `Error` (aliased via stored back-pointers, so
@@ -350,7 +350,7 @@ pub(crate) fn panicf_imp(panic: Option<&mut Panic>, fmt: FailStr, args: &[PrintA
     }
 }
 
-// ufbx.c:3409-3410 `ufbxi_panicf(panic, cond, ...)`
+// ufbx.c:3410-3411 `ufbxi_panicf(panic, cond, ...)`
 // C: `((cond) ? false : (ufbxi_panicf_imp((panic), __VA_ARGS__), true))` —
 // returns true when the panic fired; the condition is evaluated once.
 macro_rules! ufbxi_panicf {
@@ -368,7 +368,7 @@ macro_rules! ufbxi_panicf {
 }
 pub(crate) use ufbxi_panicf;
 
-// ufbx.c:3412-3413
+// ufbx.c:3413-3414
 // C comment: Prefix the error condition with $Description\0 for a human readable description
 // `#define ufbxi_error_msg(cond, msg) "$" msg "\0" cond`
 // Rust form appends the string-literal NUL terminator C gets implicitly.
@@ -380,7 +380,7 @@ macro_rules! ufbxi_error_msg {
 pub(crate) use ufbxi_error_msg;
 
 // `ufbxi_error_msg(ufbxi_cond_str(cond), msg)` as one step: the stringified
-// condition exists only under the error stack (ufbx.c:3540/3540) — user
+// condition exists only under the error stack (ufbx.c:3541/3540) — user
 // macros cannot nest inside `concat!`, hence the fused form.
 // The optional trailing literal is the VERBATIM C condition text (`#cond` as
 // the C preprocessor stringifies it) for call sites where Rust `stringify!`
@@ -406,7 +406,7 @@ macro_rules! ufbxi_error_msg_cond {
 }
 pub(crate) use ufbxi_error_msg_cond;
 
-// ufbx.c:3415-3448 `ufbxi_fail_imp_err`
+// ufbx.c:3416-3449 `ufbxi_fail_imp_err`
 #[allow(unused_mut, unused_variables)]
 #[inline(never)]
 pub(crate) fn fail_imp_err(
@@ -496,7 +496,7 @@ pub(crate) fn fail_err(
     Fail(())
 }
 
-// ufbx.c:3450-3490 `ufbxi_utf8_valid_length`
+// ufbx.c:3451-3491 `ufbxi_utf8_valid_length`
 #[must_use]
 #[inline(never)]
 pub(crate) fn utf8_valid_length(str_: &[u8]) -> usize {
@@ -547,7 +547,7 @@ pub(crate) fn utf8_valid_length(str_: &[u8]) -> usize {
     index
 }
 
-// ufbx.c:3492-3500 `ufbxi_clean_string_utf8`
+// ufbx.c:3493-3501 `ufbxi_clean_string_utf8`
 #[inline(never)]
 pub(crate) fn clean_string_utf8(str_: &mut [u8]) {
     let length = str_.len();
@@ -563,7 +563,7 @@ pub(crate) fn clean_string_utf8(str_: &mut [u8]) {
     }
 }
 
-// ufbx.c:3502-3512 `ufbxi_set_err_info`
+// ufbx.c:3503-3513 `ufbxi_set_err_info`
 // C's nullable `ufbx_error *err` is an `Option<&ErrorView>`; the `!err`
 // early-out is the `None` arm.
 //
@@ -600,9 +600,9 @@ pub(crate) unsafe fn set_err_info(err: Option<&ErrorView>, data: *const u8, mut 
     clean_string_utf8(info);
 }
 
-// ufbx.c:3514-3523 `ufbxi_fmt_err_info` (variadic entry point — see
+// ufbx.c:3515-3524 `ufbxi_fmt_err_info` (variadic entry point — see
 // `ufbxi_fmt_err_info!`).
-// C: `va_list args; // ufbxi_uninit` (ufbx.c:3518) — collapsed into `args`.
+// C: `va_list args; // ufbxi_uninit` (ufbx.c:3519) — collapsed into `args`.
 // C's nullable `ufbx_error *err` is an `Option<&ErrorView>`; the `!err`
 // early-out is the `None` arm.
 //
@@ -637,7 +637,7 @@ macro_rules! ufbxi_fmt_err_info {
 }
 pub(crate) use ufbxi_fmt_err_info;
 
-// ufbx.c:3525-3535 `ufbxi_clear_error`
+// ufbx.c:3526-3536 `ufbxi_clear_error`
 // C's nullable `ufbx_error *err` is an `Option<&ErrorView>`; the `!err`
 // early-out is the `None` arm.
 #[inline(never)]
@@ -657,7 +657,7 @@ pub(crate) fn clear_error(err: Option<&ErrorView>) {
     err.set_info_length(0);
 }
 
-// ufbx.c:3536-3545
+// ufbx.c:3537-3546
 //   #if UFBXI_FEATURE_ERROR_STACK: ufbxi_function = __FUNCTION__, ufbxi_line =
 //   __LINE__, ufbxi_cond_str(cond) = #cond; else NULL / 0 / "".
 // Rust: `module_path!()` stands in for `__FUNCTION__`, with `::` collapsed to
@@ -740,7 +740,7 @@ macro_rules! ufbxi_cond_str {
 }
 pub(crate) use ufbxi_cond_str;
 
-// ufbx.c:3547-3552 `ufbxi_fail_err_no_msg(err, cond, func, line)`
+// ufbx.c:3548-3553 `ufbxi_fail_err_no_msg(err, cond, func, line)`
 // Takes the already-stringified condition / description pointer expression;
 // the no-stack form drops it unevaluated (it is always a literal `.as_ptr()`).
 #[cfg(feature = "error-stack")]
@@ -762,7 +762,7 @@ macro_rules! ufbxi_fail_err_no_msg {
 }
 pub(crate) use ufbxi_fail_err_no_msg;
 
-// ufbx.c:3550 (no-stack branch helper)
+// ufbx.c:3551 (no-stack branch helper)
 #[cfg(not(feature = "error-stack"))]
 #[inline(never)]
 pub(crate) fn fail_imp_err_no_stack(err: &ErrorView) -> i32 {
@@ -779,13 +779,13 @@ pub(crate) fn fail_err_no_stack(err: &ErrorView) -> Fail {
     Fail(())
 }
 
-// -- The check-macro family, error-target forms (ufbx.c:3554-3561)
+// -- The check-macro family, error-target forms (ufbx.c:3555-3562)
 //
 // C failure returns (`return 0` in int-returning fns) become
 // `return Err(Fail)`; the `_return` variants return their `ret` expression
 // verbatim. Conditions are bound to a local first — evaluated exactly once.
 
-// ufbx.c:3554 `ufbxi_check_err(err, cond)`
+// ufbx.c:3555 `ufbxi_check_err(err, cond)`
 // Optional trailing literal: the verbatim C condition text (see `ufbxi_cond_str`).
 macro_rules! ufbxi_check_err {
     ($err:expr, $cond:expr) => {{
@@ -813,7 +813,7 @@ macro_rules! ufbxi_check_err {
 }
 pub(crate) use ufbxi_check_err;
 
-// ufbx.c:3555 `ufbxi_check_return_err(err, cond, ret)`
+// ufbx.c:3556 `ufbxi_check_return_err(err, cond, ret)`
 // Optional trailing literal: the verbatim C condition text (see `ufbxi_cond_str`).
 macro_rules! ufbxi_check_return_err {
     ($err:expr, $cond:expr, $ret:expr) => {{
@@ -843,7 +843,7 @@ macro_rules! ufbxi_check_return_err {
 }
 pub(crate) use ufbxi_check_return_err;
 
-// ufbx.c:3556 `ufbxi_fail_err(err, desc)` — unconditional fail-and-return.
+// ufbx.c:3557 `ufbxi_fail_err(err, desc)` — unconditional fail-and-return.
 // `desc` is a verbatim string literal (all ufbx.c call sites are literals).
 macro_rules! ufbxi_fail_err {
     ($err:expr, $desc:literal) => {{
@@ -857,7 +857,7 @@ macro_rules! ufbxi_fail_err {
 }
 pub(crate) use ufbxi_fail_err;
 
-// ufbx.c:3558 `ufbxi_check_err_msg(err, cond, msg)` — description is
+// ufbx.c:3559 `ufbxi_check_err_msg(err, cond, msg)` — description is
 // `"$msg\0<stringified cond>"`; calls `fail_imp_err` in BOTH stack modes (this
 // is how release builds get error descriptions).
 macro_rules! ufbxi_check_err_msg {
@@ -891,7 +891,7 @@ macro_rules! ufbxi_check_err_msg {
 }
 pub(crate) use ufbxi_check_err_msg;
 
-// ufbx.c:3559 `ufbxi_check_return_err_msg(err, cond, ret, msg)`
+// ufbx.c:3560 `ufbxi_check_return_err_msg(err, cond, ret, msg)`
 // Optional trailing literal: the verbatim C condition text (see `ufbxi_error_msg_cond`).
 macro_rules! ufbxi_check_return_err_msg {
     ($err:expr, $cond:expr, $ret:expr, $msg:literal) => {{
@@ -926,7 +926,7 @@ macro_rules! ufbxi_check_return_err_msg {
 }
 pub(crate) use ufbxi_check_return_err_msg;
 
-// ufbx.c:3560 `ufbxi_fail_err_msg(err, desc, msg)` — desc is a VERBATIM
+// ufbx.c:3561 `ufbxi_fail_err_msg(err, desc, msg)` — desc is a VERBATIM
 // literal, NOT a stringified condition (PORTING.md: do not mix these up).
 macro_rules! ufbxi_fail_err_msg {
     ($err:expr, $desc:literal, $msg:literal) => {{
@@ -942,7 +942,7 @@ macro_rules! ufbxi_fail_err_msg {
 }
 pub(crate) use ufbxi_fail_err_msg;
 
-// ufbx.c:3561 `ufbxi_report_err_msg(err, desc, msg)` — records the error and
+// ufbx.c:3562 `ufbxi_report_err_msg(err, desc, msg)` — records the error and
 // KEEPS GOING (C: `(void)` result). NOT a return (PORTING.md trap #16).
 macro_rules! ufbxi_report_err_msg {
     ($err:expr, $desc:literal, $msg:literal) => {{
@@ -958,15 +958,15 @@ macro_rules! ufbxi_report_err_msg {
 }
 pub(crate) use ufbxi_report_err_msg;
 
-// -- The check-macro family, uc-context forms (ufbx.c:6638-6657)
+// -- The check-macro family, uc-context forms (ufbx.c:6639-6658)
 //
 // C hardcodes `uc` in the macro bodies; `macro_rules!` hygiene cannot capture
 // a call-site local, so the Rust forms take the context expression as an
 // explicit first argument. They expand to `$crate::native::parse::fail_imp` /
-// `fail_imp_no_stack` (ufbx.c:6638-6648), which the parse unit defines when
+// `fail_imp_no_stack` (ufbx.c:6639-6649), which the parse unit defines when
 // `ufbxi_context` is ported.
 
-// ufbx.c:6642-6648 `ufbxi_fail_no_msg(uc, cond, func, line)`
+// ufbx.c:6643-6649 `ufbxi_fail_no_msg(uc, cond, func, line)`
 #[cfg(feature = "error-stack")]
 macro_rules! ufbxi_fail_no_msg {
     ($uc:expr, $cond_str:expr) => {
@@ -986,7 +986,7 @@ macro_rules! ufbxi_fail_no_msg {
 }
 pub(crate) use ufbxi_fail_no_msg;
 
-// ufbx.c:6650 `ufbxi_check(cond)`
+// ufbx.c:6651 `ufbxi_check(cond)`
 // Optional trailing literal: the verbatim C condition text (see `ufbxi_cond_str`).
 macro_rules! ufbxi_check {
     ($uc:expr, $cond:expr) => {{
@@ -1036,7 +1036,7 @@ macro_rules! ufbxi_check_some {
 }
 pub(crate) use ufbxi_check_some;
 
-// ufbx.c:6651 `ufbxi_check_return(cond, ret)`
+// ufbx.c:6652 `ufbxi_check_return(cond, ret)`
 // Optional trailing literal: the verbatim C condition text (see `ufbxi_cond_str`).
 macro_rules! ufbxi_check_return {
     ($uc:expr, $cond:expr, $ret:expr) => {{
@@ -1066,7 +1066,7 @@ macro_rules! ufbxi_check_return {
 }
 pub(crate) use ufbxi_check_return;
 
-// ufbx.c:6652 `ufbxi_fail(desc)`
+// ufbx.c:6653 `ufbxi_fail(desc)`
 macro_rules! ufbxi_fail {
     ($uc:expr, $desc:literal) => {{
         return Err($crate::native::error::ufbxi_fail_no_msg!(
@@ -1079,7 +1079,7 @@ macro_rules! ufbxi_fail {
 }
 pub(crate) use ufbxi_fail;
 
-// ufbx.c:6653 `ufbxi_fail_return(desc, ret)`
+// ufbx.c:6654 `ufbxi_fail_return(desc, ret)`
 macro_rules! ufbxi_fail_return {
     ($uc:expr, $desc:literal, $ret:expr) => {{
         $crate::native::error::ufbxi_fail_no_msg!(
@@ -1093,7 +1093,7 @@ macro_rules! ufbxi_fail_return {
 }
 pub(crate) use ufbxi_fail_return;
 
-// ufbx.c:6655 `ufbxi_check_msg(cond, msg)` — calls `fail_imp` in BOTH stack
+// ufbx.c:6656 `ufbxi_check_msg(cond, msg)` — calls `fail_imp` in BOTH stack
 // modes (release-build descriptions).
 macro_rules! ufbxi_check_msg {
     ($uc:expr, $cond:expr, $msg:literal) => {{
@@ -1126,7 +1126,7 @@ macro_rules! ufbxi_check_msg {
 }
 pub(crate) use ufbxi_check_msg;
 
-// ufbx.c:6656 `ufbxi_check_return_msg(cond, ret, msg)`
+// ufbx.c:6657 `ufbxi_check_return_msg(cond, ret, msg)`
 macro_rules! ufbxi_check_return_msg {
     ($uc:expr, $cond:expr, $ret:expr, $msg:literal) => {{
         let cond = $cond;
@@ -1160,9 +1160,9 @@ macro_rules! ufbxi_check_return_msg {
 }
 pub(crate) use ufbxi_check_return_msg;
 
-// ufbx.c:6657 `ufbxi_fail_msg(desc, msg)` — desc verbatim (e.g.
+// ufbx.c:6658 `ufbxi_fail_msg(desc, msg)` — desc verbatim (e.g.
 // `ufbxi_fail_msg("UFBXI_FEATURE_FORMAT_OBJ", "Feature disabled")`,
-// ufbx.c:18051).
+// ufbx.c:18131).
 macro_rules! ufbxi_fail_msg {
     ($uc:expr, $desc:literal, $msg:literal) => {{
         return Err($crate::native::parse::fail_imp(
@@ -1177,7 +1177,7 @@ macro_rules! ufbxi_fail_msg {
 }
 pub(crate) use ufbxi_fail_msg;
 
-// ufbx.c:3563-3616 `ufbxi_fix_error_type`
+// ufbx.c:3564-3617 `ufbxi_fix_error_type`
 // The strcmp ladder, called from the top-level entry points; `default_desc` is
 // the per-entry-point default description ("Failed to load", "Failed to
 // evaluate", ...) substituted when none was set. All literals are part of
@@ -1268,10 +1268,10 @@ pub(crate) fn fix_error_type(
     }
 }
 
-// -- Options-validation guards (ufbx.c:30310-30336; C defines these in the
+// -- Options-validation guards (ufbx.c:30411-30437; C defines these in the
 // `-- Setup` / API prelude — hosted here with the rest of the macro family)
 
-// ufbx.c:30310-30319 `ufbxi_uninitialized_options`
+// ufbx.c:30411-30420 `ufbxi_uninitialized_options`
 #[inline(never)]
 pub(crate) fn uninitialized_options(p_error: Option<&ErrorView>) -> *mut core::ffi::c_void {
     if let Some(p_error) = p_error {
@@ -1322,7 +1322,7 @@ macro_rules! ufbxi_check_opts_res {
 }
 pub(crate) use ufbxi_check_opts_res;
 
-// ufbx.c:30322-30326 `ufbxi_check_opts_ptr(m_type, m_opts, m_error)`
+// ufbx.c:30423-30427 `ufbxi_check_opts_ptr(m_type, m_opts, m_error)`
 macro_rules! ufbxi_check_opts_ptr {
     ($m_type:ty, $m_opts:expr, $m_error:expr) => {{
         let m_opts = $m_opts;
@@ -1337,7 +1337,7 @@ macro_rules! ufbxi_check_opts_ptr {
 }
 pub(crate) use ufbxi_check_opts_ptr;
 
-// ufbx.c:30328-30335 `ufbxi_check_opts_return(m_value, m_opts, m_error)`
+// ufbx.c:30429-30436 `ufbxi_check_opts_return(m_value, m_opts, m_error)`
 macro_rules! ufbxi_check_opts_return {
     ($m_value:expr, $m_opts:expr, $m_error:expr) => {{
         let m_opts = $m_opts;
@@ -1353,7 +1353,7 @@ macro_rules! ufbxi_check_opts_return {
 }
 pub(crate) use ufbxi_check_opts_return;
 
-// ufbx.c:30337-30340 `ufbxi_check_opts_return_no_error(m_value, m_opts)`
+// ufbx.c:30438-30441 `ufbxi_check_opts_return_no_error(m_value, m_opts)`
 // (no assert, no error write)
 macro_rules! ufbxi_check_opts_return_no_error {
     ($m_value:expr, $m_opts:expr) => {{
