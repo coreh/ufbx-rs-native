@@ -2136,6 +2136,44 @@ fn subdivide() {
     assert!(walk_mesh(&subdivided).is_finite());
 }
 
+/// A closed fan of `n` triangles needs `2n + 1` subdivision inputs for its center
+/// vertex, so 16 and 32 grow the input array on the very last one (the
+/// `PORT DIVERGENCE` in `subdivide_layer`). C writes that input, and those of the
+/// next vertex, through a stale pointer.
+#[test]
+fn subdivide_fan_at_input_capacity() {
+    use std::fmt::Write;
+    for n in [15usize, 16, 17, 32] {
+        let mut obj = String::from("v 0 0 1\n");
+        for i in 0..n {
+            let angle = std::f64::consts::TAU * i as f64 / n as f64;
+            writeln!(obj, "v {:.6} {:.6} 0", angle.cos(), angle.sin()).unwrap();
+        }
+        for i in 0..n {
+            writeln!(obj, "f 1 {} {}", i + 2, (i + 1) % n + 2).unwrap();
+        }
+        let opts = LoadOpts {
+            file_format: ufbx::FileFormat::Obj,
+            ..Default::default()
+        };
+        let scene = ufbx::load_memory(obj.as_bytes(), opts).expect("fan OBJ");
+        let mesh = scene.meshes.first().expect("no mesh");
+        let sub = ufbx::subdivide_mesh(mesh, 1, Default::default()).expect("subdivide_mesh failed");
+
+        // Output order: face points, edge points, then the original vertices.
+        assert_eq!(sub.num_vertices, n + 2 * n + n + 1);
+        let center = sub.vertices[3 * n];
+        assert!(center.x.abs() < 1e-4 && center.y.abs() < 1e-4 && center.z < 1.0);
+        // The rim is symmetric: its vertices stay in the plane at one radius.
+        let radius = |v: &ufbx::Vec3| (v.x * v.x + v.y * v.y).sqrt();
+        let rim = &sub.vertices.as_ref()[3 * n + 1..];
+        for v in rim {
+            assert!(v.z.abs() < 1e-4, "n={n}: {v:?}");
+            assert!((radius(v) - radius(&rim[1])).abs() < 1e-4, "n={n}: {v:?}");
+        }
+    }
+}
+
 /// Subdivision weight propagation: source-vertex and skin-cluster weights use
 /// the type-erased vertex-weight summer and publish one range per output vertex.
 #[test]

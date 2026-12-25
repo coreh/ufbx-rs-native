@@ -910,7 +910,7 @@ pub(crate) fn subdivide_layer<'a>(
         sc.inputs().grow(sc.ator_tmp_view(), min_inputs),
         "ufbxi_grow_array_size((&sc->ator_tmp), sizeof(**(&sc->inputs)), (&sc->inputs), (&sc->inputs_cap), (min_inputs))"
     );
-    // C-parity: the local copy of `sc->inputs`, only refreshed where C does it.
+    // The local copy of `sc->inputs`, refreshed after each grow below.
     let mut inputs: Run<'_, SubdivideInput> = sc.inputs().run();
     let inputs_write = inputs.subrun(0, min_inputs);
 
@@ -1258,14 +1258,14 @@ pub(crate) fn subdivide_layer<'a>(
                             sc.inputs().grow(sc.ator_tmp_view(), num_inputs.wrapping_add(1)),
                             "ufbxi_grow_array_size((&sc->ator_tmp), sizeof(**(&sc->inputs)), (&sc->inputs), (&sc->inputs_cap), (num_inputs + 1))"
                         );
+                        // PORT DIVERGENCE (ufbx.c:29401): C keeps using the local
+                        // `inputs` after this grow, unlike the paired grow below, so
+                        // it writes through the reallocated pointer when `num_inputs`
+                        // is exactly at capacity (eg. a closed 16-edge vertex);
+                        // reconcile once upstream lands the fix.
+                        inputs = sc.inputs().run();
+
                         let f0 = value_at(face_value_bytes, cur_topo.face(), stride).as_ptr();
-                        // C-parity: C does NOT refresh the local `inputs` from
-                        // `sc->inputs` after this grow (unlike the paired grow
-                        // below) — the stale pointer is written through
-                        // verbatim.
-                        // Where the grow moved the array, `num_inputs` is
-                        // one past the end of the old run and this panics; C
-                        // writes into the freed block.
                         inputs.at(num_inputs).set_data(f0 as *const c_void);
                         start = NO_INDEX;
                         num_inputs += 1;
