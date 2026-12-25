@@ -99,7 +99,7 @@ use crate::native::error::{
 use crate::native::platform::{min64, to_size, MAX_SKIP_SIZE};
 #[cfg(feature = "baking")]
 use crate::native::read::ref_ptr;
-use crate::native::thread::ThreadPool;
+use crate::native::thread::{ThreadPool, ThreadPoolView};
 use crate::native::view::{view_project, view_read_shared};
 use crate::native::view::{Const, Mode, Mut, Run, View};
 // Used by the feature-enabled arms of `ufbx_bake_anim` /
@@ -6221,9 +6221,12 @@ pub(crate) unsafe fn generate_indices(
 // ufbx.c:33103-33106 `ufbx_thread_pool_run_task` — delegates to
 // `ufbxi_thread_pool_execute` (`// -- Threading`, `native/thread.rs`).
 pub(crate) unsafe fn thread_pool_run_task(ctx: ThreadPoolContext, index: u32) {
-    // SAFETY: `ctx` is this fn's opaque handle over a live `ThreadPool` per its
-    // contract, forwarded to `thread_pool_execute`.
-    unsafe { crate::native::thread::thread_pool_execute(ctx as *mut ThreadPool, index) };
+    // SAFETY: `ctx` is this fn's opaque handle over a live `ThreadPool`, and the
+    // caller runs each published `index` once, both per the public contract.
+    unsafe {
+        let pool = ThreadPoolView::from_ptr(ctx as *mut ThreadPool);
+        crate::native::thread::thread_pool_execute(pool, index)
+    };
 }
 
 // ufbx.c:33108-33112 `ufbx_thread_pool_set_user_ptr`

@@ -1090,10 +1090,8 @@ fn binary_parse_node_rec(
                 && !uc.file_big_endian()
                 && !uc.local_big_endian()
             {
-                // SAFETY: `uc.thread_pool_mut_ptr()` addresses `uc`'s live thread
-                // pool; `deflate_task_fn` is the matching task callback.
                 let task: *mut Task =
-                    unsafe { thread_pool_create_task(uc.thread_pool_mut_ptr(), deflate_task_fn) };
+                    thread_pool_create_task(uc.thread_pool_view(), deflate_task_fn);
                 if !task.is_null() {
                     let t: *mut DeflateTask = tmp_buf.push_zero::<DeflateTask>(1);
                     ufbxi_check!(uc, !t.is_null(), "t");
@@ -1155,7 +1153,7 @@ fn binary_parse_node_rec(
                     // `DeflateTask` and enqueue it on `uc`'s thread pool.
                     unsafe {
                         (*task).data = t as *mut c_void;
-                        thread_pool_run_task(uc.thread_pool_mut_ptr(), task);
+                        thread_pool_run_task(uc.thread_pool_view(), task);
                     }
                     deferred = true;
                 }
@@ -1504,9 +1502,7 @@ fn binary_parse_node_rec(
                         // not the pool's own temp buffer, which the callee writes.
                         let str_bytes = unsafe { slice_from_ptr(str_, length as usize) };
                         let hash: u32 = hash_string_check_ascii(str_bytes, &mut non_ascii);
-                        // SAFETY: `name` is the pooled node name; `is_raw_string`
-                        // classifies value `i` under `parent_state`.
-                        let raw: bool = unsafe { is_raw_string(uc, parent_state, name, i) };
+                        let raw: bool = is_raw_string(uc, parent_state, name_run, i);
                         push_sanitized_string(
                             uc.string_pool_view(),
                             s,
@@ -1550,9 +1546,7 @@ fn binary_parse_node_rec(
     if recursive {
         // Recursively parse the children of this node. Update the parse state
         // to provide context for child node parsing.
-        // SAFETY: `update_parse_state` reads `node`'s pooled `name` to derive
-        // the child parse state.
-        let parse_state: ParseState = unsafe { update_parse_state(parent_state, node.name()) };
+        let parse_state: ParseState = update_parse_state(parent_state, node.name_bytes());
         let mut num_children: u32 = 0;
         loop {
             // Stop at end offset

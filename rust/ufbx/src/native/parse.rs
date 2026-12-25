@@ -38,8 +38,8 @@ use crate::native::allocator::{grow_array, Allocator};
 use crate::native::buf::{buf_clear, buf_free, pop, push_size_zero, Buf, BufView};
 use crate::native::error::utf8_valid_length;
 use crate::native::error::{
-    c_strcmp, memcmp, strcmp, strncmp, ufbxi_check, ufbxi_check_msg, ufbxi_check_return,
-    ufbxi_fail, Fail, EMPTY_CHAR,
+    c_strcmp, memcmp, ufbxi_check, ufbxi_check_msg, ufbxi_check_return, ufbxi_fail, Fail,
+    EMPTY_CHAR,
 };
 use crate::native::hash::{hash_uptr, Map, PtrId};
 use crate::native::parse_ascii::is_space;
@@ -49,7 +49,7 @@ use crate::native::platform::{
 };
 use crate::native::string_pool as sp;
 use crate::native::string_pool::{SanitizedString, StringPool};
-use crate::native::thread::{ThreadPool, THREAD_GROUP_COUNT};
+use crate::native::thread::{ThreadPool, ThreadPoolView, THREAD_GROUP_COUNT};
 use crate::native::view::{
     view_project, view_raw_const, view_raw_mut, view_read, view_read_shared, view_write,
 };
@@ -2203,11 +2203,6 @@ impl LoadOptsView {
     }
 
     #[inline(always)]
-    pub(crate) fn thread_opts_ptr(&self) -> *const crate::generated::RawThreadOpts {
-        view_raw_const!(self, thread_opts)
-    }
-
-    #[inline(always)]
     pub(crate) fn unicode_error_handling(&self) -> crate::generated::UnicodeErrorHandling {
         view_read!(self, unicode_error_handling)
     }
@@ -3323,8 +3318,8 @@ impl Context {
 
     // `thread_pool` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
-    pub(crate) fn thread_pool_mut_ptr(&self) -> *mut ThreadPool {
-        view_raw_mut!(self, thread_pool)
+    pub(crate) fn thread_pool_view(&self) -> &ThreadPoolView {
+        view_project_mut!(self, thread_pool)
     }
 
     // `ascii` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -5012,164 +5007,154 @@ pub(crate) struct ArrayInfo {
 // (the parsers hand out pooled pointers); the `strcmp`/`strncmp` fallbacks are
 // for names that have no interned constant. Both forms port verbatim.
 #[inline(never)]
-pub(crate) unsafe fn update_parse_state(parent: ParseState, name: *const u8) -> ParseState {
+pub(crate) fn update_parse_state(parent: ParseState, name: &[u8]) -> ParseState {
     match parent {
         ParseState::Root => {
-            if name == sp::FBXHeaderExtension.as_ptr() {
+            if name.as_ptr() == sp::FBXHeaderExtension.as_ptr() {
                 return ParseState::FbxHeaderExtension;
             }
-            if name == sp::Definitions.as_ptr() {
+            if name.as_ptr() == sp::Definitions.as_ptr() {
                 return ParseState::Definitions;
             }
-            if name == sp::Objects.as_ptr() {
+            if name.as_ptr() == sp::Objects.as_ptr() {
                 return ParseState::Objects;
             }
-            if name == sp::Connections.as_ptr() {
+            if name.as_ptr() == sp::Connections.as_ptr() {
                 return ParseState::Connections;
             }
-            if name == sp::Takes.as_ptr() {
+            if name.as_ptr() == sp::Takes.as_ptr() {
                 return ParseState::Takes;
             }
-            if name == sp::Model.as_ptr() {
+            if name.as_ptr() == sp::Model.as_ptr() {
                 return ParseState::LegacyModel;
             }
-            // SAFETY: `name` is a NUL-terminated interned parser name and each
-            // literal is NUL-terminated — `strcmp`'s contract.
-            unsafe {
-                if strcmp(name, b"References\0".as_ptr()) == 0 {
-                    return ParseState::References;
-                }
-                if strcmp(name, b"Relations\0".as_ptr()) == 0 {
-                    return ParseState::Relations;
-                }
-                if name == sp::Media.as_ptr() {
-                    return ParseState::LegacyMedia;
-                }
-                if strcmp(name, b"Switcher\0".as_ptr()) == 0 {
-                    return ParseState::LegacySwitcher;
-                }
-                if strcmp(name, b"SceneGenericPersistence\0".as_ptr()) == 0 {
-                    return ParseState::LegacyScenePersistence;
-                }
+            if c_strcmp(name, b"References") == 0 {
+                return ParseState::References;
+            }
+            if c_strcmp(name, b"Relations") == 0 {
+                return ParseState::Relations;
+            }
+            if name.as_ptr() == sp::Media.as_ptr() {
+                return ParseState::LegacyMedia;
+            }
+            if c_strcmp(name, b"Switcher") == 0 {
+                return ParseState::LegacySwitcher;
+            }
+            if c_strcmp(name, b"SceneGenericPersistence") == 0 {
+                return ParseState::LegacyScenePersistence;
             }
         }
 
         ParseState::FbxHeaderExtension => {
-            if name == sp::FBXVersion.as_ptr() {
+            if name.as_ptr() == sp::FBXVersion.as_ptr() {
                 return ParseState::FbxVersion;
             }
-            if name == sp::SceneInfo.as_ptr() {
+            if name.as_ptr() == sp::SceneInfo.as_ptr() {
                 return ParseState::SceneInfo;
             }
         }
 
         ParseState::SceneInfo => {
-            if name == sp::Thumbnail.as_ptr() {
+            if name.as_ptr() == sp::Thumbnail.as_ptr() {
                 return ParseState::Thumbnail;
             }
         }
 
         ParseState::Objects => {
-            if name == sp::Model.as_ptr() {
+            if name.as_ptr() == sp::Model.as_ptr() {
                 return ParseState::Model;
             }
-            if name == sp::Geometry.as_ptr() {
+            if name.as_ptr() == sp::Geometry.as_ptr() {
                 return ParseState::Geometry;
             }
-            if name == sp::NodeAttribute.as_ptr() {
+            if name.as_ptr() == sp::NodeAttribute.as_ptr() {
                 return ParseState::NodeAttribute;
             }
-            if name == sp::AnimationCurve.as_ptr() {
+            if name.as_ptr() == sp::AnimationCurve.as_ptr() {
                 return ParseState::AnimationCurve;
             }
-            if name == sp::Deformer.as_ptr() {
+            if name.as_ptr() == sp::Deformer.as_ptr() {
                 return ParseState::Deformer;
             }
-            if name == sp::Pose.as_ptr() {
+            if name.as_ptr() == sp::Pose.as_ptr() {
                 return ParseState::Pose;
             }
-            if name == sp::Texture.as_ptr() {
+            if name.as_ptr() == sp::Texture.as_ptr() {
                 return ParseState::Texture;
             }
-            if name == sp::Video.as_ptr() {
+            if name.as_ptr() == sp::Video.as_ptr() {
                 return ParseState::Video;
             }
-            if name == sp::LayeredTexture.as_ptr() {
+            if name.as_ptr() == sp::LayeredTexture.as_ptr() {
                 return ParseState::LayeredTexture;
             }
-            if name == sp::SelectionNode.as_ptr() {
+            if name.as_ptr() == sp::SelectionNode.as_ptr() {
                 return ParseState::SelectionNode;
             }
-            if name == sp::Collection.as_ptr() {
+            if name.as_ptr() == sp::Collection.as_ptr() {
                 return ParseState::Collection;
             }
-            if name == sp::Audio.as_ptr() {
+            if name.as_ptr() == sp::Audio.as_ptr() {
                 return ParseState::Audio;
             }
             return ParseState::UnknownObject;
         }
 
         ParseState::Model | ParseState::Geometry => {
-            // SAFETY: `name` is a NUL-terminated interned parser name; its
-            // leading byte is readable.
-            if unsafe { *name } == b'L' {
-                if name == sp::LayerElementNormal.as_ptr() {
+            if name.first() == Some(&b'L') {
+                if name.as_ptr() == sp::LayerElementNormal.as_ptr() {
                     return ParseState::LayerElementNormal;
                 }
-                if name == sp::LayerElementBinormal.as_ptr() {
+                if name.as_ptr() == sp::LayerElementBinormal.as_ptr() {
                     return ParseState::LayerElementBinormal;
                 }
-                if name == sp::LayerElementTangent.as_ptr() {
+                if name.as_ptr() == sp::LayerElementTangent.as_ptr() {
                     return ParseState::LayerElementTangent;
                 }
-                if name == sp::LayerElementUV.as_ptr() {
+                if name.as_ptr() == sp::LayerElementUV.as_ptr() {
                     return ParseState::LayerElementUv;
                 }
-                if name == sp::LayerElementColor.as_ptr() {
+                if name.as_ptr() == sp::LayerElementColor.as_ptr() {
                     return ParseState::LayerElementColor;
                 }
-                if name == sp::LayerElementVertexCrease.as_ptr() {
+                if name.as_ptr() == sp::LayerElementVertexCrease.as_ptr() {
                     return ParseState::LayerElementVertexCrease;
                 }
-                if name == sp::LayerElementEdgeCrease.as_ptr() {
+                if name.as_ptr() == sp::LayerElementEdgeCrease.as_ptr() {
                     return ParseState::LayerElementEdgeCrease;
                 }
-                if name == sp::LayerElementSmoothing.as_ptr() {
+                if name.as_ptr() == sp::LayerElementSmoothing.as_ptr() {
                     return ParseState::LayerElementSmoothing;
                 }
-                if name == sp::LayerElementVisibility.as_ptr() {
+                if name.as_ptr() == sp::LayerElementVisibility.as_ptr() {
                     return ParseState::LayerElementVisibility;
                 }
-                if name == sp::LayerElementPolygonGroup.as_ptr() {
+                if name.as_ptr() == sp::LayerElementPolygonGroup.as_ptr() {
                     return ParseState::LayerElementPolygonGroup;
                 }
-                if name == sp::LayerElementHole.as_ptr() {
+                if name.as_ptr() == sp::LayerElementHole.as_ptr() {
                     return ParseState::LayerElementHole;
                 }
-                if name == sp::LayerElementMaterial.as_ptr() {
+                if name.as_ptr() == sp::LayerElementMaterial.as_ptr() {
                     return ParseState::LayerElementMaterial;
                 }
-                // SAFETY: `name` is a NUL-terminated interned parser name and the
-                // literal has at least 12 bytes — `strncmp`'s contract.
-                if unsafe { strncmp(name, b"LayerElement\0".as_ptr(), 12) } == 0 {
+                if name.starts_with(b"LayerElement") {
                     return ParseState::LayerElementOther;
                 }
             }
-            if name == sp::Shape.as_ptr() {
+            if name.as_ptr() == sp::Shape.as_ptr() {
                 return ParseState::Shape;
             }
         }
 
         ParseState::Deformer => {
-            // SAFETY: `name` is a NUL-terminated interned parser name and the
-            // literal is NUL-terminated — `strcmp`'s contract.
-            if unsafe { strcmp(name, b"AssociateModel\0".as_ptr()) } == 0 {
+            if c_strcmp(name, b"AssociateModel") == 0 {
                 return ParseState::AssociateModel;
             }
         }
 
         ParseState::LegacyMedia => {
-            if name == sp::Video.as_ptr() {
+            if name.as_ptr() == sp::Video.as_ptr() {
                 return ParseState::LegacyVideo;
             }
         }
@@ -5179,28 +5164,28 @@ pub(crate) unsafe fn update_parse_state(parent: ParseState, name: *const u8) -> 
         }
 
         ParseState::LegacyModel => {
-            if name == sp::GeometryUVInfo.as_ptr() {
+            if name.as_ptr() == sp::GeometryUVInfo.as_ptr() {
                 return ParseState::GeometryUvInfo;
             }
-            if name == sp::Link.as_ptr() {
+            if name.as_ptr() == sp::Link.as_ptr() {
                 return ParseState::LegacyLink;
             }
-            if name == sp::Channel.as_ptr() {
+            if name.as_ptr() == sp::Channel.as_ptr() {
                 return ParseState::Channel;
             }
-            if name == sp::Shape.as_ptr() {
+            if name.as_ptr() == sp::Shape.as_ptr() {
                 return ParseState::Shape;
             }
         }
 
         ParseState::Pose => {
-            if name == sp::PoseNode.as_ptr() {
+            if name.as_ptr() == sp::PoseNode.as_ptr() {
                 return ParseState::PoseNode;
             }
         }
 
         ParseState::Takes => {
-            if name == sp::Take.as_ptr() {
+            if name.as_ptr() == sp::Take.as_ptr() {
                 return ParseState::Take;
             }
         }
@@ -5210,13 +5195,13 @@ pub(crate) unsafe fn update_parse_state(parent: ParseState, name: *const u8) -> 
         }
 
         ParseState::TakeObject => {
-            if name == sp::Channel.as_ptr() {
+            if name.as_ptr() == sp::Channel.as_ptr() {
                 return ParseState::Channel;
             }
         }
 
         ParseState::Channel => {
-            if name == sp::Channel.as_ptr() {
+            if name.as_ptr() == sp::Channel.as_ptr() {
                 return ParseState::Channel;
             }
         }
@@ -5900,28 +5885,21 @@ pub(crate) fn is_array_node(
 
 // ufbx.c:8502-8599 `ufbxi_is_raw_string`
 #[inline(never)]
-pub(crate) unsafe fn is_raw_string(
-    uc: &Context,
-    parent: ParseState,
-    name: *const u8,
-    index: usize,
-) -> bool {
+pub(crate) fn is_raw_string(uc: &Context, parent: ParseState, name: &[u8], index: usize) -> bool {
     let _ = index;
 
     match parent {
         ParseState::Root => {
-            if name == sp::Model.as_ptr() {
+            if name.as_ptr() == sp::Model.as_ptr() {
                 return true;
             }
-            // SAFETY: `name` is a NUL-terminated interned parser name and the
-            // literal is NUL-terminated — `strcmp`'s contract.
-            if unsafe { strcmp(name, b"FileId\0".as_ptr()) } == 0 {
+            if c_strcmp(name, b"FileId") == 0 {
                 return true;
             }
         }
 
         ParseState::FbxHeaderExtension => {
-            if name == sp::SceneInfo.as_ptr() {
+            if name.as_ptr() == sp::SceneInfo.as_ptr() {
                 return true;
             }
         }
@@ -5937,119 +5915,111 @@ pub(crate) unsafe fn is_raw_string(
         }
 
         ParseState::Model => {
-            if name == sp::NodeAttributeName.as_ptr() {
+            if name.as_ptr() == sp::NodeAttributeName.as_ptr() {
                 return true;
             }
-            if name == sp::Name.as_ptr() {
+            if name.as_ptr() == sp::Name.as_ptr() {
                 return true;
             }
         }
 
         ParseState::Video => {
-            if name == sp::Content.as_ptr() {
+            if name.as_ptr() == sp::Content.as_ptr() {
                 return true;
             }
         }
 
         ParseState::Texture => {
-            // SAFETY: `name` is a NUL-terminated interned parser name and the
-            // literal is NUL-terminated — `strcmp`'s contract.
-            if unsafe { strcmp(name, b"TextureName\0".as_ptr()) } == 0 {
+            if c_strcmp(name, b"TextureName") == 0 {
                 return true;
             }
-            if name == sp::Media.as_ptr() {
+            if name.as_ptr() == sp::Media.as_ptr() {
                 return true;
             }
         }
 
         ParseState::Geometry => {
-            if name == sp::NodeAttributeName.as_ptr() {
+            if name.as_ptr() == sp::NodeAttributeName.as_ptr() {
                 return true;
             }
-            if name == sp::Name.as_ptr() {
+            if name.as_ptr() == sp::Name.as_ptr() {
                 return true;
             }
         }
 
         ParseState::NodeAttribute => {
-            if name == sp::NodeAttributeName.as_ptr() {
+            if name.as_ptr() == sp::NodeAttributeName.as_ptr() {
                 return true;
             }
-            if name == sp::Name.as_ptr() {
+            if name.as_ptr() == sp::Name.as_ptr() {
                 return true;
             }
         }
 
         ParseState::PoseNode => {
-            if name == sp::Node.as_ptr() {
+            if name.as_ptr() == sp::Node.as_ptr() {
                 return true;
             }
         }
 
         ParseState::SelectionNode => {
-            if name == sp::Node.as_ptr() {
+            if name.as_ptr() == sp::Node.as_ptr() {
                 return true;
             }
         }
 
         ParseState::UnknownObject => {
-            if name == sp::NodeAttributeName.as_ptr() {
+            if name.as_ptr() == sp::NodeAttributeName.as_ptr() {
                 return true;
             }
-            if name == sp::Name.as_ptr() {
+            if name.as_ptr() == sp::Name.as_ptr() {
                 return true;
             }
         }
 
         ParseState::Collection => {
-            // SAFETY: `name` is a NUL-terminated interned parser name and the
-            // literal is NUL-terminated — `strcmp`'s contract.
-            if unsafe { strcmp(name, b"Member\0".as_ptr()) } == 0 {
+            if c_strcmp(name, b"Member") == 0 {
                 return true;
             }
         }
 
         ParseState::Audio => {
-            if name == sp::Content.as_ptr() {
+            if name.as_ptr() == sp::Content.as_ptr() {
                 return true;
             }
         }
 
         ParseState::LegacyModel => {
-            if name == sp::Material.as_ptr() {
+            if name.as_ptr() == sp::Material.as_ptr() {
                 return true;
             }
-            if name == sp::Link.as_ptr() {
+            if name.as_ptr() == sp::Link.as_ptr() {
                 return true;
             }
-            if name == sp::Name.as_ptr() {
+            if name.as_ptr() == sp::Name.as_ptr() {
                 return true;
             }
         }
 
         ParseState::LegacySwitcher => {
-            // SAFETY: `name` is a NUL-terminated interned parser name and the
-            // literal is NUL-terminated — `strcmp`'s contract.
-            if unsafe { strcmp(name, b"CameraIndexName\0".as_ptr()) } == 0 {
+            if c_strcmp(name, b"CameraIndexName") == 0 {
                 return true;
             }
         }
 
         ParseState::LegacyScenePersistence => {
-            if name == sp::SceneInfo.as_ptr() {
+            if name.as_ptr() == sp::SceneInfo.as_ptr() {
                 return true;
             }
         }
 
         ParseState::Reference => {
-            // SAFETY: `name` is a NUL-terminated interned parser name and the
-            // literal is NUL-terminated — `strcmp`'s contract.
-            if unsafe { strcmp(name, b"Object\0".as_ptr()) } == 0 {
+            if c_strcmp(name, b"Object") == 0 {
                 return true;
             }
         }
 
-        ParseState::Take if name == sp::Model.as_ptr() => {
+        ParseState::Take if name.as_ptr() == sp::Model.as_ptr() => {
             return true;
         }
 
@@ -7031,7 +7001,7 @@ pub(crate) fn parse_toplevel_child_imp(
 
 // ufbx.c:11257-11334 `ufbxi_parse_toplevel`
 #[inline(never)]
-pub(crate) unsafe fn parse_toplevel(uc: &Context, name: *const u8) -> Result<(), Fail> {
+pub(crate) fn parse_toplevel(uc: &Context, name: *const u8) -> Result<(), Fail> {
     // C: `ufbxi_for(ufbxi_node, node, uc->top_nodes, uc->top_nodes_len)`
     // SAFETY: `top_nodes`/`top_nodes_len` describe `uc`'s own contiguous run of
     // cached top-level nodes; nothing in the walk below grows or pops that array,
@@ -7125,9 +7095,7 @@ pub(crate) unsafe fn parse_toplevel(uc: &Context, name: *const u8) -> Result<(),
 
         // If not we need to parse all the children of the node for later
         let mut num_children: u32 = 0;
-        // SAFETY: `name` is the node's NUL-terminated interned name —
-        // `update_parse_state`'s contract.
-        let state: ParseState = unsafe { update_parse_state(ParseState::Root, node_view.name()) };
+        let state: ParseState = update_parse_state(ParseState::Root, node_view.name_bytes());
         if uc.has_next_child() {
             loop {
                 if parse_toplevel_child_imp(uc, state, uc.tmp_view())? {
@@ -7180,9 +7148,7 @@ pub(crate) fn parse_toplevel_child<'a>(
         if tmp_buf.is_none() {
             buf_clear(uc.tmp_parse_view());
         }
-        // SAFETY: `top_node`'s `name` is its pooled NUL-terminated interned name
-        // — `update_parse_state`'s contract.
-        let state: ParseState = unsafe { update_parse_state(ParseState::Root, top_node.name()) };
+        let state: ParseState = update_parse_state(ParseState::Root, top_node.name_bytes());
         let buf: &BufView = match tmp_buf {
             Some(tmp_buf) => tmp_buf,
             None => uc.tmp_parse_view(),

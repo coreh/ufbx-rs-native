@@ -1833,9 +1833,7 @@ fn ascii_parse_node_rec(
         }
     }
 
-    // SAFETY: `update_parse_state` matches `node`'s interned `name` pointer
-    // against known node names.
-    let parse_state: ParseState = unsafe { update_parse_state(parent_state, node.name()) };
+    let parse_state: ParseState = update_parse_state(parent_state, node.name_bytes());
     // C: `ufbxi_value vals[UFBXI_MAX_NON_ARRAY_VALUES];` — left uninitialized;
     // only the `[0, num_values)` prefix written in the loop below is ever read
     // (by the `ufbxi_push_copy` at the end).
@@ -1941,10 +1939,7 @@ fn ascii_parse_node_rec(
                     // pool's own temp buffer, which the callee writes.
                     let str_bytes = unsafe { slice_from_ptr(str_, length) };
                     let hash: u32 = hash_string_check_ascii(str_bytes, &mut non_ascii);
-                    // SAFETY: `name` is the interned node name; `is_raw_string`
-                    // matches it against known raw-string node fields.
-                    let raw: bool =
-                        unsafe { is_raw_string(uc, parent_state, name, num_values as usize) };
+                    let raw: bool = is_raw_string(uc, parent_state, name_run, num_values as usize);
                     push_sanitized_string(
                         uc.string_pool_view(),
                         // SAFETY: `v` is a live `vals` slot; `&raw mut (*v).s`
@@ -2417,10 +2412,8 @@ fn ascii_parse_node_rec(
                 }
 
                 // TODO: Split these further
-                // SAFETY: `thread_pool_mut_ptr` is `uc`'s own live thread pool.
-                let task: *mut Task = unsafe {
-                    thread_pool_create_task(uc.thread_pool_mut_ptr(), ascii_array_task_fn)
-                };
+                let task: *mut Task =
+                    thread_pool_create_task(uc.thread_pool_view(), ascii_array_task_fn);
                 if !task.is_null() {
                     // SAFETY: `task` is the live created task; `t` is the fully
                     // initialized local task, copied into `tmp_buf` (a live buf) and
@@ -2430,10 +2423,10 @@ fn ascii_parse_node_rec(
                     }
                     // SAFETY: `task` is the live created task; reads back its `data`.
                     ufbxi_check!(uc, !unsafe { (*task).data }.is_null(), "task->data");
-                    // SAFETY: `thread_pool_mut_ptr` is `uc`'s own live thread pool;
-                    // `task` is the populated task to enqueue.
+                    // SAFETY: `task->data` is the `AsciiArrayTask` that
+                    // `ascii_array_task_fn` expects.
                     unsafe {
-                        thread_pool_run_task(uc.thread_pool_mut_ptr(), task);
+                        thread_pool_run_task(uc.thread_pool_view(), task);
                     }
                 } else {
                     ufbxi_check_msg!(

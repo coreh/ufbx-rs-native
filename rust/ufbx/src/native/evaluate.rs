@@ -828,15 +828,14 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
 
     ufbxi_check!(
         uc,
-        // SAFETY: every argument is one of `uc`'s own fields — thread pool,
-        // error slot, temp allocator and `opts.thread_opts` — all live for the
-        // `&Context` borrow.
+        // SAFETY: the error slot and temp allocator are `uc`'s own fields, so
+        // they live as long as its pool; the callbacks are the user's.
         unsafe {
             thread_pool_init(
-                uc.thread_pool_mut_ptr(),
-                uc.error_mut_ptr(),
-                uc.ator_tmp_mut_ptr(),
-                uc.opts_view().thread_opts_ptr(),
+                uc.thread_pool_view(),
+                uc.error_view(),
+                uc.ator_tmp_view(),
+                uc.opts_view().thread_opts_view(),
             )
         }
         .is_ok(),
@@ -1196,7 +1195,7 @@ pub(crate) fn free_temp(uc: &Context) {
     // SAFETY: `thread_pool` is uc's own thread pool, valid by construction, and
     // this teardown is its last use (mirrors C `ufbxi_free_temp`).
     unsafe {
-        thread_pool_free(uc.thread_pool_mut_ptr());
+        thread_pool_free(uc.thread_pool_view());
     }
 
     // SAFETY: single teardown — `free_temp` is reached exactly once per load
@@ -2082,9 +2081,10 @@ pub(crate) unsafe fn evaluate_props(
             }
             if aprop_view.prop_name_view().data() != prop.name().data {
                 while std::ptr::eq(aprop_view.element_target_ptr(), element)
-                    // SAFETY: both names are string-pool `ufbx_string`s, which
-                    // are stored NUL-terminated.
-                    && unsafe { strcmp(aprop_view.prop_name_view().data(), prop.name().data) } < 0
+                    && c_strcmp(
+                        aprop_view.prop_name_view().bytes(),
+                        prop.name_view().bytes(),
+                    ) < 0
                 {
                     // SAFETY: the condition just matched a non-sentinel entry of
                     // the run, so the next slot is still inside it; `aprop`

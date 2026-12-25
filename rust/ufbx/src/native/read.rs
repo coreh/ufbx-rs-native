@@ -4110,8 +4110,6 @@ pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -
     let mut num_tangents_read: usize = 0;
     // C: `ufbxi_for (ufbxi_node, n, node->children, node->num_children)`
     for n in node.children_iter() {
-        // SAFETY: `n.name()` is a NUL-terminated interned parse-tree name, so
-        // its first byte is readable.
         if unsafe { *n.name().add(0) } != b'L' {
             // All names start with 'LayerElement*'
             continue;
@@ -4589,9 +4587,7 @@ pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -
                     )
                 }?;
             }
-        // SAFETY: `n.name()` is a NUL-terminated interned parse-tree name, so
-        // the comparison stops at its terminator, within 12 bytes or earlier.
-        } else if unsafe { strncmp(n.name(), b"LayerElement\0".as_ptr(), 12) } == 0 {
+        } else if n.name_bytes().starts_with(b"LayerElement") {
             // Make sure the name has no internal zero bytes
             // SAFETY: `n.name()` spans `n.name_len()` readable bytes before its
             // terminator.
@@ -4625,8 +4621,7 @@ pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -
                 if unsafe { *prop_name.data.add(prop_name.length - 1) } == b'_' {
                     prop_name.length -= 1;
                 }
-            // SAFETY: `n.name()` is a NUL-terminated interned parse-tree name.
-            } else if unsafe { strcmp(n.name(), b"LayerElementTexture\0".as_ptr()) } == 0 {
+            } else if c_strcmp(n.name_bytes(), b"LayerElementTexture") == 0 {
                 prop_name.data = b"Diffuse\0".as_ptr();
                 prop_name.length = 7;
             }
@@ -7574,16 +7569,8 @@ crate::native::zeroed::zeroable_struct! {
 }
 
 // ufbx.c:15212-15317 `ufbxi_read_objects_threaded`
-//
-// Stays `unsafe fn`: it drives the thread pool. `ufbxi_thread_pool` is read and
-// written by pool threads while this loop runs, so it is reached ONLY through
-// raw field projections (never a view or a whole-struct reference), and the
-// ASCII source window is retargeted at `uc->read_buffer` by raw pointer
-// arithmetic. The obligation that all of that state is coherent — in particular
-// that `tmp_buf` is not cleared while a batch still refers to it — is a
-// whole-function invariant with no narrow seam to name.
 #[inline(never)]
-pub(crate) unsafe fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
+pub(crate) fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
     uc.set_parse_threaded(true);
 
     let mut parsed_to_end = false;
@@ -7600,8 +7587,7 @@ pub(crate) unsafe fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
         // makes no aliasing claim, so the element is addressed in place at each
         // use rather than bound to a `&mut` held live across the pool calls.
 
-        // SAFETY: `uc.thread_pool_mut_ptr()` is uc's own live `thread_pool`.
-        unsafe { thread_pool_wait_group(uc.thread_pool_mut_ptr()) }?;
+        thread_pool_wait_group(uc.thread_pool_view())?;
 
         if batches[batch_index].num_nodes > 0 {
             // C: `ufbxi_for_ptr(ufbxi_node, p_node, batch->nodes, batch->num_nodes)`
@@ -7701,19 +7687,12 @@ pub(crate) unsafe fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
 
         if !parsed_to_end {
             let mut num_nodes: usize = 0;
-            // SAFETY: `uc.get()` is the live, initialized context this call runs
-            // on; pool threads read and write the same `thread_pool`, so these
-            // are raw field projections, never a view over the sub-struct.
-            let (task_start, mut max_tasks): (u32, u32) = unsafe {
-                (
-                    (*uc.get()).thread_pool.start_index,
-                    (*uc.get()).thread_pool.num_tasks / THREAD_GROUP_COUNT as u32,
-                )
-            };
-            // SAFETY: `uc.thread_pool_mut_ptr()` is uc's own live `thread_pool`.
-            max_tasks = min32(max_tasks, unsafe {
-                thread_pool_available_tasks(uc.thread_pool_mut_ptr())
-            });
+            let task_start: u32 = uc.thread_pool_view().start_index();
+            let mut max_tasks: u32 = uc.thread_pool_view().num_tasks() / THREAD_GROUP_COUNT as u32;
+            max_tasks = min32(
+                max_tasks,
+                thread_pool_available_tasks(uc.thread_pool_view()),
+            );
             let max_memory: usize =
                 uc.opts_view().thread_opts_view().memory_limit() / THREAD_GROUP_COUNT;
 
@@ -7735,10 +7714,7 @@ pub(crate) unsafe fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
                 );
                 num_nodes += 1;
 
-                // SAFETY: as for the `start_index` read above — a raw field
-                // projection into the pool-shared `thread_pool`.
-                let num_tasks: u32 =
-                    unsafe { (*uc.get()).thread_pool.start_index }.wrapping_sub(task_start);
+                let num_tasks: u32 = uc.thread_pool_view().start_index().wrapping_sub(task_start);
                 if num_tasks >= max_tasks {
                     break;
                 }
@@ -7753,16 +7729,13 @@ pub(crate) unsafe fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
             batches[batch_index].nodes =
                 tmp_buf.push_pop::<*mut Node>(uc.tmp_stack_view(), num_nodes);
             ufbxi_check!(uc, !batches[batch_index].nodes.is_null(), "batch->nodes");
-            // SAFETY: as for the `start_index` read above — a raw field
-            // projection into the pool-shared `thread_pool`.
-            batches[batch_index].task_index = unsafe { (*uc.get()).thread_pool.start_index };
+            batches[batch_index].task_index = uc.thread_pool_view().start_index();
         }
 
         // Not safe to refer to this buffer anymore
         uc.ascii_view().set_src_is_retained(false);
 
-        // SAFETY: `uc.thread_pool_mut_ptr()` is uc's own live `thread_pool`.
-        unsafe { thread_pool_flush_group(uc.thread_pool_mut_ptr()) };
+        thread_pool_flush_group(uc.thread_pool_view());
 
         if batches[batch_index].num_nodes == 0 {
             empty_count += 1;
@@ -7771,8 +7744,7 @@ pub(crate) unsafe fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
         batch_index = (batch_index + 1) % THREAD_GROUP_COUNT;
     }
 
-    // SAFETY: `uc.thread_pool_mut_ptr()` is uc's own live `thread_pool`.
-    unsafe { thread_pool_wait_all(uc.thread_pool_mut_ptr()) }?;
+    thread_pool_wait_all(uc.thread_pool_view())?;
 
     uc.set_parse_threaded(false);
 
@@ -8868,18 +8840,12 @@ pub(crate) fn supports_version(version: u32) -> bool {
 #[inline(never)]
 pub(crate) fn read_root(uc: &Context) -> Result<(), Fail> {
     // FBXHeaderExtension: Some metadata (optional)
-    // SAFETY: every `parse_toplevel` in this function names a static pooled
-    // top-level section (or NULL, meaning "no such section") and drives uc's
-    // own parse state.
-    unsafe { parse_toplevel(uc, sp::FBXHeaderExtension.as_ptr())? };
+    parse_toplevel(uc, sp::FBXHeaderExtension.as_ptr())?;
     read_header_extension(uc)?;
 
     // The ASCII exporter version is stored in top-level
     if uc.exporter() == Exporter::BlenderAscii {
-        // SAFETY: static pooled section name; `top_node_view()` yields the
-        // parsed top-level node as a NodeView, and the out-param is uc's own
-        // metadata `creator` string slot.
-        unsafe { parse_toplevel(uc, sp::Creator.as_ptr())? };
+        parse_toplevel(uc, sp::Creator.as_ptr())?;
         if let Some(top_node) = uc.top_node_view() {
             if let Some(got) = get_val1::<Checked<String>>(top_node) {
                 // SAFETY: `creator_mut_ptr()` addresses uc's own metadata `creator` slot.
@@ -8900,8 +8866,7 @@ pub(crate) fn read_root(uc: &Context) -> Result<(), Fail> {
 
     // Document: Read root ID
     if uc.version() >= 7000 {
-        // SAFETY: static pooled section name (see above).
-        unsafe { parse_toplevel(uc, sp::Documents.as_ptr())? };
+        parse_toplevel(uc, sp::Documents.as_ptr())?;
         read_document(uc)?;
     } else {
         // Pre-7000: Root node has a specific type-name pair "Model::Scene"
@@ -8966,13 +8931,11 @@ pub(crate) fn read_root(uc: &Context) -> Result<(), Fail> {
     }
 
     // Definitions: Object type counts and property templates (optional)
-    // SAFETY: static pooled section name (see above).
-    unsafe { parse_toplevel(uc, sp::Definitions.as_ptr())? };
+    parse_toplevel(uc, sp::Definitions.as_ptr())?;
     read_definitions(uc)?;
 
     // Objects: Actual scene data
-    // SAFETY: static pooled section name (see above).
-    unsafe { parse_toplevel(uc, sp::Objects.as_ptr())? };
+    parse_toplevel(uc, sp::Objects.as_ptr())?;
     if !uc.sure_fbx() {
         // If the file is a bit iffy about being a real FBX file reject it if
         // even the objects are not found.
@@ -8983,34 +8946,28 @@ pub(crate) fn read_root(uc: &Context) -> Result<(), Fail> {
             "uc->top_node"
         );
     }
-    // SAFETY: reading uc's own `thread_pool.enabled` flag; the threaded reader
-    // is entered only with that pool live, which is its own precondition.
-    if unsafe { (*uc.get()).thread_pool.enabled } {
-        unsafe { read_objects_threaded(uc)? };
+    if uc.thread_pool_view().enabled() {
+        read_objects_threaded(uc)?;
     } else {
         read_objects(uc)?;
     }
 
     // Connections: Relationships between nodes
-    // SAFETY: static pooled section name (see above).
-    unsafe { parse_toplevel(uc, sp::Connections.as_ptr())? };
+    parse_toplevel(uc, sp::Connections.as_ptr())?;
     read_connections(uc)?;
 
     // Takes: Pre-7000 animation data
-    // SAFETY: static pooled section name (see above).
-    unsafe { parse_toplevel(uc, sp::Takes.as_ptr())? };
+    parse_toplevel(uc, sp::Takes.as_ptr())?;
     read_takes(uc)?;
 
     // Check if there's a top-level GlobalSettings that we skimmed over
-    // SAFETY: static pooled section name (see above).
-    unsafe { parse_toplevel(uc, sp::GlobalSettings.as_ptr())? };
+    parse_toplevel(uc, sp::GlobalSettings.as_ptr())?;
     if let Some(top_node) = uc.top_node_view() {
         read_global_settings(uc, top_node)?;
     }
 
     // Version5: Pre-6000 settings
-    // SAFETY: static pooled section name (see above).
-    unsafe { parse_toplevel(uc, sp::Version5.as_ptr())? };
+    parse_toplevel(uc, sp::Version5.as_ptr())?;
     if let Some(top_node) = uc.top_node_view() {
         let settings = find_child_strcmp(top_node, b"Settings");
         if let Some(settings) = settings {
@@ -9020,8 +8977,7 @@ pub(crate) fn read_root(uc: &Context) -> Result<(), Fail> {
 
     // Force parsing all the nodes by parsing a toplevel that cannot be found
     if uc.opts_view().retain_dom() {
-        // SAFETY: a NULL name is the documented "no such section" request.
-        unsafe { parse_toplevel(uc, core::ptr::null())? };
+        parse_toplevel(uc, core::ptr::null())?;
     }
 
     Ok(())
@@ -10178,9 +10134,7 @@ pub(crate) fn read_legacy_root(uc: &Context) -> Result<(), Fail> {
             read_takes(uc)?;
         } else if node.name() == sp::Model.as_ptr() {
             read_legacy_model(uc, node)?;
-        // SAFETY: `node.name()` is a pooled NUL-terminated string and the
-        // literal is NUL-terminated too, so the C compare stays in bounds.
-        } else if unsafe { strcmp(node.name(), b"Settings\0".as_ptr()) } == 0 {
+        } else if c_strcmp(node.name_bytes(), b"Settings") == 0 {
             read_legacy_settings(uc, node)?;
         }
     }

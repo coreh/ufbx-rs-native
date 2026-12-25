@@ -5588,14 +5588,18 @@ pub(crate) fn finalize_shader_texture<'a>(
     // `uint32_t` C stores and only transmuted once the range check passed.
     let mut type_: u32 = SHADER_TEXTURE_TYPE_COUNT;
 
-    // SAFETY: `max_texture` is an interned (NUL-terminated) string compared
-    // against NUL-terminated literals.
-    if unsafe { strcmp(max_texture.data, b"MULTIOUTPUT_TO_OSLMap\0".as_ptr()) } == 0
+    if c_strcmp(
+        View::<String, Const>::from_ref(&max_texture).bytes(),
+        b"MULTIOUTPUT_TO_OSLMap",
+    ) == 0
         || classid == 0x896ef2fc44bd743f
     {
         type_ = ShaderTextureType::SelectOutput as u32;
     // SAFETY: as above.
-    } else if unsafe { strcmp(max_texture.data, b"OSLMap\0".as_ptr()) } == 0
+    } else if c_strcmp(
+        View::<String, Const>::from_ref(&max_texture).bytes(),
+        b"OSLMap",
+    ) == 0
         || classid == 0x7f9a7b9d6fcdf00d
     {
         type_ = ShaderTextureType::Osl as u32;

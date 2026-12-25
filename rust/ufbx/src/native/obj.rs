@@ -41,7 +41,7 @@ use crate::native::buf::{buf_free, pop, BufView};
 use crate::native::error::Fail;
 #[cfg(feature = "obj")]
 use crate::native::error::{
-    memchr, memcmp, set_err_info, strcmp, ufbxi_check, ufbxi_fail_msg, EMPTY_CHAR,
+    c_strcmp, memchr, memcmp, set_err_info, ufbxi_check, ufbxi_fail_msg, EMPTY_CHAR,
 };
 #[cfg(not(feature = "obj"))]
 use crate::native::error::{ufbxi_fail_msg, ufbxi_fmt_err_info};
@@ -2155,9 +2155,7 @@ pub(crate) unsafe fn obj_parse_prop(
     if num_reals > 0 {
         flags = PropFlags::VALUE_REAL.raw() << (num_reals - 1);
     } else {
-        // SAFETY: the prop's `value_str` is either an interned pool string or
-        // `EMPTY_CHAR`, NUL-terminated either way, as are the two literals.
-        if unsafe { strcmp(prop.value_str().data, b"on\0".as_ptr()) } == 0 {
+        if c_strcmp(prop.value_str_view().bytes(), b"on") == 0 {
             prop.set_value_int(1);
             // C: `prop->value_real = 1.0f;` — the first `ufbx_real` of the
             // value union (`value_vec4.x` in the generated struct).
@@ -2165,8 +2163,7 @@ pub(crate) unsafe fn obj_parse_prop(
             value_vec4.x = 1.0f32 as Real;
             prop.set_value_vec4(value_vec4);
             flags |= PropFlags::VALUE_INT.raw();
-        // SAFETY: as for the `"on"` comparison above.
-        } else if unsafe { strcmp(prop.value_str().data, b"off\0".as_ptr()) } == 0 {
+        } else if c_strcmp(prop.value_str_view().bytes(), b"off") == 0 {
             prop.set_value_int(0);
             let mut value_vec4: Vec4 = prop.value_vec4();
             value_vec4.x = 0.0f32 as Real;
