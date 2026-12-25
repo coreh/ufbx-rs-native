@@ -38,6 +38,7 @@
 use crate::generated::{Error, ErrorFrame, ErrorType, Panic};
 use crate::native::platform::{min_sz, ufbx_assert, ufbxi_ignore};
 use crate::native::printf::{vprint, PrintArg, PrintBuffer};
+use crate::native::view::Run;
 use crate::native::view::{
     view_project, view_raw_mut, view_raw_shared, view_read_shared, view_write, Mode, View,
 };
@@ -94,11 +95,15 @@ impl FailStr {
     }
 }
 
-// `Option<FailStr>` -> raw pointer, null for `None` (the no-stack / no-message
-// paths where C passes a null `const char *`).
-#[inline(always)]
-fn fail_str_ptr(s: Option<FailStr>) -> *const u8 {
-    s.map_or(core::ptr::null(), FailStr::as_ptr)
+/// C: the `ufbx_string` for a `const char *` literal, cut at its first NUL.
+fn literal_string(bytes: &'static [u8]) -> String {
+    let length = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_static(bytes, length)
+}
+
+/// The NUL-terminated message without its terminator.
+fn cut_at_nul(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]
 }
 
 // ufbx.h:163-165 (array extents of the public error/panic types)
@@ -188,6 +193,25 @@ pub(crate) fn memcmp(a: &[u8], b: &[u8]) -> i32 {
     0
 }
 
+/// [`memcmp`] over bounded byte runs, for untyped arena values.
+#[cfg_attr(not(feature = "subdivision"), allow(dead_code))]
+pub(crate) fn memcmp_run(
+    a: crate::native::view::Run<'_, u8, crate::native::view::Const>,
+    b: crate::native::view::Run<'_, u8, crate::native::view::Const>,
+) -> i32 {
+    assert_eq!(a.len(), b.len());
+    let mut i: usize = 0;
+    while i < a.len() {
+        let ca = a.copy_at(i);
+        let cb = b.copy_at(i);
+        if ca != cb {
+            return ca as i32 - cb as i32;
+        }
+        i += 1;
+    }
+    0
+}
+
 // C `memchr` semantics: return a pointer to the first occurrence of `c` in the
 // byte span `s`, or NULL if there is none.
 pub(crate) fn memchr(s: &[u8], c: u8) -> *const u8 {
@@ -199,26 +223,6 @@ pub(crate) fn memchr(s: &[u8], c: u8) -> *const u8 {
         i += 1;
     }
     core::ptr::null()
-}
-
-// C `strncmp` semantics: compare at most `n` bytes as unsigned chars, stopping
-// at the first NUL; returns the difference at the first mismatch (only the
-// ==0 / !=0 result is consumed in ufbx.c).
-pub(crate) unsafe fn strncmp(a: *const u8, b: *const u8, n: usize) -> i32 {
-    let mut i: usize = 0;
-    while i < n {
-        // SAFETY: the caller's contract is that `a` and `b` are readable for
-        // `n` bytes or up to a NUL, whichever comes first; `i < n` holds here
-        // and the loop exits at the first NUL.
-        let ca = unsafe { *a.add(i) };
-        // SAFETY: same bounded/NUL-terminated contract, on `b`.
-        let cb = unsafe { *b.add(i) };
-        if ca != cb || ca == 0 {
-            return ca as i32 - cb as i32;
-        }
-        i += 1;
-    }
-    0
 }
 
 // ufbx.c:387-397 `ufbxi_panic_handler` (the default `ufbx_panic_handler`).
@@ -235,30 +239,24 @@ pub(crate) fn set_user_panic_handler(f: fn(&str)) {
     USER_PANIC_HANDLER.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
-pub(crate) unsafe fn panic_handler(message: *const u8) {
+// `message` is NUL-terminated like C's `const char *`.
+pub(crate) fn panic_handler(message: &[u8]) {
     let user = USER_PANIC_HANDLER.load(core::sync::atomic::Ordering::Acquire);
     if user != 0 {
         // SAFETY: the stored value is nonzero, and `set_user_panic_handler` is
         // the only writer — it stores a `fn(&str)` cast to `usize`.
         let f: fn(&str) = unsafe { core::mem::transmute(user) };
-        // SAFETY: the caller's contract is that `message` is NUL-terminated, so
-        // `strlen` reads in bounds and the run it measures is readable.
-        let bytes = unsafe { core::slice::from_raw_parts(message, strlen(message)) };
-        f(&std::string::String::from_utf8_lossy(bytes));
+        f(&std::string::String::from_utf8_lossy(cut_at_nul(message)));
         return;
     }
-    // SAFETY: `message` carries this fn's own NUL-terminated contract, which is
-    // exactly what `default_panic_handler` requires of its parameter.
-    unsafe { default_panic_handler(message) }
+    default_panic_handler(message)
 }
 
-unsafe fn default_panic_handler(message: *const u8) {
+fn default_panic_handler(message: &[u8]) {
     // C: fprintf(stderr, "ufbx panic: %s\n", message);
     // (slice use is confined to the stderr IO boundary)
     use std::io::Write;
-    // SAFETY: the caller's contract is that `message` is NUL-terminated, so
-    // `strlen` reads in bounds and the run it measures is readable.
-    let bytes = unsafe { core::slice::from_raw_parts(message, strlen(message)) };
+    let bytes = cut_at_nul(message);
     let mut stderr = std::io::stderr().lock();
     let _ = stderr.write_all(b"ufbx panic: ");
     let _ = stderr.write_all(bytes);
@@ -322,8 +320,7 @@ pub(crate) fn panicf_imp(panic: Option<&mut Panic>, fmt: FailStr, args: &[PrintA
         None => {
             let mut message = [0u8; PANIC_MESSAGE_LENGTH];
             vsnprintf(&mut message, fmt.as_bytes(), args);
-            // SAFETY: `vsnprintf` NUL-terminated the local message.
-            unsafe { panic_handler(message.as_ptr()) };
+            panic_handler(&message);
         }
     }
 }
@@ -393,31 +390,18 @@ pub(crate) fn fail_imp_err(
     func: Option<FailStr>,
     line: u32,
 ) -> i32 {
-    let mut cond: *const u8 = fail_str_ptr(cond);
-    let func: *const u8 = fail_str_ptr(func);
-    // SAFETY: `cond` is non-null on the right of the `&&`, and it comes from a
-    // `FailStr` — a NUL-terminated 'static run — so the first byte is readable.
-    if !cond.is_null() && unsafe { *cond } == b'$' {
+    // `FailStr` runs are NUL-terminated.
+    let mut cond: Option<&'static [u8]> = cond.map(FailStr::as_bytes);
+    if let Some(msg) = cond.filter(|cond| cond[0] == b'$') {
         let description = err.description_view();
         if description.data().is_null() {
-            // SAFETY: the leading byte read above is `'$'`, so the FailStr run
-            // holds at least one more byte (its NUL), and `strlen` then walks
-            // that same NUL-terminated run.
-            let description_data = unsafe { cond.add(1) };
-            let description_length = unsafe { strlen(description_data) };
-            // SAFETY: `description_data` is the `FailStr` run past its `'$'`:
-            // `description_length` bytes of a NUL-terminated 'static ASCII
-            // literal.
-            description.set(unsafe { String::new_c(description_data, description_length) });
+            description.set(literal_string(&msg[1..]));
         }
 
         #[cfg(feature = "error-stack")]
         {
             // Skip the description part if adding to a stack
-            // SAFETY: a `'$'`-prefixed FailStr is the packed `$desc\0cond\0`
-            // form, so the byte after the description's NUL — the offset
-            // `strlen(cond) + 1` lands on — is still inside the same run.
-            cond = unsafe { cond.add(strlen(cond) + 1) };
+            cond = Some(&msg[cut_at_nul(msg).len() + 1..]);
         }
     }
 
@@ -425,27 +409,17 @@ pub(crate) fn fail_imp_err(
     // break at the first error
     #[cfg(feature = "error-stack")]
     {
-        ufbx_assert!(!cond.is_null());
-        ufbx_assert!(!func.is_null());
+        ufbx_assert!(cond.is_some());
+        ufbx_assert!(func.is_some());
         let stack_size = err.stack_size();
         if (stack_size as usize) < ERROR_STACK_MAX_DEPTH {
             // C: `&err->stack[err->stack_size++]` — decomposed.
             let frame = err.stack_frame_view(stack_size as usize);
             err.set_stack_size(stack_size + 1);
-            let description = frame.description_view();
-            let function = frame.function_view();
-            // SAFETY (both `strlen` calls): `cond` and `func` are non-null
-            // (asserted above) and come from `FailStr` carriers, whose
-            // invariant is a NUL-terminated 'static run.
-            let description_data = cond;
-            let description_length = unsafe { strlen(description_data) };
-            // SAFETY: `cond` is a `FailStr` — a NUL-terminated 'static ASCII
-            // literal of `description_length` bytes.
-            description.set(unsafe { String::new_c(description_data, description_length) });
-            let function_data = func;
-            let function_length = unsafe { strlen(function_data) };
-            // SAFETY: `func` is a `FailStr`, as for the description above.
-            function.set(unsafe { String::new_c(function_data, function_length) });
+            frame.description_view().set(literal_string(cond.unwrap()));
+            frame
+                .function_view()
+                .set(literal_string(func.unwrap().as_bytes()));
             frame.set_source_line(line);
         }
     }
@@ -544,38 +518,19 @@ pub(crate) fn clean_string_utf8(str_: &mut [u8]) {
 // ufbx.c:3503-3513 `ufbxi_set_err_info`
 // C's nullable `ufbx_error *err` is an `Option<&ErrorView>`; the `!err`
 // early-out is the `None` arm.
-//
-// # Safety
-// `data` must be readable for `length` bytes — or, when `length` is
-// `usize::MAX` (C's `SIZE_MAX` sentinel), NUL-terminated. That extent is a
-// caller promise no parameter type carries.
+// `data` carries its length, so C's `length == SIZE_MAX` ("measure it") arm is
+// left to the caller.
 #[inline(never)]
-pub(crate) unsafe fn set_err_info(err: Option<&ErrorView>, data: *const u8, mut length: usize) {
+pub(crate) fn set_err_info(err: Option<&ErrorView>, data: &[u8]) {
     let Some(err) = err else {
         return;
     };
 
-    if length == usize::MAX {
-        // SAFETY: `usize::MAX` is C's `SIZE_MAX` sentinel meaning "measure it",
-        // which callers only pass for a NUL-terminated `data`.
-        length = unsafe { strlen(data) };
-    }
-    let info = err.info_mut_ptr();
-    let to_copy = min_sz(ERROR_INFO_LENGTH - 1, length);
-    // SAFETY: `to_copy <= length`, so the source run is readable per this fn's
-    // `data`/`length` contract; `info` is the error's own ERROR_INFO_LENGTH
-    // buffer, inside the live `Error` the view was minted over (its mint
-    // invariant), and `to_copy <= ERROR_INFO_LENGTH - 1`. The two buffers are
-    // distinct objects, so the copy is non-overlapping.
-    unsafe { core::ptr::copy_nonoverlapping(data, info, to_copy) };
-    // SAFETY: `to_copy <= ERROR_INFO_LENGTH - 1`, so this NUL lands on the last
-    // byte of the info buffer at worst.
-    unsafe { *info.add(to_copy) = b'\0' };
-    err.set_info_length(to_copy);
-    // SAFETY: `info` is writable for `info_length` bytes with the terminating
-    // NUL written just above at `info[info_length]`.
-    let info = unsafe { core::slice::from_raw_parts_mut(info, err.info_length()) };
-    clean_string_utf8(info);
+    let mut info = [0u8; ERROR_INFO_LENGTH];
+    let to_copy = min_sz(ERROR_INFO_LENGTH - 1, data.len());
+    info[..to_copy].copy_from_slice(&data[..to_copy]);
+    clean_string_utf8(&mut info[..to_copy]);
+    err.set_info(&info, to_copy);
 }
 
 // ufbx.c:3515-3524 `ufbxi_fmt_err_info` (variadic entry point — see
@@ -589,15 +544,10 @@ pub(crate) fn fmt_err_info(err: Option<&ErrorView>, fmt: FailStr, args: &[PrintA
         return;
     };
 
-    let info = err.info_mut_ptr() as *mut core::mem::MaybeUninit<[u8; ERROR_INFO_LENGTH]>;
-    // C leaves the bytes past the message as they were; zeroed here.
-    // SAFETY: `info` is the error's own ERROR_INFO_LENGTH buffer, inside the
-    // live `Error` the view was minted over (its mint invariant), and nothing
-    // else reaches it while this borrow lives.
-    let info: &mut [u8; ERROR_INFO_LENGTH] = unsafe { (*info).write([0; ERROR_INFO_LENGTH]) };
-    let info_length = vsnprintf(info, fmt.as_bytes(), args) as usize;
-    err.set_info_length(info_length);
+    let mut info = [0u8; ERROR_INFO_LENGTH];
+    let info_length = vsnprintf(&mut info, fmt.as_bytes(), args) as usize;
     clean_string_utf8(&mut info[..info_length]);
+    err.set_info(&info, info_length);
 }
 
 // Call-site wrapper building the `&[PrintArg]` argument pack.
@@ -622,11 +572,7 @@ pub(crate) fn clear_error(err: Option<&ErrorView>) {
     let description = err.description_view();
     description.set(String::empty());
     err.set_stack_size(0);
-    // SAFETY: writing the first byte of the error's own info buffer, which is
-    // ERROR_INFO_LENGTH (>= 1) bytes long and sits inside the live `Error` this
-    // view was minted from (the view's write-capable mint invariant).
-    unsafe { *err.info_mut_ptr() = b'\0' };
-    err.set_info_length(0);
+    err.set_info(&[0; ERROR_INFO_LENGTH], 0);
 }
 
 // ufbx.c:3537-3546
@@ -1161,13 +1107,12 @@ pub(crate) fn fix_error_type(
     p_error: Option<&ErrorView>,
 ) {
     let desc_ptr = error.description_view().data();
-    let desc: &[u8] = if desc_ptr.is_null() {
+    let desc: &'static [u8] = if desc_ptr.is_null() {
         default_desc
     } else {
-        // SAFETY: the recorded description is always a NUL-terminated 'static
-        // run from a `FailStr`, so `strlen` finds its terminator and the run
-        // stays live for this whole fn.
-        unsafe { crate::prelude::slice_from_ptr(desc_ptr, strlen(desc_ptr)) }
+        // SAFETY: a recorded description comes from a `FailStr` or another
+        // NUL-terminated 'static literal.
+        unsafe { crate::prelude::slice_from_ptr(desc_ptr, strlen(desc_ptr) + 1) }
     };
     error.set_type_(ErrorType::Unknown);
     if c_strcmp(desc, b"Out of memory\0") == 0 {
@@ -1215,28 +1160,9 @@ pub(crate) fn fix_error_type(
     }
     // C: `error->description.length = strlen(desc);` — the default literal
     // carries its trailing NUL inside the slice, so cut at the first NUL.
-    let description_data = desc.as_ptr();
-    let description_length = desc.iter().position(|&b| b == 0).unwrap_or(desc.len());
-    error
-        .description_view()
-        // SAFETY: `desc` is one of the 'static ASCII description literals
-        // matched above (or the error's own interned description), cut at its
-        // first NUL.
-        .set(unsafe { String::new_c(description_data, description_length) });
+    error.description_view().set(literal_string(desc));
     if let Some(p_error) = p_error {
-        // memcpy(p_error, error, sizeof(ufbx_error));
-        // Every call site passes two distinct objects (the context error vs.
-        // the caller's out-slot), which `debug_assert_ne!` pins down; the copy
-        // itself is a `copy` (memmove), not `copy_nonoverlapping`, so that the
-        // SAFE signature carries no unwritable non-overlap obligation — a
-        // shared `&ErrorView` cannot express distinctness, and the two
-        // primitives agree byte-for-byte whenever the slots are disjoint.
-        debug_assert_ne!(error.get(), p_error.get());
-        // SAFETY: both views were minted over live, write-capable `Error`
-        // objects (the `View::from_ptr` contract), so each addresses
-        // `size_of::<Error>()` accessible bytes; `copy` is defined for any
-        // overlap, so no aliasing precondition is left to the caller.
-        unsafe { core::ptr::copy(error.get() as *const Error, p_error.get(), 1) };
+        p_error.write_value(error.copied());
     }
 }
 
@@ -1247,12 +1173,7 @@ pub(crate) fn fix_error_type(
 #[inline(never)]
 pub(crate) fn uninitialized_options(p_error: Option<&ErrorView>) -> *mut core::ffi::c_void {
     if let Some(p_error) = p_error {
-        // SAFETY: the view was minted over a live, write-capable `Error` slot
-        // (the `View::from_ptr` mint invariant), so exactly
-        // `size_of::<Error>()` bytes are writable at `get()`.
-        unsafe {
-            core::ptr::write_bytes(p_error.get() as *mut u8, 0, core::mem::size_of::<Error>())
-        };
+        p_error.set_zero();
         p_error.set_type_(ErrorType::UninitializedOptions);
         p_error.description_view().set(String::from_static(
             b"Uninitialized options\0",
@@ -1403,11 +1324,15 @@ impl ErrorView {
     pub(crate) fn set_info_length(&self, info_length: usize) {
         view_write!(self, info_length, info_length)
     }
-    /// The error's own inline info buffer, as a writable byte pointer
-    /// (ERROR_INFO_LENGTH bytes).
-    #[inline(always)]
-    pub(crate) fn info_mut_ptr(&self) -> *mut u8 {
-        view_raw_mut!(self, info_buf) as *mut u8
+    /// C: writing `length` message bytes and a NUL to `err->info`, then
+    /// `err->info_length = length`. The bytes past the NUL stay as they were.
+    fn set_info(&self, info: &[u8; ERROR_INFO_LENGTH], length: usize) {
+        let dst = view_raw_mut!(self, info_buf) as *mut u8;
+        // SAFETY: `info_buf` is the viewed error's own `ERROR_INFO_LENGTH` bytes.
+        let dst = unsafe { Run::<u8>::from_raw_parts(dst, ERROR_INFO_LENGTH) };
+        dst.subrun(0, length + 1)
+            .copy_from_slice(&info[..length + 1]);
+        self.set_info_length(length);
     }
 }
 
@@ -1592,26 +1517,20 @@ mod tests {
 
     #[test]
     fn test_clear_error_and_fmt_err_info() {
-        unsafe {
-            let mut err = Error::default();
-            clear_error(Some(ErrorView::from_mut(&mut err)));
-            assert_eq!(err.type_, ErrorType::None);
-            assert_eq!(err.description.data, EMPTY_CHAR.as_ptr());
-            assert_eq!(err.description.length, 0);
-            assert_eq!(err.info(), "");
+        let mut err = Error::default();
+        clear_error(Some(ErrorView::from_mut(&mut err)));
+        assert_eq!(err.type_, ErrorType::None);
+        assert_eq!(err.description.data, EMPTY_CHAR.as_ptr());
+        assert_eq!(err.description.length, 0);
+        assert_eq!(err.info(), "");
 
-            let view = ErrorView::from_mut(&mut err);
-            ufbxi_fmt_err_info!(Some(view), "%u (max %u)", 5u32, 3u32);
-            assert_eq!(err.info(), "5 (max 3)");
+        let view = ErrorView::from_mut(&mut err);
+        ufbxi_fmt_err_info!(Some(view), "%u (max %u)", 5u32, 3u32);
+        assert_eq!(err.info(), "5 (max 3)");
 
-            let view = ErrorView::from_mut(&mut err);
-            set_err_info(Some(view), b"UFBX_ENABLE_FORMAT_OBJ".as_ptr(), 22);
-            assert_eq!(err.info(), "UFBX_ENABLE_FORMAT_OBJ");
-            // SIZE_MAX length -> strlen
-            let view = ErrorView::from_mut(&mut err);
-            set_err_info(Some(view), b"abc\0".as_ptr(), usize::MAX);
-            assert_eq!(err.info(), "abc");
-        }
+        let view = ErrorView::from_mut(&mut err);
+        set_err_info(Some(view), b"UFBX_ENABLE_FORMAT_OBJ");
+        assert_eq!(err.info(), "UFBX_ENABLE_FORMAT_OBJ");
     }
 
     #[test]

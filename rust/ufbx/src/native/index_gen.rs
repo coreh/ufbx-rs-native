@@ -18,7 +18,7 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
-use crate::generated::{Error, RawAllocatorOpts, RawVertexStream};
+use crate::generated::{RawAllocatorOpts, RawVertexStream};
 #[cfg(feature = "index-gen")]
 use crate::native::allocator::{
     align_to_mask, alloc, free, free_ator, init_ator, size_align_mask, Allocator, AllocatorView,
@@ -28,17 +28,19 @@ use crate::native::error::{
     clear_error, fix_error_type, ufbxi_fmt_err_info, ufbxi_report_err_msg, ErrorView,
 };
 #[cfg(not(feature = "index-gen"))]
-use crate::native::error::{ufbxi_fmt_err_info, ufbxi_report_err_msg};
+use crate::native::error::{ufbxi_fmt_err_info, ufbxi_report_err_msg, ErrorView};
 #[cfg(feature = "index-gen")]
 use crate::native::hash::{
     hash_string, map_find_size, map_free, map_grow_size, map_init, map_insert_size, Map, MapView,
 };
 #[cfg(feature = "index-gen")]
-use crate::native::platform::{add_ptr, to_size, ufbx_assert};
+use crate::native::platform::{add_ptr, ufbx_assert};
 #[cfg(feature = "index-gen")]
-use crate::native::view::{view_read_shared, view_write, Const, Mode, Run, View};
+use crate::native::view::{view_read_shared, view_write, Mode};
+use crate::native::view::{Const, Run, View};
 #[cfg(feature = "index-gen")]
 use core::ffi::c_void;
+#[cfg(feature = "index-gen")]
 use core::mem::size_of;
 #[cfg(feature = "index-gen")]
 use core::mem::MaybeUninit;
@@ -171,35 +173,18 @@ const LOCAL_PACKED_VERTEX_COUNT: usize = 64;
 #[allow(unused_assignments)]
 #[inline(never)]
 pub(crate) unsafe fn generate_indices(
-    user_streams: *const RawVertexStream,
-    num_streams: usize,
-    indices: *mut u32,
-    num_indices: usize,
-    allocator: *const RawAllocatorOpts,
-    error: *mut Error,
+    user_streams: Run<'_, RawVertexStream, Const>,
+    indices: Run<'_, u32>,
+    allocator: Option<&View<RawAllocatorOpts, Const>>,
+    error: &ErrorView,
 ) -> usize {
+    // C: `size_t num_streams` / `size_t num_indices` parameters.
+    let (num_streams, num_indices) = (user_streams.len(), indices.len());
     let mut fail = false;
 
     // C: `ufbxi_allocator ator = { 0 };`
     let mut ator: Allocator = crate::native::zeroed::zeroed();
-    // SAFETY: `error` is the caller's live working error slot and `ator` is
-    // this frame's live, unmoved allocator local. Both carry write-capable
-    // provenance for the duration of this function.
-    let (error, ator_view) = unsafe {
-        (
-            ErrorView::from_ptr(error),
-            AllocatorView::from_ptr(&raw mut ator),
-        )
-    };
-    // SAFETY: a non-null `allocator` is the caller's live, initialized options
-    // struct (this `unsafe fn`'s contract), written nowhere while the
-    // read-only view is held; null is C's NULL, which `init_ator` answers with
-    // the zeroed defaults.
-    let allocator = if allocator.is_null() {
-        None
-    } else {
-        Some(unsafe { View::<RawAllocatorOpts, Const>::from_ptr(allocator) })
-    };
+    let ator_view = AllocatorView::from_mut(&mut ator);
     // SAFETY: the caller's error view outlives the allocator, which is a local
     // used only within this call.
     unsafe {
@@ -235,12 +220,6 @@ pub(crate) unsafe fn generate_indices(
     // comparator reads the final value through that pointer.
     let mut packed_size: usize = 0;
     if !fail {
-        // SAFETY: the raw parameter contract supplies `num_streams` readable,
-        // initialized descriptors. This frozen descriptor epoch ends after
-        // initialization, before nested stream data is compacted in place.
-        let user_streams = unsafe {
-            Run::<RawVertexStream, Const>::from_const_raw_parts(user_streams, num_streams)
-        };
         let mut i: usize = 0;
         while i < num_streams {
             let user_stream = user_streams.at(i);
@@ -320,17 +299,9 @@ pub(crate) unsafe fn generate_indices(
 
     if !fail {
         ufbx_assert!(!packed_vertex.is_null());
-        // SAFETY: scratch selection above supplies exactly `packed_size`
-        // stable, write-capable bytes (local or checked heap allocation). The
-        // raw output parameter contract supplies `num_indices` stable,
-        // write-capable slots; insertion failure leaves a dense initialized
-        // prefix, which Mut mode permits.
-        let (packed_vertex_write, indices_write) = unsafe {
-            (
-                Run::<u8>::from_raw_parts(packed_vertex, packed_size),
-                Run::<u32>::from_raw_parts(indices, num_indices),
-            )
-        };
+        // SAFETY: `packed_vertex` is non-null: either the local buffer, at least
+        // `packed_size` bytes by the size test above, or an allocation of that size.
+        let packed_vertex_write = unsafe { Run::<u8>::from_raw_parts(packed_vertex, packed_size) };
         // C: `memset(packed_vertex, 0, packed_size);` — the bounded scratch run
         // spans exactly those `packed_size` bytes, so zeroing every slot it
         // carries is the same store set, in the same ascending order.
@@ -346,23 +317,11 @@ pub(crate) unsafe fn generate_indices(
                 let size = stream.vertex_size();
                 let offset = stream.packed_offset();
                 let ptr = stream.ptr();
-                // SAFETY: `ptr` walks the caller's stream, which holds at least
-                // `num_indices` vertices of `size` bytes (checked above) and
-                // `i < num_indices`; the destination sits at `offset` in the
-                // `packed_size`-byte packed vertex, where `offset + size <=
-                // packed_size` by construction of the offsets. The two blocks are
-                // distinct allocations, hence non-overlapping.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        ptr,
-                        packed_vertex_write.subrun(offset, size).as_mut_ptr(),
-                        size,
-                    )
-                };
-                // SAFETY: the advanced pointer stays within the stream (one
-                // vertex per index, `i < num_indices <= vertex_count`), at worst
-                // one past its end after the final index.
-                stream.set_ptr(unsafe { ptr.add(size) });
+                // SAFETY: the caller's stream holds `vertex_count >= num_indices` packed
+                // vertices of `size` bytes, disjoint from the packing buffer.
+                let src = unsafe { Run::<u8, Const>::from_const_raw_parts(ptr, size) };
+                packed_vertex_write.subrun(offset, size).copy_from(src);
+                stream.set_ptr(ptr.wrapping_add(size));
                 si += 1;
             }
 
@@ -407,12 +366,9 @@ pub(crate) unsafe fn generate_indices(
                     )
                 };
             }
-            // SAFETY: `entry` points into the map's item block, which starts at
-            // `map.items` — both derived from the same allocation.
-            let index: u32 =
-                (to_size(unsafe { (entry as *mut u8).offset_from(map.items as *mut u8) })
-                    / packed_size) as u32;
-            indices_write.write_at(i, index);
+            // C: `ufbxi_to_size((char*)entry - (char*)map.items) / packed_size`
+            let index: u32 = ((entry as usize - map.items as usize) / packed_size) as u32;
+            indices.write_at(i, index);
             i += 1;
         }
     }
@@ -435,9 +391,7 @@ pub(crate) unsafe fn generate_indices(
                 // stream, which holds at least `num_indices >= result_vertices`
                 // vertices. Distinct allocations, hence non-overlapping.
                 unsafe { core::ptr::copy_nonoverlapping(src, dst, vertex_size) };
-                // SAFETY: one vertex per compacted index keeps `dst` inside the
-                // caller's stream, at worst one past its end after the last.
-                dst = unsafe { dst.add(vertex_size) };
+                dst = dst.wrapping_add(vertex_size);
                 // C-parity: the final `src += packed_size` steps past the end of
                 // the map item block by `packed_offset` bytes; `wrapping_add`
                 // keeps that defined without changing the value.
@@ -481,44 +435,21 @@ pub(crate) unsafe fn generate_indices(
 #[cfg(not(feature = "index-gen"))]
 #[inline(never)]
 pub(crate) unsafe fn generate_indices(
-    user_streams: *const RawVertexStream,
-    num_streams: usize,
-    indices: *mut u32,
-    num_indices: usize,
-    allocator: *const RawAllocatorOpts,
-    error: *mut Error,
+    user_streams: Run<'_, RawVertexStream, Const>,
+    indices: Run<'_, u32>,
+    allocator: Option<&View<RawAllocatorOpts, Const>>,
+    error: &ErrorView,
 ) -> usize {
-    let _ = (user_streams, num_streams, indices, num_indices, allocator);
-    if !error.is_null() {
-        // SAFETY: `error` is the caller's error slot, non-null per the guard, so
-        // it addresses `size_of::<Error>()` writable bytes; all-zero bits are a
-        // valid `Error` (C: `memset` of the same struct).
-        unsafe { core::ptr::write_bytes(error as *mut u8, 0, size_of::<Error>()) };
-        // SAFETY: `error` addresses the zeroed error struct above (non-null
-        // per the guard), so this is a write-capable mint of the caller's slot;
-        // the format string is a literal with no conversions.
-        unsafe {
-            ufbxi_fmt_err_info!(
-                Some(crate::native::error::ErrorView::from_ptr(error)),
-                "UFBX_ENABLE_INDEX_GENERATION"
-            )
-        };
-        ufbxi_report_err_msg!(
-            unsafe { crate::native::error::ErrorView::from_ptr(error) },
-            "UFBXI_FEATURE_INDEX_GENERATION",
-            "Feature disabled"
-        );
-    }
+    let _ = (user_streams, indices, allocator);
+    error.set_zero();
+    ufbxi_fmt_err_info!(Some(error), "UFBX_ENABLE_INDEX_GENERATION");
+    ufbxi_report_err_msg!(error, "UFBXI_FEATURE_INDEX_GENERATION", "Feature disabled");
     0
 }
 
-// White-box counterparts of the `ufbx_generate_indices` cases in
-// `test/test_topology.h` (`generate_indices_empty_vertex` 425-434,
-// `generate_indices_no_indices` 436-453, `generate_indices_truncated_stream`
-// 455-473) plus dedup coverage for the single- and multi-stream paths.
 #[cfg(all(test, feature = "index-gen"))]
 mod tests {
-    use crate::generated::{ErrorType, Vec3};
+    use crate::generated::{Error, ErrorType, RawVertexStream, Vec3};
     use crate::native::api::generate_indices;
     use crate::prelude::Real;
 
@@ -526,199 +457,151 @@ mod tests {
         Vec3 { x, y, z }
     }
 
-    #[test]
-    fn empty_vertex_size_fails() {
+    // Every stream below points at a live local array of `vertex_count` vertices.
+    fn generate(streams: &[RawVertexStream], indices: &mut [u32]) -> Result<usize, Error> {
+        // SAFETY: as stated above, for this module's own callers.
         unsafe {
-            let mut indices = [0u32; 9];
-            let error = generate_indices(
-                core::ptr::null(),
-                0,
+            generate_indices(
+                streams.as_ptr(),
+                streams.len(),
                 indices.as_mut_ptr(),
-                9,
+                indices.len(),
                 core::ptr::null(),
             )
-            .unwrap_err();
-            // An `Err` implies C's zero count (`result_vertices` is only
-            // assigned on the success arm).
-            assert_eq!(error.type_, ErrorType::ZeroVertexSize);
         }
+    }
+
+    #[test]
+    fn empty_vertex_size_fails() {
+        let mut indices = [0u32; 9];
+        let error = generate(&[], &mut indices).unwrap_err();
+        // An `Err` implies C's zero count (`result_vertices` is only
+        // assigned on the success arm).
+        assert_eq!(error.type_, ErrorType::ZeroVertexSize);
     }
 
     #[test]
     fn zero_indices_succeeds() {
-        unsafe {
-            let mut vertices = [
-                vec3(0.0, 0.0, 0.0),
-                vec3(1.0, 0.0, 0.0),
-                vec3(0.0, 1.0, 0.0),
-            ];
-            let streams = [crate::generated::RawVertexStream {
-                data: vertices.as_mut_ptr() as *mut core::ffi::c_void,
-                vertex_count: 3,
-                vertex_size: core::mem::size_of::<Vec3>(),
-            }];
-            let mut indices = [0u32; 9];
-            let num_vertices = generate_indices(
-                streams.as_ptr(),
-                1,
-                indices.as_mut_ptr(),
-                0,
-                core::ptr::null(),
-            )
-            .unwrap();
-            assert_eq!(num_vertices, 0);
-        }
+        let mut vertices = [
+            vec3(0.0, 0.0, 0.0),
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+        ];
+        let streams = [RawVertexStream {
+            data: vertices.as_mut_ptr() as *mut core::ffi::c_void,
+            vertex_count: 3,
+            vertex_size: core::mem::size_of::<Vec3>(),
+        }];
+        let mut indices = [0u32; 9];
+        let num_vertices = generate(&streams, &mut indices[..0]).unwrap();
+        assert_eq!(num_vertices, 0);
     }
 
     #[test]
     fn truncated_stream_reports_index() {
-        unsafe {
-            let mut vertices = [
-                vec3(0.0, 0.0, 0.0),
-                vec3(1.0, 0.0, 0.0),
-                vec3(0.0, 1.0, 0.0),
-            ];
-            let streams = [crate::generated::RawVertexStream {
-                data: vertices.as_mut_ptr() as *mut core::ffi::c_void,
-                vertex_count: 2,
-                vertex_size: core::mem::size_of::<Vec3>(),
-            }];
-            let mut indices = [0u32; 9];
-            let error = generate_indices(
-                streams.as_ptr(),
-                1,
-                indices.as_mut_ptr(),
-                3,
-                core::ptr::null(),
-            )
-            .unwrap_err();
-            // An `Err` implies C's zero count (`result_vertices` is only
-            // assigned on the success arm).
-            assert_eq!(error.type_, ErrorType::TruncatedVertexStream);
-            assert_eq!(error.info(), "0");
-        }
+        let mut vertices = [
+            vec3(0.0, 0.0, 0.0),
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+        ];
+        let streams = [RawVertexStream {
+            data: vertices.as_mut_ptr() as *mut core::ffi::c_void,
+            vertex_count: 2,
+            vertex_size: core::mem::size_of::<Vec3>(),
+        }];
+        let mut indices = [0u32; 9];
+        let error = generate(&streams, &mut indices[..3]).unwrap_err();
+        // An `Err` implies C's zero count (`result_vertices` is only
+        // assigned on the success arm).
+        assert_eq!(error.type_, ErrorType::TruncatedVertexStream);
+        assert_eq!(error.info(), "0");
     }
 
     #[test]
     fn single_stream_deduplicates_and_compacts() {
-        unsafe {
-            // Two distinct vertices repeated in a 6-entry stream.
-            let a = vec3(1.0, 2.0, 3.0);
-            let b = vec3(4.0, 5.0, 6.0);
-            let mut vertices = [a, b, a, b, a, b];
-            let streams = [crate::generated::RawVertexStream {
-                data: vertices.as_mut_ptr() as *mut core::ffi::c_void,
-                vertex_count: 6,
-                vertex_size: core::mem::size_of::<Vec3>(),
-            }];
-            let mut indices = [0u32; 6];
-            let num_vertices = generate_indices(
-                streams.as_ptr(),
-                1,
-                indices.as_mut_ptr(),
-                6,
-                core::ptr::null(),
-            )
-            .unwrap();
-            assert_eq!(num_vertices, 2);
-            assert_eq!(indices, [0, 1, 0, 1, 0, 1]);
-            assert_eq!(vertices[0].x, 1.0);
-            assert_eq!(vertices[1].x, 4.0);
-        }
+        // Two distinct vertices repeated in a 6-entry stream.
+        let a = vec3(1.0, 2.0, 3.0);
+        let b = vec3(4.0, 5.0, 6.0);
+        let mut vertices = [a, b, a, b, a, b];
+        let streams = [RawVertexStream {
+            data: vertices.as_mut_ptr() as *mut core::ffi::c_void,
+            vertex_count: 6,
+            vertex_size: core::mem::size_of::<Vec3>(),
+        }];
+        let mut indices = [0u32; 6];
+        let num_vertices = generate(&streams, &mut indices[..6]).unwrap();
+        assert_eq!(num_vertices, 2);
+        assert_eq!(indices, [0, 1, 0, 1, 0, 1]);
+        assert_eq!(vertices[0].x, 1.0);
+        assert_eq!(vertices[1].x, 4.0);
     }
 
     #[test]
     fn multi_stream_packs_both_attributes() {
-        unsafe {
-            // Positions repeat, normals differ — the pair is what dedups.
-            let mut positions = [
-                vec3(0.0, 0.0, 0.0),
-                vec3(0.0, 0.0, 0.0),
-                vec3(0.0, 0.0, 0.0),
-            ];
-            let mut normals = [
-                vec3(1.0, 0.0, 0.0),
-                vec3(0.0, 1.0, 0.0),
-                vec3(1.0, 0.0, 0.0),
-            ];
-            let streams = [
-                crate::generated::RawVertexStream {
-                    data: positions.as_mut_ptr() as *mut core::ffi::c_void,
-                    vertex_count: 3,
-                    vertex_size: core::mem::size_of::<Vec3>(),
-                },
-                crate::generated::RawVertexStream {
-                    data: normals.as_mut_ptr() as *mut core::ffi::c_void,
-                    vertex_count: 3,
-                    vertex_size: core::mem::size_of::<Vec3>(),
-                },
-            ];
-            let mut indices = [0u32; 3];
-            let num_vertices = generate_indices(
-                streams.as_ptr(),
-                2,
-                indices.as_mut_ptr(),
-                3,
-                core::ptr::null(),
-            )
-            .unwrap();
-            assert_eq!(num_vertices, 2);
-            assert_eq!(indices, [0, 1, 0]);
-            assert_eq!(normals[0].x, 1.0);
-            assert_eq!(normals[1].y, 1.0);
-        }
+        // Positions repeat, normals differ — the pair is what dedups.
+        let mut positions = [
+            vec3(0.0, 0.0, 0.0),
+            vec3(0.0, 0.0, 0.0),
+            vec3(0.0, 0.0, 0.0),
+        ];
+        let mut normals = [
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+            vec3(1.0, 0.0, 0.0),
+        ];
+        let streams = [
+            RawVertexStream {
+                data: positions.as_mut_ptr() as *mut core::ffi::c_void,
+                vertex_count: 3,
+                vertex_size: core::mem::size_of::<Vec3>(),
+            },
+            RawVertexStream {
+                data: normals.as_mut_ptr() as *mut core::ffi::c_void,
+                vertex_count: 3,
+                vertex_size: core::mem::size_of::<Vec3>(),
+            },
+        ];
+        let mut indices = [0u32; 3];
+        let num_vertices = generate(&streams, &mut indices[..3]).unwrap();
+        assert_eq!(num_vertices, 2);
+        assert_eq!(indices, [0, 1, 0]);
+        assert_eq!(normals[0].x, 1.0);
+        assert_eq!(normals[1].y, 1.0);
     }
 
     #[test]
     fn heap_paths_for_many_streams_and_large_vertices() {
-        unsafe {
-            // > 16 streams forces the `ufbxi_alloc` stream array, and 20 f64
-            // streams pack to 160 bytes/vertex — under the 512-byte local
-            // packed vertex buffer, so also exercise a wide single stream.
-            const N: usize = 20;
-            let mut data: [[f64; 2]; N] = [[0.0; 2]; N];
-            let mut streams: [crate::generated::RawVertexStream; N] =
-                core::mem::zeroed::<[crate::generated::RawVertexStream; N]>();
-            for si in 0..N {
-                data[si] = [si as f64, 0.0];
-                streams[si] = crate::generated::RawVertexStream {
-                    data: data[si].as_mut_ptr() as *mut core::ffi::c_void,
-                    vertex_count: 2,
-                    vertex_size: core::mem::size_of::<f64>(),
-                };
-            }
-            let mut indices = [0u32; 2];
-            let num_vertices = generate_indices(
-                streams.as_ptr(),
-                N,
-                indices.as_mut_ptr(),
-                2,
-                core::ptr::null(),
-            )
-            .unwrap();
-            assert_eq!(num_vertices, 2);
-            assert_eq!(indices, [0, 1]);
-
-            // Wide single stream: 520 bytes/vertex exceeds the 512-byte
-            // `local_packed_vertex`, taking the `ufbxi_alloc(uint64_t)` path.
-            let mut wide = [[0u64; 65]; 2];
-            wide[1][0] = 1;
-            let wide_streams = [crate::generated::RawVertexStream {
-                data: wide.as_mut_ptr() as *mut core::ffi::c_void,
+        // > 16 streams forces the `ufbxi_alloc` stream array, and 20 f64
+        // streams pack to 160 bytes/vertex — under the 512-byte local
+        // packed vertex buffer, so also exercise a wide single stream.
+        const N: usize = 20;
+        let mut data: [[f64; 2]; N] = [[0.0; 2]; N];
+        let mut streams: [RawVertexStream; N] = crate::native::zeroed::zeroed();
+        for si in 0..N {
+            data[si] = [si as f64, 0.0];
+            streams[si] = RawVertexStream {
+                data: data[si].as_mut_ptr() as *mut core::ffi::c_void,
                 vertex_count: 2,
-                vertex_size: 65 * core::mem::size_of::<u64>(),
-            }];
-            let mut wide_indices = [0u32; 2];
-            let num_wide = generate_indices(
-                wide_streams.as_ptr(),
-                1,
-                wide_indices.as_mut_ptr(),
-                2,
-                core::ptr::null(),
-            )
-            .unwrap();
-            assert_eq!(num_wide, 2);
-            assert_eq!(wide_indices, [0, 1]);
+                vertex_size: core::mem::size_of::<f64>(),
+            };
         }
+        let mut indices = [0u32; 2];
+        let num_vertices = generate(&streams, &mut indices[..2]).unwrap();
+        assert_eq!(num_vertices, 2);
+        assert_eq!(indices, [0, 1]);
+
+        // Wide single stream: 520 bytes/vertex exceeds the 512-byte
+        // `local_packed_vertex`, taking the `ufbxi_alloc(uint64_t)` path.
+        let mut wide = [[0u64; 65]; 2];
+        wide[1][0] = 1;
+        let wide_streams = [RawVertexStream {
+            data: wide.as_mut_ptr() as *mut core::ffi::c_void,
+            vertex_count: 2,
+            vertex_size: 65 * core::mem::size_of::<u64>(),
+        }];
+        let mut wide_indices = [0u32; 2];
+        let num_wide = generate(&wide_streams, &mut wide_indices[..2]).unwrap();
+        assert_eq!(num_wide, 2);
+        assert_eq!(wide_indices, [0, 1]);
     }
 }

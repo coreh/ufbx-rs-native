@@ -15,7 +15,7 @@ use crate::generated::*;
 use crate::native::allocator::Allocator;
 use crate::native::buf::Buf;
 use crate::native::parse::ElementInfo;
-use crate::prelude::InlineBuf;
+use crate::prelude::{InlineBuf, RawBlob, RawString};
 
 /// # Safety
 /// A value of `Self` whose every byte is zero must be a valid value. Implement
@@ -68,7 +68,20 @@ macro_rules! zeroable_enum {
         unsafe impl Zeroable for $ty {}
     )*};
 }
-zeroable_enum!(ErrorType::None, MirrorAxis::None, PropType::Unknown);
+zeroable_enum!(
+    ErrorType::None,
+    MirrorAxis::None,
+    PropType::Unknown,
+    CoordinateAxis::PositiveX,
+    IndexErrorHandling::Clamp,
+    NormalWeighting::Area,
+    GeometryTransformHandling::Preserve,
+    InheritModeHandling::Preserve,
+    SpaceConversion::TransformRoot,
+    PivotHandling::Retain,
+    UnicodeErrorHandling::ReplacementCharacter,
+    FileFormat::Unknown
+);
 
 macro_rules! zeroable_flags {
     ($($ty:ident),* $(,)?) => {$(
@@ -106,6 +119,9 @@ unsafe impl<T: Zeroable> Zeroable for UnsafeCell<T> {}
 zeroable_struct! {
     VoidList { data, count }
     VertexAttrib { exists, values, indices, value_reals, unique_per_vertex, values_w }
+    VertexVec2 { exists, values, indices, value_reals, unique_per_vertex, values_w }
+    VertexVec3 { exists, values, indices, value_reals, unique_per_vertex, values_w }
+    VertexVec4 { exists, values, indices, value_reals, unique_per_vertex, values_w }
     Vec3 { x, y, z }
     Vec4 { x, y, z, w }
     Quat { x, y, z, w }
@@ -123,7 +139,17 @@ zeroable_struct! {
     RawVertexStream { data, vertex_count, vertex_size }
     RawOpenFileCb { fn_, user }
     RawOpenFileOpts { _begin_zero, allocator, filename_null_terminated, _end_zero }
+    RawCloseMemoryCb { fn_, user }
+    RawOpenMemoryOpts { _begin_zero, allocator, no_copy, close_cb, _end_zero }
     RawGeometryCacheOpts { _begin_zero, temp_allocator, result_allocator, open_file_cb, frames_per_second, mirror_axis, use_scale_factor, scale_factor, _end_zero }
+    RawString { data, length }
+    RawBlob { data, size }
+    CoordinateAxes { right, up, front }
+    RawProgressCb { fn_, user }
+    RawThreadPool { init_fn, run_fn, wait_fn, free_fn, user }
+    RawThreadOpts { pool, num_tasks, memory_limit }
+    RawEvaluateOpts { _begin_zero, temp_allocator, result_allocator, evaluate_skinning, evaluate_caches, evaluate_flags, load_external_files, open_file_cb, normal_weighting, _end_zero }
+    RawLoadOpts { _begin_zero, temp_allocator, result_allocator, thread_opts, ignore_geometry, ignore_animation, ignore_embedded, ignore_all_content, evaluate_skinning, evaluate_caches, load_external_files, ignore_missing_external_files, skip_skin_vertices, skip_mesh_parts, clean_skin_weights, use_blender_pbr_material, disable_quirks, strict, force_single_thread_ascii_parsing, allow_unsafe, index_error_handling, connect_broken_elements, allow_nodes_out_of_root, allow_missing_vertex_position, allow_empty_faces, generate_missing_normals, normal_weighting, open_main_file_with_default, path_separator, node_depth_limit, file_size_estimate, read_buffer_size, filename, raw_filename, progress_cb, progress_interval_hint, open_file_cb, geometry_transform_handling, inherit_mode_handling, space_conversion, pivot_handling, pivot_handling_retain_empties, handedness_conversion_axis, handedness_conversion_retain_winding, reverse_winding, target_axes, target_unit_meters, target_camera_axes, target_light_axes, geometry_transform_helper_name, scale_helper_name, normalize_normals, normalize_tangents, use_root_transform, root_transform, key_clamp_threshold, unicode_error_handling, retain_vertex_attrib_w, retain_dom, file_format, file_format_lookahead, no_format_from_content, no_format_from_extension, obj_search_mtl_by_filename, obj_merge_objects, obj_merge_groups, obj_split_groups, obj_mtl_path, obj_mtl_data, obj_unit_meters, obj_axes, _end_zero }
     RawGeometryCacheDataOpts { _begin_zero, open_file_cb, additive, use_weight, weight, ignore_transform, _end_zero }
     MeshPart { index, num_faces, num_triangles, num_empty_faces, num_point_faces, num_line_faces, face_indices }
     SkinVertex { weight_begin, num_weights, dq_weight }
@@ -315,5 +341,10 @@ raw_enum!(TimeMode {
     E96Fps,
     E72Fps,
     E5994Fps
+});
+raw_enum!(TimeProtocol {
+    Smpte,
+    FrameCount,
+    Default
 });
 raw_enum!(WrapMode { Repeat, Clamp });

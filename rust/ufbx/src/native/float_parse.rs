@@ -31,32 +31,31 @@ pub(crate) type BigintLimb = u32;
 pub(crate) type BigintAccum = u64;
 
 // ufbx.c:1357-1361 `ufbxi_bigint`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct Bigint {
-    pub(crate) limbs: *mut BigintLimb,
-    pub(crate) capacity: u32,
+// C's `limbs`/`capacity` pair is the borrowed limb array itself, so a bigint is
+// passed by reference where C copies the struct.
+pub(crate) struct Bigint<'a> {
+    pub(crate) limbs: &'a mut [BigintLimb],
     pub(crate) length: u32,
+}
+
+impl Bigint<'_> {
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> u32 {
+        self.limbs.len() as u32
+    }
 }
 
 // ufbx.c:1363-1367 `ufbxi_bigint_make`
 // C aggregate init `{ limbs, (uint32_t)capacity }` zero-fills `length`.
-pub(crate) fn bigint_make(limbs: *mut BigintLimb, capacity: usize) -> Bigint {
-    Bigint {
-        limbs,
-        capacity: capacity as u32,
-        length: 0,
-    }
+pub(crate) fn bigint_make(limbs: &mut [BigintLimb]) -> Bigint<'_> {
+    Bigint { limbs, length: 0 }
 }
 
 // ufbx.c:1369 `#define ufbxi_bigint_array(arr) ufbxi_bigint_make((arr), sizeof(arr) / sizeof(*(arr)))`
-// Evaluate-once parity: C evaluates `arr` once at runtime (the second use is
-// inside `sizeof`, unevaluated), so bind the argument before the double use.
 macro_rules! bigint_array {
-    ($arr:expr) => {{
-        let arr = &mut $arr;
-        $crate::native::float_parse::bigint_make(arr.as_mut_ptr(), arr.len())
-    }};
+    ($arr:expr) => {
+        $crate::native::float_parse::bigint_make(&mut $arr)
+    };
 }
 pub(crate) use bigint_array;
 
@@ -100,32 +99,16 @@ pub(crate) static POW10_TAB_F64: [f64; 23] = [
 
 // ufbx.c:1382-1402 `ufbxi_bigint_mad`
 #[inline(never)]
-pub(crate) unsafe fn bigint_mad(
-    bigint: *mut Bigint,
-    multiplicand: BigintAccum,
-    addend: BigintAccum,
-) {
+pub(crate) fn bigint_mad(bigint: &mut Bigint, multiplicand: BigintAccum, addend: BigintAccum) {
     ufbxi_dev_assert!((multiplicand | addend) >> (BIGINT_ACCUM_BITS - 1) == 0);
-    // Local exclusive borrow for the `*bigint` copy and the `bigint->length`
-    // write below (the limbs themselves move through the `limbs` run minted
-    // from the copy's own pointer).
-    // SAFETY: `bigint` points to a live `Bigint` the caller owns (built via
-    // `bigint_make`/`bigint_array!` over a limb array of `capacity` limbs).
-    let bigint = unsafe { &mut *bigint };
-    let mut b = *bigint;
-    // SAFETY: one vouch for the whole limb run: `b.limbs` is the caller's own
-    // array of `b.capacity` contiguous initialized limbs (every limb array in
-    // the port is a zero-filled local), it stays alive and unmoved for this
-    // call, and the owning `Bigint` is the sole path to it — no other pointer
-    // reaches those limbs while this exclusive borrow lives. All limb reads and
-    // writes below are then bounds-checked indexing.
-    let limbs: &mut [BigintLimb] =
-        unsafe { core::slice::from_raw_parts_mut(b.limbs, b.capacity as usize) };
+    // C works on the copy `ufbxi_bigint b = *bigint;`.
+    let limbs: &mut [BigintLimb] = bigint.limbs;
+    let mut length = bigint.length;
     let m_lo = multiplicand as BigintLimb;
     let m_hi = (multiplicand >> BIGINT_LIMB_BITS) as BigintLimb;
     let mut carry: BigintAccum = addend;
-    for i in 0..b.length {
-        // `i < b.length <= b.capacity` keeps the index inside the run.
+    for i in 0..length {
+        // `i < length <= limbs.len()` keeps the index inside the run.
         let limb = limbs[i as usize] as BigintAccum;
         let lo = (limb.wrapping_mul(m_lo as BigintAccum))
             .wrapping_add(carry & BIGINT_LIMB_MAX as BigintAccum);
@@ -134,60 +117,30 @@ pub(crate) unsafe fn bigint_mad(
         carry = (carry >> 32u32).wrapping_add(lo >> 32u32).wrapping_add(hi);
     }
     while carry != 0 {
-        // C: `b.limbs[b.length++] = (ufbxi_bigint_limb)carry;` — post-increment decomposed.
+        // C: `b.limbs[length++] = (ufbxi_bigint_limb)carry;` — post-increment decomposed.
         // The carry-out grows the number by one limb; callers size the limb
         // array with headroom above `length` (the dev_assert below holds
-        // `length < capacity` after the bump), so `limbs[b.length]` is in the run.
-        limbs[b.length as usize] = carry as BigintLimb;
-        b.length += 1;
-        ufbxi_dev_assert!(b.length < b.capacity);
+        // `length < capacity` after the bump), so `limbs[length]` is in the run.
+        limbs[length as usize] = carry as BigintLimb;
+        length += 1;
+        ufbxi_dev_assert!(length < (limbs.len() as u32));
         carry >>= 32u32;
     }
-    bigint.length = b.length;
+    bigint.length = length;
 }
 
 // ufbx.c:1404-1450 `ufbxi_bigint_div`
 // Returns true if a (nonzero) remainder was left in the low limbs of `u`.
-/// # Safety
-/// `q`, `u` and `v` must point to live, caller-owned `Bigint`s over three
-/// DISTINCT limb arrays (Knuth D divides in place: the C reads `v` while
-/// rewriting `u`, so an aliased pair would already compute the wrong answer).
-/// Each `limbs` pointer must address its bigint's full `capacity` of
-/// contiguous initialized limbs, alive and unmoved for the call, with no other
-/// pointer touching `u`'s array meanwhile; `u`'s array needs one limb of
-/// headroom above `u->length` for the algorithm's scratch limb, and `q`'s
-/// `capacity` must cover `u->length - v->length` quotient limbs.
+// The dividend's array needs one limb of headroom above `u->length` for the
+// algorithm's scratch limb, and `q` must have room for `u->length - v->length`
+// quotient limbs.
 #[inline(never)]
-pub(crate) unsafe fn bigint_div(q: *mut Bigint, u: *mut Bigint, v: *mut Bigint) -> bool {
-    // Local exclusive/shared borrows for the repeated `q->x` / `u->x` / `v->x`
-    // field chases below (`u` and `v` are only ever read in this function;
-    // their limb arrays are mutated/read only through the `un`/`vn` runs,
-    // never through these bindings).
-    // SAFETY: `q` points to a live, caller-owned `Bigint`; reborrowed
-    // exclusively for the field chases below (its limbs are written through the
-    // `q_limbs` run).
-    let q = unsafe { &mut *q };
-    // SAFETY: `u`/`v` point to live, caller-owned `Bigint`s; reborrowed shared —
-    // their limb arrays are read/mutated only through the `un`/`vn` runs.
-    let u = unsafe { &*u };
-    let v = unsafe { &*v };
+pub(crate) fn bigint_div(q: &mut Bigint, u: &mut Bigint, v: &Bigint) -> bool {
     let n = v.length as i32;
     let m = u.length as i32 - n;
-    // SAFETY: one vouch per limb array (all three distinct, per the fn contract).
-    // `q.limbs` addresses `q.capacity` contiguous write-capable limbs of the
-    // caller's quotient array, live and unmoved for the call; the run is only
-    // ever written through, so it needs no initialization.
-    let q_limbs = unsafe { Run::<BigintLimb, Mut>::from_raw_parts(q.limbs, q.capacity as usize) };
-    // SAFETY: `u.limbs` addresses `u.capacity` contiguous initialized limbs
-    // (every limb array in the port is a zero-filled local) that stay alive and
-    // unmoved for the call, and the caller's `Bigint` is the sole path to them,
-    // so this exclusive borrow is the only live handle on the dividend run.
-    let un: &mut [BigintLimb] =
-        unsafe { core::slice::from_raw_parts_mut(u.limbs, u.capacity as usize) };
-    // SAFETY: `v.limbs` addresses `v.length` contiguous initialized divisor
-    // limbs, alive and unmoved for the call and frozen for it — `v`'s array is
-    // distinct from `u`'s and this function only reads the divisor.
-    let vn: &[BigintLimb] = unsafe { crate::prelude::slice_from_ptr(v.limbs, v.length as usize) };
+    let q_limbs: &mut [BigintLimb] = q.limbs;
+    let un: &mut [BigintLimb] = u.limbs;
+    let vn: &[BigintLimb] = &v.limbs[..v.length as usize];
     // The divisor is normalized nonzero (`n >= 2` per the dev_assert below), so
     // `limbs[v.length - 1]` is `v`'s live top limb.
     let v_hi: BigintLimb = vn[(v.length - 1) as usize];
@@ -260,9 +213,9 @@ pub(crate) unsafe fn bigint_div(q: *mut Bigint, u: *mut Bigint, v: *mut Bigint) 
         }
         // `j < m <= q.capacity`, so `q_limbs[j]` is in bounds of the caller's
         // quotient run.
-        q_limbs.write_at(j as usize, qhat as BigintLimb);
+        q_limbs[j as usize] = qhat as BigintLimb;
         if qhat != 0 && q.length == 0 {
-            ufbxi_dev_assert!(j + 1 < q.capacity as i32);
+            ufbxi_dev_assert!(j + 1 < q_limbs.len() as i32);
             q.length = (j + 1) as u32;
         }
         j -= 1;
@@ -278,101 +231,84 @@ pub(crate) unsafe fn bigint_div(q: *mut Bigint, u: *mut Bigint, v: *mut Bigint) 
 }
 
 // ufbx.c:1452-1458 `ufbxi_bigint_mul_pow5`
-pub(crate) unsafe fn bigint_mul_pow5(b: *mut Bigint, power: u32) {
+pub(crate) fn bigint_mul_pow5(b: &mut Bigint, power: u32) {
     let mut power = power;
     while power > 27 {
-        // SAFETY: `b` is the caller's live bigint; `bigint_mad` mutates it in
-        // place, which is this function's own contract on `b`.
-        unsafe { bigint_mad(b, POW5_TAB[27], 0) };
+        bigint_mad(b, POW5_TAB[27], 0);
         power -= 27;
     }
-    // SAFETY: `power <= 27` here indexes `POW5_TAB` (28 entries); `b` is the
-    // caller's live bigint.
-    unsafe { bigint_mad(b, POW5_TAB[power as usize], 0) };
+    bigint_mad(b, POW5_TAB[power as usize], 0)
 }
 
 // ufbx.c:1460-1488 `ufbxi_bigint_shift_left`
 #[inline(never)]
-pub(crate) unsafe fn bigint_shift_left(bigint: *mut Bigint, amount: u32) {
+pub(crate) fn bigint_shift_left(bigint: &mut Bigint, amount: u32) {
     let words = amount / BIGINT_LIMB_BITS;
     let bits = amount % BIGINT_LIMB_BITS;
-    // Local exclusive borrow for the `*bigint` copy and the `bigint->length`
-    // write below (the limbs themselves move through the `limbs` run minted
-    // from the copy's own pointer).
-    // SAFETY: `bigint` points to a live, caller-owned `Bigint`.
-    let bigint = unsafe { &mut *bigint };
-    let b = *bigint;
-    ufbxi_dev_assert!(b.length + words + 1 < b.capacity && b.capacity >= 4);
+    // C reads the copy `ufbxi_bigint b = *bigint;`, so `length` stays the old one.
+    let length = bigint.length;
+    let limbs: &mut [BigintLimb] = bigint.limbs;
+    ufbxi_dev_assert!(length + words + 1 < limbs.len() as u32 && limbs.len() >= 4);
     let bits_down = BIGINT_LIMB_BITS - bits - 1;
-    // SAFETY: one vouch for the whole limb run: `b.limbs` is the caller's own
-    // array of `b.capacity` contiguous initialized limbs (every limb array in
-    // the port is a zero-filled local), it stays alive and unmoved for this
-    // call, and the owning `Bigint` is the sole path to it — no other pointer
-    // reaches those limbs while this exclusive borrow lives. All limb reads and
-    // writes below are then bounds-checked indexing.
-    let limbs: &mut [BigintLimb] =
-        unsafe { core::slice::from_raw_parts_mut(b.limbs, b.capacity as usize) };
     // C: `bigint->length += words + (b.limbs[b.length - 1] >> 1 >> bits_down != 0 ? 1 : 0);`
-    // (the local copy `b` keeps the OLD length for the rest of the function).
+    // (`length` keeps the OLD length for the rest of the function).
     // C-parity: with `b.length == 0` the C reads `limbs[(uint32_t)-1]` — UB;
     // here `b.length - 1` underflows, so the index either trips the subtraction
     // (debug) or the run's bounds check (release) instead of reading wild.
     // Unreachable from all callers (they always shift a nonzero bigint), so
     // divergence-in-the-unreachable is accepted per PORTING.md ground rule 4.
     bigint.length += words
-        + if limbs[(b.length - 1) as usize] >> 1 >> bits_down != 0 {
+        + if limbs[(length - 1) as usize] >> 1 >> bits_down != 0 {
             1
         } else {
             0
         };
-    // The `dev_assert` above holds `b.length + words + 1 < b.capacity`, so
+    // The `dev_assert` above holds `length + words + 1 < capacity`, so
     // `limbs[b.length]` is in the run.
-    limbs[b.length as usize] = 0;
-    if b.length <= 3 && words <= 3 {
-        // `b.capacity >= 4` (asserted) keeps limbs 0..=2 in the run, and every
+    limbs[length as usize] = 0;
+    if length <= 3 && words <= 3 {
+        // `capacity >= 4` (asserted) keeps limbs 0..=2 in the run, and every
         // caller's limb array is zero-initialized (unlike C's uninit arrays),
         // so the unconditional reads past `length` see initialized memory;
         // `maybe_uninit` marks the C-uninit slots.
         let l0: BigintLimb = limbs[0];
-        let l1: BigintLimb = ufbxi_maybe_uninit!(b.length >= 1, limbs[1], !0u32);
-        let l2: BigintLimb = ufbxi_maybe_uninit!(b.length >= 2, limbs[2], !0u32);
+        let l1: BigintLimb = ufbxi_maybe_uninit!(length >= 1, limbs[1], !0u32);
+        let l2: BigintLimb = ufbxi_maybe_uninit!(length >= 2, limbs[2], !0u32);
         limbs[0] = 0;
         limbs[1] = 0;
         limbs[2] = 0;
         // `words <= 3` in this branch and every caller's limb array has at
         // least 7 limbs (42 in `parse_double`, 64 in the tests), so writes at
         // `words + 0..=words + 3` are in the run; for `b.length >= 2` the
-        // assert `b.length + words + 1 < b.capacity` bounds them directly.
+        // assert `length + words + 1 < capacity` bounds them directly.
         limbs[(words + 0) as usize] = l0 << bits;
         limbs[(words + 1) as usize] = (l1 << bits) | (l0 >> 1 >> bits_down);
         limbs[(words + 2) as usize] = (l2 << bits) | (l1 >> 1 >> bits_down);
         limbs[(words + 3) as usize] = l2 >> 1 >> bits_down;
     } else {
         // C: `for (uint32_t i = b.length + 1; i-- > 1; )` — body sees i from b.length down to 1.
-        let mut i = b.length + 1;
+        let mut i = length + 1;
         while i > 1 {
             i -= 1;
             // `i` ranges over `[1, b.length]`, so `i` and `i - 1` index written
-            // limbs; `i + words <= b.length + words < b.capacity` per the
+            // limbs; `i + words <= b.length + words < capacity` per the
             // assert, so the destination limb is in the run.
             limbs[(i + words) as usize] =
                 (limbs[i as usize] << bits) | (limbs[(i - 1) as usize] >> 1 >> bits_down);
         }
-        // `words < b.capacity` per the assert; limb 0 is in the run.
+        // `words < capacity` per the assert; limb 0 is in the run.
         limbs[words as usize] = limbs[0] << bits;
         for i in 0..words {
-            // `i < words < b.capacity`, so the cleared limb is in the run.
+            // `i < words < capacity`, so the cleared limb is in the run.
             limbs[i as usize] = 0;
         }
     }
 }
 
-// ufbx.c:1490-1492 `ufbxi_bigint_top_limb` (takes the bigint by value, as C does)
-pub(crate) unsafe fn bigint_top_limb(b: Bigint, index: u32) -> BigintLimb {
+// ufbx.c:1490-1492 `ufbxi_bigint_top_limb`
+pub(crate) fn bigint_top_limb(b: &Bigint, index: u32) -> BigintLimb {
     if index < b.length {
-        // SAFETY: guarded by `index < b.length`, so `length - 1 - index` is in
-        // `[0, length)` and addresses a live limb of `b`'s array.
-        unsafe { *b.limbs.add((b.length - 1 - index) as usize) }
+        b.limbs[(b.length - 1 - index) as usize]
     } else {
         0
     }
@@ -384,35 +320,24 @@ pub(crate) unsafe fn bigint_top_limb(b: Bigint, index: u32) -> BigintLimb {
 // `result` has its top 32 bits nonzero and `shift < 32` — the shifts below are
 // in-range exactly when C's are (out-of-range would be UB in C too).
 #[inline(never)]
-pub(crate) unsafe fn bigint_extract_high(
-    b: Bigint,
-    p_exponent: *mut i32,
-    p_tail: *mut bool,
-) -> u64 {
+pub(crate) fn bigint_extract_high(b: &Bigint, p_exponent: &mut i32, p_tail: &mut bool) -> u64 {
     ufbxi_dev_assert!(b.length != 0);
     let mut result: u64 = 0;
     let limb_count: u32 = 64 / BIGINT_LIMB_BITS;
     for i in 0..limb_count {
-        // SAFETY: `b` is the caller's live bigint (its `limbs` address at least
-        // `b.length` limbs); `bigint_top_limb` bounds-checks the index itself.
-        result = (result << BIGINT_LIMB_BITS) | unsafe { bigint_top_limb(b, i) } as u64;
+        result = (result << BIGINT_LIMB_BITS) | bigint_top_limb(b, i) as u64;
     }
     let shift = lzcnt64(result);
     result <<= shift;
-    // SAFETY: `b` is the caller's live bigint; `bigint_top_limb` bounds-checks.
-    let lo: BigintLimb = unsafe { bigint_top_limb(b, limb_count) };
+    let lo: BigintLimb = bigint_top_limb(b, limb_count);
     if shift > 0 {
         result |= (lo >> (BIGINT_LIMB_BITS - shift)) as u64;
     }
-    // SAFETY: `p_tail` is a live `*mut bool` out-param the caller owns.
-    unsafe { *p_tail |= (lo << shift) as BigintLimb != 0 };
+    *p_tail |= (lo << shift) as BigintLimb != 0;
     for i in (limb_count + 1)..b.length {
-        // SAFETY: `p_tail` is the caller's live out-param; `b` is the caller's
-        // live bigint and `bigint_top_limb` bounds-checks its index.
-        unsafe { *p_tail |= bigint_top_limb(b, i) != 0 };
+        *p_tail |= bigint_top_limb(b, i) != 0
     }
-    // SAFETY: `p_exponent` is a live `*mut i32` out-param the caller owns.
-    unsafe { *p_exponent += (b.length * BIGINT_LIMB_BITS - shift - 1) as i32 };
+    *p_exponent += (b.length * BIGINT_LIMB_BITS - shift - 1) as i32;
     result
 }
 
@@ -567,15 +492,13 @@ pub(crate) fn parse_double(input: &[u8], p_end: &mut *const u8, flags: u32) -> f
                 num_digits += 1;
                 if num_digits >= 18 {
                     ufbxi_dev_assert!((num_digits as usize) < POW5_TAB.len());
-                    // SAFETY: `big_mantissa` owns `mantissa_limbs` (42 limbs) via
-                    // `bigint_array!`, matching `bigint_mad`'s in-place contract.
-                    unsafe {
-                        bigint_mad(
-                            &mut big_mantissa,
-                            POW5_TAB[num_digits as usize] << num_digits,
-                            digits,
-                        );
-                    }
+
+                    bigint_mad(
+                        &mut big_mantissa,
+                        POW5_TAB[num_digits as usize] << num_digits,
+                        digits,
+                    );
+
                     digits = 0;
                     num_digits = 0;
                     digits_valid = false;
@@ -650,17 +573,8 @@ pub(crate) fn parse_double(input: &[u8], p_end: &mut *const u8, flags: u32) -> f
     }
 
     if big_mantissa.length == 0 {
-        // SAFETY: `big_mantissa` owns the 42-limb `mantissa_limbs` via
-        // `bigint_array!`, so its `(limbs, capacity)` pair describes that whole
-        // live, unmoved local array; limbs 0 and 1 are in bounds of the run.
-        let mantissa_run = unsafe {
-            Run::<BigintLimb, Mut>::from_raw_parts(
-                big_mantissa.limbs,
-                big_mantissa.capacity as usize,
-            )
-        };
-        mantissa_run.write_at(0, digits as BigintLimb);
-        mantissa_run.write_at(1, (digits >> 32u32) as BigintLimb);
+        big_mantissa.limbs[0] = digits as BigintLimb;
+        big_mantissa.limbs[1] = (digits >> 32u32) as BigintLimb;
         // C: `big_mantissa.length = (digits >> 32u) ? 2 : digits ? 1 : 0;`
         big_mantissa.length = if (digits >> 32u32) != 0 {
             2
@@ -674,15 +588,12 @@ pub(crate) fn parse_double(input: &[u8], p_end: &mut *const u8, flags: u32) -> f
         }
     } else {
         ufbxi_dev_assert!((num_digits as usize) < POW5_TAB.len());
-        // SAFETY: `big_mantissa` owns `mantissa_limbs`, matching `bigint_mad`'s
-        // in-place contract.
-        unsafe {
-            bigint_mad(
-                &mut big_mantissa,
-                POW5_TAB[num_digits as usize] << num_digits,
-                digits,
-            );
-        }
+
+        bigint_mad(
+            &mut big_mantissa,
+            POW5_TAB[num_digits as usize] << num_digits,
+            digits,
+        );
     }
 
     let mut enc_sign_shift: u32 = 63;
@@ -717,68 +628,33 @@ pub(crate) fn parse_double(input: &[u8], p_end: &mut *const u8, flags: u32) -> f
             let mantissa_zeros: u64 = (lzcnt64(digits) - 1) as u64;
             let divisor_bits: u64 = pow5_value << divisor_zeros;
             let mantissa_bits: u64 = digits << mantissa_zeros;
-            // SAFETY: `big_divisor` owns the 42-limb `divisor_limbs`, so its
-            // `(limbs, capacity)` pair describes that whole live, unmoved local
-            // array; limbs 0 and 1 are in bounds of the run.
-            let divisor_run = unsafe {
-                Run::<BigintLimb, Mut>::from_raw_parts(
-                    big_divisor.limbs,
-                    big_divisor.capacity as usize,
-                )
-            };
-            divisor_run.write_at(0, divisor_bits as BigintLimb);
-            divisor_run.write_at(1, (divisor_bits >> 32u32) as BigintLimb);
+            big_divisor.limbs[0] = divisor_bits as BigintLimb;
+            big_divisor.limbs[1] = (divisor_bits >> 32u32) as BigintLimb;
             big_divisor.length = 2;
-            // SAFETY: `big_mantissa` owns the 42-limb `mantissa_limbs`, so its
-            // `(limbs, capacity)` pair describes that whole live, unmoved local
-            // array; limbs 0..=3 are in bounds of the run.
-            let mantissa_run = unsafe {
-                Run::<BigintLimb, Mut>::from_raw_parts(
-                    big_mantissa.limbs,
-                    big_mantissa.capacity as usize,
-                )
-            };
-            mantissa_run.write_at(0, 0);
-            mantissa_run.write_at(1, 0);
-            mantissa_run.write_at(2, mantissa_bits as BigintLimb);
-            mantissa_run.write_at(3, (mantissa_bits >> 32u32) as BigintLimb);
+            big_mantissa.limbs[0] = 0;
+            big_mantissa.limbs[1] = 0;
+            big_mantissa.limbs[2] = mantissa_bits as BigintLimb;
+            big_mantissa.limbs[3] = (mantissa_bits >> 32u32) as BigintLimb;
             big_mantissa.length = 4;
             exponent += divisor_zeros as i32 - mantissa_zeros as i32 - 64;
         } else {
-            // SAFETY: `big_divisor` owns `divisor_limbs`, so its `(limbs,
-            // capacity)` pair describes that whole live, unmoved local array;
-            // limbs 0 and 1 are in bounds of the run.
-            let divisor_run = unsafe {
-                Run::<BigintLimb, Mut>::from_raw_parts(
-                    big_divisor.limbs,
-                    big_divisor.capacity as usize,
-                )
-            };
-            divisor_run.write_at(0, pow5_value as BigintLimb);
-            divisor_run.write_at(1, (pow5_value >> 32u32) as BigintLimb);
+            big_divisor.limbs[0] = pow5_value as BigintLimb;
+            big_divisor.limbs[1] = (pow5_value >> 32u32) as BigintLimb;
             big_divisor.length = if (pow5_value >> 32u32) != 0 { 2 } else { 1 };
             if pow5 > 0 {
-                // SAFETY: `big_divisor` owns `divisor_limbs`, matching
-                // `bigint_mul_pow5`'s in-place contract.
-                unsafe { bigint_mul_pow5(&mut big_divisor, pow5) };
+                bigint_mul_pow5(&mut big_divisor, pow5)
             }
 
-            // SAFETY: `big_divisor.length >= 1`, so `limbs[length - 1]` is its
-            // live top limb.
             let mut divisor_zeros: u32 =
-                lzcnt32(unsafe { *big_divisor.limbs.add((big_divisor.length - 1) as usize) });
+                lzcnt32(big_divisor.limbs[(big_divisor.length - 1) as usize]);
             if big_divisor.length == 1 {
                 divisor_zeros += BIGINT_LIMB_BITS;
             }
-            // SAFETY: `big_divisor` owns `divisor_limbs`, matching
-            // `bigint_shift_left`'s in-place contract.
-            unsafe { bigint_shift_left(&mut big_divisor, divisor_zeros) };
+            bigint_shift_left(&mut big_divisor, divisor_zeros);
             let divisor_bits: u32 = big_divisor.length * BIGINT_LIMB_BITS;
 
-            // SAFETY: `big_mantissa.length >= 1` here, so `limbs[length - 1]` is
-            // its live top limb.
             let mantissa_zeros: u32 =
-                lzcnt32(unsafe { *big_mantissa.limbs.add((big_mantissa.length - 1) as usize) });
+                lzcnt32(big_mantissa.limbs[(big_mantissa.length - 1) as usize]);
             let mantissa_bits: u32 = big_mantissa.length * BIGINT_LIMB_BITS - mantissa_zeros;
             let mantissa_min_bits: u32 = divisor_bits + enc_mantissa_bits + 2;
             let mut mantissa_shift: u32 = mantissa_min_bits.saturating_sub(mantissa_bits);
@@ -791,18 +667,12 @@ pub(crate) fn parse_double(input: &[u8], p_end: &mut *const u8, flags: u32) -> f
                     0
                 };
             if mantissa_shift > 0 {
-                // SAFETY: `big_mantissa` owns `mantissa_limbs`, matching
-                // `bigint_shift_left`'s in-place contract.
-                unsafe { bigint_shift_left(&mut big_mantissa, mantissa_shift) };
+                bigint_shift_left(&mut big_mantissa, mantissa_shift)
             }
             exponent += divisor_zeros as i32 - mantissa_shift as i32;
         }
 
-        // SAFETY: `big_quotient`/`big_mantissa`/`big_divisor` own the three
-        // distinct 42-limb arrays; `big_divisor` was normalized (top-limb high
-        // bit set) and `big_mantissa` shifted so its top limb is clear, meeting
-        // `bigint_div`'s preconditions.
-        tail = unsafe { bigint_div(&mut big_quotient, &mut big_mantissa, &mut big_divisor) };
+        tail = bigint_div(&mut big_quotient, &mut big_mantissa, &big_divisor);
         big_mantissa = big_quotient;
     } else if dec_exponent > 0 {
         // C: `dec_exponent + (int32_t)(big_mantissa.length - 1) * 9 >= 310`
@@ -815,15 +685,10 @@ pub(crate) fn parse_double(input: &[u8], p_end: &mut *const u8, flags: u32) -> f
         }
 
         exponent += dec_exponent;
-        // SAFETY: `big_mantissa` owns `mantissa_limbs`, matching
-        // `bigint_mul_pow5`'s in-place contract.
-        unsafe { bigint_mul_pow5(&mut big_mantissa, dec_exponent as u32) };
+        bigint_mul_pow5(&mut big_mantissa, dec_exponent as u32)
     }
 
-    // SAFETY: `big_mantissa` is a live bigint with a nonzero top limb (mad/div
-    // maintain `length` at the top nonzero limb); `exponent`/`tail` are live
-    // local out-params.
-    let mut mantissa: u64 = unsafe { bigint_extract_high(big_mantissa, &mut exponent, &mut tail) };
+    let mut mantissa: u64 = bigint_extract_high(&big_mantissa, &mut exponent, &mut tail);
     let sign_bit: u64 = (if negative { 1u64 } else { 0u64 }) << enc_sign_shift;
 
     let mut mantissa_shift: u32 = 64 - enc_mantissa_bits;
@@ -988,11 +853,7 @@ mod tests {
     }
 
     // test/unit_tests.c:363-384 `ufbxt_bigint_div_word`
-    unsafe fn bigint_div_word(b: *mut Bigint, divisor: BigintLimb) -> BigintLimb {
-        // Local exclusive borrow for the repeated `b->x` field chases below.
-        // SAFETY: the caller passes a live, owned `Bigint`; reborrowed exclusively
-        // (its limbs are read/written through the raw `b.limbs` pointer).
-        let b = unsafe { &mut *b };
+    fn bigint_div_word(b: &mut Bigint, divisor: BigintLimb) -> BigintLimb {
         let mut new_length: u32 = 0;
         let mut accum: BigintAccum = 0;
         // C: `for (uint32_t i = b->length; i-- > 0; )`
@@ -1000,21 +861,18 @@ mod tests {
         while i > 0 {
             i -= 1;
             // SAFETY: `i < b.length <= b.capacity`, so `limbs[i]` is a live limb.
-            accum =
-                (accum << BIGINT_LIMB_BITS) | unsafe { *b.limbs.add(i as usize) } as BigintAccum;
+            accum = (accum << BIGINT_LIMB_BITS) | b.limbs[i as usize] as BigintAccum;
             if accum >= divisor as BigintAccum {
                 let quot: BigintAccum = accum / divisor as BigintAccum;
                 let rem: BigintAccum = accum % divisor as BigintAccum;
 
-                // SAFETY: same in-bounds limb `i`, written back in place.
-                unsafe { *b.limbs.add(i as usize) = quot as BigintLimb };
+                b.limbs[i as usize] = quot as BigintLimb;
                 if quot > 0 && new_length == 0 {
                     new_length = i + 1;
                 }
                 accum = rem;
             } else {
-                // SAFETY: same in-bounds limb `i`, cleared in place.
-                unsafe { *b.limbs.add(i as usize) = 0 };
+                b.limbs[i as usize] = 0
             }
         }
         b.length = new_length;
@@ -1022,7 +880,7 @@ mod tests {
     }
 
     // test/unit_tests.c:386-406 `ufbxt_bigint_parse`
-    unsafe fn bigint_parse(b: *mut Bigint, str_: &str) {
+    fn bigint_parse(b: &mut Bigint, str_: &str) {
         let mut radix: BigintLimb = 10;
         let mut s = str_.as_bytes();
         if s.len() >= 2 && s[0] == b'0' && s[1] == b'x' {
@@ -1030,8 +888,7 @@ mod tests {
             s = &s[2..];
         }
 
-        // SAFETY: the caller passes a live, owned `Bigint`; writing its `length`.
-        unsafe { (*b).length = 0 };
+        b.length = 0;
         for &c in s {
             let mut digit: BigintLimb = BIGINT_LIMB_MAX;
             if c >= b'0' && c <= b'9' {
@@ -1041,28 +898,16 @@ mod tests {
             }
 
             assert!(digit < radix);
-            // SAFETY: `b` is the caller's live bigint, matching `bigint_mad`'s
-            // in-place contract; the test arrays give ample capacity headroom.
-            unsafe { bigint_mad(b, radix as BigintAccum, digit as BigintAccum) };
+            bigint_mad(b, radix as BigintAccum, digit as BigintAccum)
         }
     }
 
     // test/unit_tests.c:408-426 `ufbxt_bigint_format`
-    unsafe fn bigint_format(bi: Bigint, radix: BigintLimb) -> String {
+    fn bigint_format(bi: &Bigint, radix: BigintLimb) -> String {
         let mut limbs = [0 as BigintLimb; 64];
-        // SAFETY: `bi` is a live bigint whose `limbs` address `bi.length` limbs;
-        // `limbs` is a distinct 64-limb local, and callers keep `bi.length <= 64`,
-        // so the copy stays within both.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                bi.limbs as *const BigintLimb,
-                limbs.as_mut_ptr(),
-                bi.length as usize,
-            );
-        }
+        limbs[..bi.length as usize].copy_from_slice(&bi.limbs[..bi.length as usize]);
         let mut b = Bigint {
-            limbs: limbs.as_mut_ptr(),
-            capacity: 64,
+            limbs: &mut limbs,
             length: bi.length,
         };
 
@@ -1073,9 +918,7 @@ mod tests {
         pos -= 1;
         buffer[pos] = 0; // '\0'
         loop {
-            // SAFETY: `b` owns the 64-limb `limbs` array above, matching
-            // `bigint_div_word`'s in-place contract.
-            let digit = unsafe { bigint_div_word(&mut b, radix) };
+            let digit = bigint_div_word(&mut b, radix);
             assert!(digit < radix);
             pos -= 1;
             buffer[pos] = digits[digit as usize];
@@ -1088,7 +931,7 @@ mod tests {
     }
 
     // test/unit_tests.c:428-448 `ufbxt_check_bigint`
-    unsafe fn check_bigint(bi: Bigint, expected_: &str) {
+    fn check_bigint(bi: &Bigint, expected_: &str) {
         let mut radix: BigintLimb = 10;
         let mut expected = expected_;
         if expected.len() >= 2 && expected.as_bytes()[0] == b'0' && expected.as_bytes()[1] == b'x' {
@@ -1096,8 +939,7 @@ mod tests {
             expected = &expected[2..];
         }
 
-        // SAFETY: `bi` is a live bigint, matching `bigint_format`'s contract.
-        let parsed = unsafe { bigint_format(bi, radix) };
+        let parsed = bigint_format(bi, radix);
         assert_eq!(
             parsed, expected,
             "ufbxt_check_bigint() fail: got {}, expected {}",
@@ -1106,199 +948,162 @@ mod tests {
 
         // Leading zero is not allowed
         if bi.length > 0 {
-            // SAFETY: guarded by `bi.length > 0`, so `limbs[length - 1]` is a live
-            // top limb of `bi`.
-            assert!(unsafe { *bi.limbs.add((bi.length - 1) as usize) } != 0);
+            assert!(bi.limbs[(bi.length - 1) as usize] != 0);
         }
     }
 
     // test/unit_tests.c:450-455 `ufbxt_bigint_copy`
-    unsafe fn bigint_copy(dst: *mut Bigint, src: *const Bigint) {
-        // Local exclusive/shared borrows for the repeated `dst->x` / `src->x`
-        // field chases below (the copied limbs themselves still move through
-        // the raw `limbs` pointers, matching the C `memcpy`).
-        // SAFETY: `dst`/`src` point to live, owned `Bigint`s; reborrowed for the
-        // field chases (their limbs move through the raw `limbs` pointers).
-        let dst = unsafe { &mut *dst };
-        let src = unsafe { &*src };
-        // SAFETY: `src.limbs` addresses `src.length` limbs and `dst.limbs` has
-        // capacity for them (the dev_assert below holds `capacity > length`); the
-        // two limb arrays are distinct.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                src.limbs as *const BigintLimb,
-                dst.limbs,
-                src.length as usize,
-            );
-        }
+    fn bigint_copy(dst: &mut Bigint, src: &Bigint) {
+        dst.limbs[..src.length as usize].copy_from_slice(&src.limbs[..src.length as usize]);
         dst.length = src.length;
-        ufbxi_dev_assert!(dst.capacity > src.length);
+        ufbxi_dev_assert!(dst.capacity() > src.length);
     }
 
     // test/unit_tests.c:457-473 `test_bigint_basics`
     #[test]
     fn test_bigint_basics() {
-        unsafe {
-            let mut a_limbs = [0 as BigintLimb; 64];
-            let mut a = bigint_array!(a_limbs);
+        let mut a_limbs = [0 as BigintLimb; 64];
+        let mut a = bigint_array!(a_limbs);
 
-            bigint_parse(&mut a, "123");
-            check_bigint(a, "123");
+        bigint_parse(&mut a, "123");
+        check_bigint(&a, "123");
 
-            bigint_parse(&mut a, "1230000000000000000000000000000000000000000456");
-            check_bigint(a, "1230000000000000000000000000000000000000000456");
+        bigint_parse(&mut a, "1230000000000000000000000000000000000000000456");
+        check_bigint(&a, "1230000000000000000000000000000000000000000456");
 
-            bigint_parse(&mut a, "0xdead00beef00ab00cd00ef0012003400560079009a");
-            check_bigint(a, "0xdead00beef00ab00cd00ef0012003400560079009a");
+        bigint_parse(&mut a, "0xdead00beef00ab00cd00ef0012003400560079009a");
+        check_bigint(&a, "0xdead00beef00ab00cd00ef0012003400560079009a");
 
-            bigint_parse(
-                &mut a,
-                "0x0000000000000000000000dead00beef00ab00cd00ef0012003400560079009a",
-            );
-            check_bigint(a, "0xdead00beef00ab00cd00ef0012003400560079009a");
-        }
+        bigint_parse(
+            &mut a,
+            "0x0000000000000000000000dead00beef00ab00cd00ef0012003400560079009a",
+        );
+        check_bigint(&a, "0xdead00beef00ab00cd00ef0012003400560079009a");
     }
 
     // test/unit_tests.c:475-496 `test_bigint_mad`
     #[test]
     fn test_bigint_mad() {
-        unsafe {
-            let mut a_limbs = [0 as BigintLimb; 64];
-            let mut a = bigint_array!(a_limbs);
+        let mut a_limbs = [0 as BigintLimb; 64];
+        let mut a = bigint_array!(a_limbs);
 
-            bigint_parse(&mut a, "1000");
-            bigint_mad(&mut a, 4, 321);
-            check_bigint(a, "4321");
+        bigint_parse(&mut a, "1000");
+        bigint_mad(&mut a, 4, 321);
+        check_bigint(&a, "4321");
 
-            bigint_parse(&mut a, "4000000000");
-            bigint_mad(&mut a, 2, 0);
-            check_bigint(a, "8000000000");
+        bigint_parse(&mut a, "4000000000");
+        bigint_mad(&mut a, 2, 0);
+        check_bigint(&a, "8000000000");
 
-            bigint_parse(&mut a, "0xffffffffffffffffffffffffffffffff");
-            bigint_mad(&mut a, 9223372036854775807u64, 9223372036854775807u64);
-            check_bigint(a, "0x7fffffffffffffff00000000000000000000000000000000");
+        bigint_parse(&mut a, "0xffffffffffffffffffffffffffffffff");
+        bigint_mad(&mut a, 9223372036854775807u64, 9223372036854775807u64);
+        check_bigint(&a, "0x7fffffffffffffff00000000000000000000000000000000");
 
-            bigint_parse(&mut a, "0");
-            bigint_mad(&mut a, 1000000000000000000u64, 111222333344455566u64);
-            bigint_mad(&mut a, 10000000000u64, 6777888999u64);
-            check_bigint(a, "1112223333444555666777888999");
-        }
+        bigint_parse(&mut a, "0");
+        bigint_mad(&mut a, 1000000000000000000u64, 111222333344455566u64);
+        bigint_mad(&mut a, 10000000000u64, 6777888999u64);
+        check_bigint(&a, "1112223333444555666777888999");
     }
 
     // test/unit_tests.c:498-529 `test_bigint_pow5`
     #[test]
     fn test_bigint_pow5() {
-        unsafe {
-            let mut a_limbs = [0 as BigintLimb; 64];
-            let mut a = bigint_array!(a_limbs);
+        let mut a_limbs = [0 as BigintLimb; 64];
+        let mut a = bigint_array!(a_limbs);
 
-            bigint_parse(&mut a, "1000");
-            bigint_mul_pow5(&mut a, 1);
-            check_bigint(a, "5000");
+        bigint_parse(&mut a, "1000");
+        bigint_mul_pow5(&mut a, 1);
+        check_bigint(&a, "5000");
 
-            bigint_parse(&mut a, "1");
-            bigint_mul_pow5(&mut a, 20);
-            check_bigint(a, "95367431640625");
+        bigint_parse(&mut a, "1");
+        bigint_mul_pow5(&mut a, 20);
+        check_bigint(&a, "95367431640625");
 
-            bigint_parse(&mut a, "1");
-            bigint_mul_pow5(&mut a, 40);
-            check_bigint(a, "9094947017729282379150390625");
+        bigint_parse(&mut a, "1");
+        bigint_mul_pow5(&mut a, 40);
+        check_bigint(&a, "9094947017729282379150390625");
 
-            bigint_parse(&mut a, "1");
-            bigint_mul_pow5(&mut a, 300);
-            check_bigint(
-                a,
-                concat!(
+        bigint_parse(&mut a, "1");
+        bigint_mul_pow5(&mut a, 300);
+        check_bigint(
+            &a,
+            concat!(
                 "49090934652977265530957719549862756429752155124994495651115491171871052547217158",
                 "56460097884037331952277183571565131878513167918610424718902807514824108963452253",
-                "10546445986192853894181098439730703830718994140625"),
-            );
+                "10546445986192853894181098439730703830718994140625"
+            ),
+        );
 
-            bigint_parse(&mut a, "123");
-            bigint_mul_pow5(&mut a, 0);
-            check_bigint(a, "123");
+        bigint_parse(&mut a, "123");
+        bigint_mul_pow5(&mut a, 0);
+        check_bigint(&a, "123");
 
-            bigint_parse(&mut a, "10000000000010000000000010000000000");
-            bigint_mul_pow5(&mut a, 1);
-            check_bigint(a, "50000000000050000000000050000000000");
-        }
+        bigint_parse(&mut a, "10000000000010000000000010000000000");
+        bigint_mul_pow5(&mut a, 1);
+        check_bigint(&a, "50000000000050000000000050000000000");
     }
 
     // test/unit_tests.c:531-563 `test_bigint_shift_left`
     #[test]
     fn test_bigint_shift_left() {
-        unsafe {
-            let mut a_limbs = [0 as BigintLimb; 64];
-            let mut a = bigint_array!(a_limbs);
+        let mut a_limbs = [0 as BigintLimb; 64];
+        let mut a = bigint_array!(a_limbs);
 
-            bigint_parse(&mut a, "1");
-            bigint_shift_left(&mut a, 3);
-            check_bigint(a, "8");
+        bigint_parse(&mut a, "1");
+        bigint_shift_left(&mut a, 3);
+        check_bigint(&a, "8");
 
-            bigint_parse(&mut a, "0x80000000");
-            bigint_shift_left(&mut a, 1);
-            check_bigint(a, "0x100000000");
+        bigint_parse(&mut a, "0x80000000");
+        bigint_shift_left(&mut a, 1);
+        check_bigint(&a, "0x100000000");
 
-            bigint_parse(&mut a, "0x123456789abcdef0123456789abcdef0123456789abcdef");
-            bigint_shift_left(&mut a, 20);
-            check_bigint(a, "0x123456789abcdef0123456789abcdef0123456789abcdef00000");
+        bigint_parse(&mut a, "0x123456789abcdef0123456789abcdef0123456789abcdef");
+        bigint_shift_left(&mut a, 20);
+        check_bigint(&a, "0x123456789abcdef0123456789abcdef0123456789abcdef00000");
 
-            bigint_parse(&mut a, "123456789");
-            bigint_shift_left(&mut a, 0);
-            check_bigint(a, "123456789");
+        bigint_parse(&mut a, "123456789");
+        bigint_shift_left(&mut a, 0);
+        check_bigint(&a, "123456789");
 
-            bigint_parse(&mut a, "12345678900000000000000000000");
-            bigint_shift_left(&mut a, 0);
-            check_bigint(a, "12345678900000000000000000000");
+        bigint_parse(&mut a, "12345678900000000000000000000");
+        bigint_shift_left(&mut a, 0);
+        check_bigint(&a, "12345678900000000000000000000");
 
-            bigint_parse(&mut a, "1");
-            bigint_shift_left(&mut a, 32);
-            check_bigint(a, "0x100000000");
+        bigint_parse(&mut a, "1");
+        bigint_shift_left(&mut a, 32);
+        check_bigint(&a, "0x100000000");
 
-            bigint_parse(&mut a, "0xa");
-            bigint_shift_left(&mut a, 48);
-            check_bigint(a, "0xa000000000000");
-        }
+        bigint_parse(&mut a, "0xa");
+        bigint_shift_left(&mut a, 48);
+        check_bigint(&a, "0xa000000000000");
     }
 
     // test/unit_tests.c:565-578 `test_bigint_div_manual`
     #[test]
     fn test_bigint_div_manual() {
-        unsafe {
-            let mut a_limbs = [0 as BigintLimb; 64];
-            let mut b_limbs = [0 as BigintLimb; 64];
-            let mut c_limbs = [0 as BigintLimb; 64];
-            let mut a = bigint_array!(a_limbs);
-            let mut b = bigint_array!(b_limbs);
-            let mut c = bigint_array!(c_limbs);
+        let mut a_limbs = [0 as BigintLimb; 64];
+        let mut b_limbs = [0 as BigintLimb; 64];
+        let mut c_limbs = [0 as BigintLimb; 64];
+        let mut a = bigint_array!(a_limbs);
+        let mut b = bigint_array!(b_limbs);
+        let mut c = bigint_array!(c_limbs);
 
-            bigint_parse(&mut a, "0x10000000000000000");
-            bigint_parse(&mut b, "0x8000000000000000");
-            let rem: bool = bigint_div(&mut c, &mut a, &mut b);
-            check_bigint(c, "2");
-            assert!(!rem);
-        }
+        bigint_parse(&mut a, "0x10000000000000000");
+        bigint_parse(&mut b, "0x8000000000000000");
+        let rem: bool = bigint_div(&mut c, &mut a, &b);
+        check_bigint(&c, "2");
+        assert!(!rem);
     }
 
     // test/unit_tests.c:580-588 `ufbxt_bigint_shift_right1`
-    unsafe fn bigint_shift_right1(b: *mut Bigint) {
-        // Local exclusive borrow for the repeated `b->x` field chases below.
-        // SAFETY: the caller passes a live, owned `Bigint`; reborrowed exclusively
-        // (its limbs move through the raw `b.limbs` pointer).
-        let b = unsafe { &mut *b };
+    fn bigint_shift_right1(b: &mut Bigint) {
         let length = b.length;
-        // SAFETY: the test bigints have 64-limb capacity and `length < 64`, so
-        // `limbs[length]` is in bounds to clear.
-        unsafe { *b.limbs.add(length as usize) = 0 };
+        b.limbs[length as usize] = 0;
         for i in 0..length {
-            // SAFETY: `i < length`, and `limbs[length]` was just cleared, so `i`
-            // and `i + 1` both index in-bounds limbs; read then written in place.
-            unsafe {
-                *b.limbs.add(i as usize) = (*b.limbs.add(i as usize) >> 1)
-                    | (*b.limbs.add((i + 1) as usize) << (BIGINT_LIMB_BITS - 1));
-            }
-            // SAFETY: `i < length` indexes an in-bounds limb.
-            if unsafe { *b.limbs.add(i as usize) } != 0 {
+            b.limbs[i as usize] =
+                (b.limbs[i as usize] >> 1) | (b.limbs[(i + 1) as usize] << (BIGINT_LIMB_BITS - 1));
+
+            if b.limbs[i as usize] != 0 {
                 b.length = i + 1;
             }
         }
@@ -1313,51 +1118,31 @@ mod tests {
         let mut b = bigint_array!(b_limbs);
         let mut c = bigint_array!(c_limbs);
 
-        // SAFETY: `a`/`b` were built by `bigint_array!` over the 64-limb local
-        // arrays above, so each carries its own array's pointer and matching
-        // capacity; the parses stay within that capacity for these literals.
-        unsafe {
-            bigint_parse(&mut a, dividend);
-            bigint_parse(&mut b, divisor);
-        }
+        bigint_parse(&mut a, dividend);
+        bigint_parse(&mut b, divisor);
 
         assert!(b.length >= 1);
-        // SAFETY: `length >= 1` is asserted above and `length <= capacity` is
-        // the bigint invariant, so `length - 1` indexes a written limb of
-        // `b_limbs`; the shifts operate on the same locally-owned bigints.
-        let mut shift = unsafe { lzcnt64(*b.limbs.add((b.length - 1) as usize) as u64) - 32 };
+        let mut shift = lzcnt64(b.limbs[(b.length - 1) as usize] as u64) - 32;
         if b.length == 1 {
             shift += BIGINT_LIMB_BITS;
         }
 
-        unsafe {
-            bigint_shift_left(&mut a, shift);
-            bigint_shift_left(&mut b, shift);
-        }
+        bigint_shift_left(&mut a, shift);
+        bigint_shift_left(&mut b, shift);
 
         let mut a_shifted = false;
         // SAFETY: guarded by `a.length != 0`, so `length - 1` indexes a
         // written limb of `a_limbs`.
-        if a.length != 0
-            && unsafe { *a.limbs.add((a.length - 1) as usize) } >> (BIGINT_LIMB_BITS - 1) != 0
-        {
-            // SAFETY: as above — `a` owns `a_limbs`.
-            unsafe { bigint_shift_left(&mut a, 1) };
+        if a.length != 0 && a.limbs[(a.length - 1) as usize] >> (BIGINT_LIMB_BITS - 1) != 0 {
+            bigint_shift_left(&mut a, 1);
             a_shifted = true;
         }
 
-        // SAFETY: `a`, `b` and `c` all point at distinct locally-owned limb
-        // arrays; `b` is normalized (top limb's high bit set) and `c` has the
-        // same 64-limb capacity as the dividend, which is what `bigint_div`
-        // requires. `check_bigint` then reads `c`'s own run.
-        let rem = unsafe {
-            let rem = bigint_div(&mut c, &mut a, &mut b);
-            if a_shifted {
-                bigint_shift_right1(&mut c);
-            }
-            check_bigint(c, quotient);
-            rem
-        };
+        let rem = bigint_div(&mut c, &mut a, &b);
+        if a_shifted {
+            bigint_shift_right1(&mut c);
+        }
+        check_bigint(&c, quotient);
         assert!(rem == remainder);
     }
 

@@ -191,7 +191,7 @@ use crate::native::view::view_fields;
 use crate::native::view::view_project_mut;
 use crate::native::zeroed::enum_from_raw;
 use crate::native::zeroed::zeroed;
-use core::mem::{size_of, MaybeUninit};
+use core::mem::size_of;
 use core::ptr;
 
 use crate::generated::{
@@ -222,10 +222,10 @@ use crate::native::api::{
     transform_direction, transform_position, transform_to_matrix, EMPTY_BLOB, EMPTY_STRING,
     IDENTITY_MATRIX, IDENTITY_QUAT, IDENTITY_TRANSFORM, ZERO_VEC3,
 };
-use crate::native::buf::{buf_clear, buf_free, pop, BufView};
+use crate::native::buf::{buf_clear, buf_free, BufView};
 use crate::native::element::ElementKind;
 use crate::native::error::{
-    c_strcmp, memcmp, strcmp, ufbxi_check, ufbxi_check_err, ufbxi_check_msg, ufbxi_snprintf, Fail,
+    c_strcmp, memcmp, ufbxi_check, ufbxi_check_err, ufbxi_check_msg, ufbxi_snprintf, Fail,
     EMPTY_CHAR,
 };
 use crate::native::hash::{hash64, hash_ptr};
@@ -241,14 +241,13 @@ use crate::native::parse::{
 #[cfg(feature = "regression")]
 use crate::native::parse::{is_quat_equal, is_vec3_equal};
 use crate::native::platform::{
-    f64_to_i64, macro_lower_bound_eq, macro_stable_sort_ptr_views, macro_stable_sort_run, math,
-    max32, max_sz, min32, min_sz, pack_version, stable_sort_run, ufbx_assert, ufbxi_dev_assert,
-    ufbxi_ignore, ufbxi_regression_assert, ufbxi_string_literal, ufbxi_unreachable,
-    unstable_sort_run, NO_INDEX,
+    f64_to_i64, macro_lower_bound_eq, macro_stable_sort_run, math, max32, max_sz, min32, min_sz,
+    pack_version, stable_sort_run, ufbx_assert, ufbxi_dev_assert, ufbxi_ignore,
+    ufbxi_regression_assert, ufbxi_string_literal, ufbxi_unreachable, unstable_sort_run, NO_INDEX,
 };
 use crate::native::read::{
     deduplicate_properties, find_fbx_id, fix_index, init_synthetic_vec3_prop, mesh_part_add_face,
-    opt_ref, resolve_relative_filename, set_own_prop_vec3_uniform, setup_geometry_transform_helper,
+    resolve_relative_filename, set_own_prop_vec3_uniform, setup_geometry_transform_helper,
     setup_scale_helper, sort_properties, strblob_bytes, strblob_length, strblob_set_blob,
     strblob_set_string, unscaled_transform_to_matrix, update_vertex_first_index, NodeExtra,
     Strblob, SENTINEL_INDEX_CONSECUTIVE, SENTINEL_INDEX_ZERO,
@@ -326,6 +325,13 @@ impl crate::native::view::View<Element> {
     #[inline(always)]
     pub(crate) fn props_view(&self) -> &PropsView {
         view_project_mut!(self, props)
+    }
+}
+
+impl crate::native::view::View<AnimValue> {
+    #[inline(always)]
+    pub(crate) fn curves_view(&self) -> &View<[Option<Ref<AnimCurve>>; 3]> {
+        view_project_mut!(self, curves)
     }
 }
 
@@ -1374,20 +1380,9 @@ pub(crate) fn sort_node_ptrs(uc: &Context, nodes: Run<'_, Ref<Node>>) -> Result<
         uc.grow_tmp_arr(nodes.len().wrapping_mul(size_of::<*mut Node>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_node*)))"
     );
-    // SAFETY: `nodes` carries non-null references to live nodes and `tmp_arr` was
-    // just grown to `nodes.len() * size_of::<*mut Node>()` bytes, so the two
-    // disjoint runs `macro_stable_sort` needs are in place. `Ref<Node>` is
-    // transparent over the stored node pointer; the sort only copies those
-    // pointer values, and the comparator receives pointees from the two runs.
-    unsafe {
-        macro_stable_sort_ptr_views::<Node>(
-            32,
-            nodes.as_mut_ptr().cast::<*mut Node>(),
-            uc.tmp_arr() as *mut *mut Node,
-            nodes.len(),
-            cmp_node_less,
-        )
-    };
+    macro_stable_sort_run(32, nodes, uc.tmp_arr_run(), |a, b| {
+        cmp_node_less(a.copied().view::<Const>(), b.copied().view::<Const>())
+    });
     Ok(())
 }
 
@@ -1453,27 +1448,20 @@ pub(crate) fn cmp_connection_less<M: Mode>(
     // `ufbx_connection`, which the static assert above pins as unpadded; both
     // projections are derived from the whole connection, keeping its provenance
     // (PORTING.md "Raw pointers from places").
-    let a_src: *const Ref<Element> = a.src_ptr();
-    let b_src: *const Ref<Element> = b.src_ptr();
-    // SAFETY: `index` is 0 or 1 (asserted above), so the offset stays inside the
-    // viewed connection, where a live, initialized `Ref<Element>` sits.
-    let a_elem: *mut Element = unsafe { ptr::read(a_src.add(index)) }.ptr();
-    // SAFETY: as above, for `b`.
-    let b_elem: *mut Element = unsafe { ptr::read(b_src.add(index)) }.ptr();
+    // C: `(&a->src)[index]` over the adjacent `src`/`dst` members.
+    let a_elem: *mut Element = [a.src(), a.dst()][index].ptr();
+    let b_elem: *mut Element = [b.src(), b.dst()][index].ptr();
     if a_elem != b_elem {
         return a_elem < b_elem;
     }
-    let a_prop: *const String = a.src_prop_ptr();
-    let b_prop: *const String = b.src_prop_ptr();
-    // SAFETY: `index` is 0 or 1 (asserted above), so both offsets stay inside the
-    // two adjacent `src_prop`/`dst_prop` strings of their connection; each is
-    // an interned string-pool span, hence NUL-terminated for `strcmp`.
-    let mut cmp: i32 = unsafe { strcmp((*a_prop.add(index)).data, (*b_prop.add(index)).data) };
+    // C: `(&a->src_prop)[index]`
+    let a_prop = [a.src_prop_view(), a.dst_prop_view()];
+    let b_prop = [b.src_prop_view(), b.dst_prop_view()];
+    let mut cmp: i32 = c_strcmp(a_prop[index].bytes(), b_prop[index].bytes());
     if cmp != 0 {
         return cmp < 0;
     }
-    // SAFETY: as above, with `index ^ 1` naming the other of the two strings.
-    cmp = unsafe { strcmp((*a_prop.add(index ^ 1)).data, (*b_prop.add(index ^ 1)).data) };
+    cmp = c_strcmp(a_prop[index ^ 1].bytes(), b_prop[index ^ 1].bytes());
     cmp < 0
 }
 
@@ -2280,38 +2268,29 @@ impl<'a> ElementNodeWalk<'a> {
 /// Initialized byte flag for each element in one scene-finalization pass.
 #[derive(Clone, Copy)]
 struct ElementFlags<'a> {
-    data: *mut u8,
-    count: usize,
-    _context: &'a Context,
+    data: Run<'a, u8>,
 }
 
 impl<'a> ElementFlags<'a> {
     /// Allocate and publish the zeroed flag run for one finalization pass.
     #[inline(always)]
     fn push_zero(uc: &'a Context, count: usize) -> Result<Self, Fail> {
-        uc.set_tmp_element_flag(uc.tmp_view().push_zero::<u8>(count));
-        ufbxi_check!(uc, !uc.tmp_element_flag().is_null(), "uc->tmp_element_flag");
+        let data = uc.tmp_view().push_zero_run::<u8>(count);
+        uc.set_tmp_element_flag(data.map_or(ptr::null_mut(), |data| data.as_mut_ptr()));
+        ufbxi_check!(uc, data.is_some(), "uc->tmp_element_flag");
         Ok(Self {
-            data: uc.tmp_element_flag(),
-            count,
-            _context: uc,
+            data: data.unwrap(),
         })
     }
 
     #[inline(always)]
     fn get(self, index: usize) -> u8 {
-        assert!(index < self.count);
-        // SAFETY: the constructor vouches for `count` initialized bytes and the
-        // assertion keeps this read in bounds.
-        unsafe { self.data.add(index).read() }
+        self.data.copy_at(index)
     }
 
     #[inline(always)]
     fn set(self, index: usize, value: u8) {
-        assert!(index < self.count);
-        // SAFETY: the constructor vouches for `count` writable bytes and the
-        // assertion keeps this write in bounds.
-        unsafe { self.data.add(index).write(value) };
+        self.data.write_at(index, value);
     }
 }
 
@@ -2325,20 +2304,11 @@ fn finish_fetched_elements(
 ) -> Result<(), Fail> {
     // C: `ufbx_element_list *list = (ufbx_element_list*)p_dst_list;` — the
     // cast is the parameter type here.
-    // SAFETY: the scan(s) before this call pushed exactly `num_elements`
-    // non-null live scene element pointers onto `tmp_stack`; `push_pop` copies
-    // those into a fresh `num_elements`-slot run on uc's result buffer (scene
-    // lifetime). A null result is rejected by the check below before the list
-    // is read.
-    unsafe {
-        p_dst_list.set_data(
-            uc.result_view()
-                .push_pop::<*mut Element>(uc.tmp_stack_view(), num_elements)
-                as *const Ref<Element>,
-        );
-        p_dst_list.set_count(num_elements);
-    }
-    ufbxi_check!(uc, !p_dst_list.data().is_null(), "list->data");
+    ufbxi_check!(
+        uc,
+        p_dst_list.push_pop(uc.result_view(), uc.tmp_stack_view(), num_elements),
+        "list->data"
+    );
 
     if ignore_duplicates {
         // C: `ufbxi_for_ptr_list(ufbx_element, p_elem, *list)` — indexed over
@@ -2388,12 +2358,9 @@ fn scan_dst_elements<M: Mode>(
                 }
                 element_flags.set(element_id as usize, 1);
             }
-            let p_elem: *mut *mut Element = uc.tmp_stack_view().push(1);
-            ufbxi_check!(uc, !p_elem.is_null(), "p_elem");
-            // SAFETY: `p_elem` is non-null (checked) and addresses the slot
-            // just pushed on `tmp_stack`; `conn.src()` names a live scene
-            // element.
-            unsafe { *p_elem = conn.src().ptr() };
+            let p_elem = uc.tmp_stack_view().push_one::<Ref<Element>>();
+            ufbxi_check!(uc, p_elem.is_some(), "p_elem");
+            p_elem.unwrap().write_value(conn.src());
             *num_elements += 1;
         }
     }
@@ -3005,25 +2972,22 @@ pub(crate) fn bone_pose_less(a: &View<BonePose, Const>, b: &View<BonePose, Const
 // `layer: &View<AnimLayer>` carries C's `ufbx_anim_layer *`; `element:
 // &View<Element, M>` carries C's `const ufbx_element *`, which the search uses
 // as a pointer-identity key and never dereferences.
+// Returns the rest of the list from the found prop: C's `ufbx_anim_prop *` that the
+// callers walk forward from.
 #[inline(never)]
 #[must_use]
-pub(crate) fn find_anim_prop_start<M: Mode>(
-    layer: &View<AnimLayer>,
+pub(crate) fn find_anim_prop_start<'a, M: Mode>(
+    layer: &'a View<AnimLayer>,
     element: &View<Element, M>,
-) -> *mut AnimProp {
+) -> Option<Run<'a, AnimProp>> {
     let element: *const Element = element.as_ptr();
     let index: Option<usize> = layer.anim_props_view().lower_bound_eq(
         16,
         |a| (a.element_target_ptr() as *const Element) < element,
         |a| std::ptr::eq(a.element_target_ptr(), element),
     );
-    if let Some(index) = index {
-        // `index` is a hit position within `0..anim_props.count`; the result is
-        // derived from the list's own base so it keeps whole-run provenance.
-        layer.anim_props_view().data().wrapping_add(index) as *mut AnimProp
-    } else {
-        ptr::null_mut()
-    }
+    let props = Run::from_list(layer.anim_props_view());
+    index.map(|index| props.subrun(index, props.len() - index))
 }
 
 // ufbx.c:19416-19422 `ufbxi_sort_bone_poses`
@@ -4515,7 +4479,7 @@ static CONSTRAINT_PROPS: [ConstraintProp; 10] = [
 pub(crate) fn add_constraint_prop(
     uc: &Context,
     constraint: &ConstraintView,
-    node: &NodeView,
+    node: Ref<Node>,
     prop: &[u8],
 ) -> Result<(), Fail> {
     // C: `ufbxi_for(const ufbxi_constraint_prop, cprop, ufbxi_constraint_props, ufbxi_arraycount(ufbxi_constraint_props))`
@@ -4528,15 +4492,12 @@ pub(crate) fn add_constraint_prop(
         if c_strcmp(name, prop) != 0 {
             continue;
         }
-        // SAFETY: `node` views a scene-arena `ufbx_node` (the caller's resolved
-        // connection endpoint), which outlives the constraint the ref is stored
-        // into (`to_ref` contract).
-        let node_ref = unsafe { node.to_ref() };
+
         match cprop.type_ {
-            ConstraintPropType::Node => constraint.set_node(Some(node_ref)),
-            ConstraintPropType::IkEffector => constraint.set_ik_effector(Some(node_ref)),
-            ConstraintPropType::IkEndNode => constraint.set_ik_end_node(Some(node_ref)),
-            ConstraintPropType::AimUp => constraint.set_aim_up_node(Some(node_ref)),
+            ConstraintPropType::Node => constraint.set_node(Some(node)),
+            ConstraintPropType::IkEffector => constraint.set_ik_effector(Some(node)),
+            ConstraintPropType::IkEndNode => constraint.set_ik_end_node(Some(node)),
+            ConstraintPropType::AimUp => constraint.set_aim_up_node(Some(node)),
             ConstraintPropType::Target => {
                 let target = uc.tmp_stack_view().push_zero_one::<ConstraintTarget>();
                 ufbxi_check!(uc, target.is_some(), "target");
@@ -4545,7 +4506,7 @@ pub(crate) fn add_constraint_prop(
                 // `ufbx_node*`; the sole caller (ufbx.c:22659/22580) passes a
                 // connection endpoint it already checked is a
                 // `UFBX_ELEMENT_NODE`, so `node` is never NULL here.
-                target.set_node(node_ref);
+                target.set_node(node);
                 target.set_weight(1.0f32 as Real);
                 target.set_transform(IDENTITY_TRANSFORM);
             }
@@ -4825,25 +4786,22 @@ pub(crate) fn shader_texture_find_prefix(
     // C: `ufbx_string suffixes[3];` — uninitialized local (no upstream
     // `// ufbxi_uninit` marker at ufbx.c:20513); only the first
     // `num_suffixes` entries are ever written, and only those are read.
-    let mut suffixes_storage: [MaybeUninit<&[u8]>; 3] = [MaybeUninit::uninit(); 3];
+    let mut suffixes: [&[u8]; 3] = [b""; 3];
     let mut num_suffixes: usize = 0;
 
-    suffixes_storage[num_suffixes].write(b" Parameters/Connections");
+    suffixes[num_suffixes] = b" Parameters/Connections";
     num_suffixes += 1;
     let shader_name = shader.shader_name_view().bytes();
     if !shader_name.is_empty() {
-        suffixes_storage[num_suffixes].write(shader_name);
+        suffixes[num_suffixes] = shader_name;
         num_suffixes += 1;
     }
-    suffixes_storage[num_suffixes].write(b"3dsMax|parameters");
+    suffixes[num_suffixes] = b"3dsMax|parameters";
     num_suffixes += 1;
 
     // C: `ufbx_assert(num_suffixes <= ufbxi_arraycount(suffixes));`
     ufbx_assert!(num_suffixes <= 3);
-    // SAFETY: exactly the first `num_suffixes` slots were initialized above.
-    let suffixes = unsafe {
-        core::slice::from_raw_parts(suffixes_storage.as_ptr() as *const &[u8], num_suffixes)
-    };
+    let suffixes = &suffixes[..num_suffixes];
 
     // C: `ufbxi_for(ufbx_string, p_suffix, suffixes, num_suffixes)`
     for &suffix in suffixes {
@@ -4879,10 +4837,7 @@ pub(crate) fn shader_texture_find_prefix(
             name = &name[..name.len() - 1];
 
             if sp::ends_with(name, suffix) {
-                // SAFETY: `name` is a sub-slice of the property's interned
-                // name; `push_prop_prefix` copies what it keeps before
-                // returning.
-                let prefix = unsafe { String::new_c(name.as_ptr(), name.len()) };
+                let prefix = prop.name_view().substr(0, name.len());
                 push_prop_prefix(
                     uc,
                     shader.prop_prefix_view(),
@@ -4921,15 +4876,15 @@ static FILE_SHADERS: [FileShader; 6] = [
 #[inline(never)]
 pub(crate) fn update_shader_texture(texture_view: &TextureView, shader_view: &ShaderTextureView) {
     // C: `ufbxi_for_list(ufbx_shader_texture_input, input, shader->inputs)`
+    // SAFETY: the texture's property list lives in the scene's result buffer.
+    let prop_ref = |prop: &PropView| -> Ref<Prop> { unsafe { prop.to_ref() } };
     for input in Run::from_list(shader_view.inputs_view()).iter() {
         // C: `ufbx_prop *prop = input->prop;`
         if let Some(prop) = input.prop() {
             let prop: &View<Prop, Const> = prop.view::<Const>();
             let found: Option<&PropView> =
                 find_prop_len(texture_view.props_view(), prop.name_view().bytes());
-            // SAFETY: `found` is an entry of the texture's scene-arena prop table,
-            // which outlives the input the ref is stored into (`to_ref` contract).
-            input.set_prop(found.map(|p| unsafe { p.to_ref() }));
+            input.set_prop(found.map(prop_ref));
             // C-parity: the re-lookup keys on the name of a prop that came from
             // this same prop list, so it always resolves (ufbx.c:20584-20588
             // dereferences it unconditionally).
@@ -4955,9 +4910,7 @@ pub(crate) fn update_shader_texture(texture_view: &TextureView, shader_view: &Sh
             let prop: &View<Prop, Const> = prop.view::<Const>();
             let found: Option<&PropView> =
                 find_prop_len(texture_view.props_view(), prop.name_view().bytes());
-            // SAFETY: `found` is an entry of the texture's scene-arena prop table,
-            // which outlives the input the ref is stored into (`to_ref` contract).
-            input.set_texture_prop(found.map(|p| unsafe { p.to_ref() }));
+            input.set_texture_prop(found.map(prop_ref));
             // A missing prop yields null before any connection lookup; a hit
             // carries both the name bytes and its stored interned pointer.
             let tex: Option<Ref<Texture>> = found.and_then(|prop| {
@@ -4977,9 +4930,7 @@ pub(crate) fn update_shader_texture(texture_view: &TextureView, shader_view: &Sh
             let prop: &View<Prop, Const> = prop.view::<Const>();
             let found: Option<&PropView> =
                 find_prop_len(texture_view.props_view(), prop.name_view().bytes());
-            // SAFETY: `found` is an entry of the texture's scene-arena prop table,
-            // which outlives the input the ref is stored into (`to_ref` contract).
-            input.set_texture_enabled_prop(found.map(|p| unsafe { p.to_ref() }));
+            input.set_texture_enabled_prop(found.map(prop_ref));
             // C-parity: the re-lookup keys on the name of a prop from this same
             // list, so it always resolves (ufbx.c:20601-20602 dereferences it
             // unconditionally).
@@ -5128,42 +5079,40 @@ pub(crate) fn finalize_shader_texture<'a>(
     }
 
     let mut num_inputs: usize = 0;
-    unsafe {
-        // C: `ufbxi_for_list(ufbx_prop, prop, texture->props.props)`
-        for prop in Run::from_list(texture_view.props_view().props_view()).iter() {
-            let mut name: String = prop.name();
-            if !sp::remove_prefix_str(StringView::from_mut(&mut name), shader.prop_prefix_view()) {
+
+    // C: `ufbxi_for_list(ufbx_prop, prop, texture->props.props)`
+    for prop in Run::from_list(texture_view.props_view().props_view()).iter() {
+        // SAFETY: the texture's property list lives in the scene's result buffer.
+        let prop_ref: Ref<Prop> = unsafe { prop.to_ref() };
+        let mut name: String = prop.name();
+        if !sp::remove_prefix_str(StringView::from_mut(&mut name), shader.prop_prefix_view()) {
+            continue;
+        }
+
+        // Check if this property is a modifier to an existing input.
+        let mut base_name: String = name;
+        if sp::remove_suffix_c(StringView::from_mut(&mut base_name), b"_map\0")
+            || sp::remove_suffix_c(StringView::from_mut(&mut base_name), b".shader\0")
+        {
+            let base =
+                find_shader_texture_input_len(shader, StringView::from_mut(&mut base_name).bytes());
+            if let Some(base) = base {
+                base.set_texture_prop(Some(prop_ref));
                 continue;
             }
-
-            // Check if this property is a modifier to an existing input.
-            let mut base_name: String = name;
-            if sp::remove_suffix_c(StringView::from_mut(&mut base_name), b"_map\0")
-                || sp::remove_suffix_c(StringView::from_mut(&mut base_name), b".shader\0")
-            {
-                let base = find_shader_texture_input_len(
-                    shader,
-                    StringView::from_mut(&mut base_name).bytes(),
-                );
-                if let Some(base) = base {
-                    base.set_texture_prop(Some(prop.to_ref()));
-                    continue;
-                }
-            } else if sp::remove_suffix_c(StringView::from_mut(&mut base_name), b".connected\0")
-                || sp::remove_suffix_c(StringView::from_mut(&mut base_name), b"Enabled\0")
-            {
-                let base = find_shader_texture_input_len(
-                    shader,
-                    StringView::from_mut(&mut base_name).bytes(),
-                );
-                if let Some(base) = base {
-                    base.set_texture_enabled_prop(Some(prop.to_ref()));
-                    continue;
-                }
+        } else if sp::remove_suffix_c(StringView::from_mut(&mut base_name), b".connected\0")
+            || sp::remove_suffix_c(StringView::from_mut(&mut base_name), b"Enabled\0")
+        {
+            let base =
+                find_shader_texture_input_len(shader, StringView::from_mut(&mut base_name).bytes());
+            if let Some(base) = base {
+                base.set_texture_enabled_prop(Some(prop_ref));
+                continue;
             }
+        }
 
-            // Use `uc->tmp_arr` to store the texture inputs so we can search them while we insert new ones.
-            ufbxi_check!(
+        // Use `uc->tmp_arr` to store the texture inputs so we can search them while we insert new ones.
+        ufbxi_check!(
                 uc,
                 uc.grow_tmp_arr(
                     num_inputs.wrapping_add(1)
@@ -5171,21 +5120,20 @@ pub(crate) fn finalize_shader_texture<'a>(
                 ),
                 "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), ((shader->inputs.count + 1) * sizeof(ufbx_shader_texture_input)))"
             );
-            // `inputs.data`/`inputs.count` are a run/count pair the readers trust
-            // together and the `count++` idiom below advances the count alone, so
-            // the pair stays a raw write.
-            shader
-                .inputs_view()
-                .set_run(uc.tmp_arr_run_of::<ShaderTextureInput>(num_inputs + 1));
+        // `inputs.data`/`inputs.count` are a run/count pair the readers trust
+        // together and the `count++` idiom below advances the count alone, so
+        // the pair stays a raw write.
+        shader
+            .inputs_view()
+            .set_run(uc.tmp_arr_run_of::<ShaderTextureInput>(num_inputs + 1));
 
-            // C: `ufbx_shader_texture_input *input = &shader->inputs.data[shader->inputs.count++];`
-            let input: &View<ShaderTextureInput> = shader.inputs_view().at(num_inputs);
-            num_inputs += 1;
+        // C: `ufbx_shader_texture_input *input = &shader->inputs.data[shader->inputs.count++];`
+        let input: &View<ShaderTextureInput> = shader.inputs_view().at(num_inputs);
+        num_inputs += 1;
 
-            input.set_zero();
-            input.set_name(name);
-            input.set_prop(Some(prop.to_ref()));
-        }
+        input.set_zero();
+        input.set_name(name);
+        input.set_prop(Some(prop_ref));
     }
 
     // Retain the shader inputs
@@ -5198,7 +5146,7 @@ pub(crate) fn finalize_shader_texture<'a>(
     // SAFETY: `shader` views the arena-owned `ufbx_shader_texture` pushed above,
     // which stays alive and unmoved for as long as the scene it is stored into
     // (the `opt_ref` retention contract).
-    texture_view.set_shader(unsafe { opt_ref(shader.get()) });
+    texture_view.set_shader(Some(unsafe { shader.to_ref() }));
     texture_view.set_type(TextureType::Shader);
     uc.scene_view()
         .metadata_view()
@@ -5382,9 +5330,7 @@ pub(crate) fn insert_texture_file(uc: &Context, texture: &TextureView) -> Result
     if texture.raw_absolute_filename().size > 0 {
         key = texture.raw_absolute_filename().data;
     } else if texture.raw_relative_filename().size > 0 {
-        // SAFETY: the raw relative blob spans `size` bytes plus the NUL the
-        // string pool appends, so offsetting by one stays inside its allocation.
-        key = unsafe { texture.raw_relative_filename().data.add(1) };
+        key = texture.raw_relative_filename().data.wrapping_add(1);
     }
 
     if key.is_null() {
@@ -5405,14 +5351,14 @@ pub(crate) fn insert_texture_file(uc: &Context, texture: &TextureView) -> Result
 
         entry = Some(new_entry.set(TextureFileEntry {
             key,
-            file: file_view.get(),
+            // SAFETY: the file lives in `uc->tmp`, as does the map.
+            file: unsafe { file_view.to_ref() },
         }));
     }
     let entry = entry.unwrap();
 
-    // SAFETY: the entry's `file` link is a `ufbx_texture_file` pushed on uc's
-    // `tmp` arena, live and unmoved for the rest of the read.
-    let file: &TextureFileView = unsafe { TextureFileView::from_ptr(entry.get().file) };
+    let file: Ref<TextureFile> = entry.get().file;
+    let file: &TextureFileView = file.view();
     texture.set_file_index(file.index());
     texture.set_has_file(true);
     patch_empty!(file, filename, set_filename, length, texture.filename());
@@ -5460,23 +5406,15 @@ pub(crate) fn insert_texture_file(uc: &Context, texture: &TextureView) -> Result
 #[inline(never)]
 pub(crate) fn pop_texture_files(uc: &Context) -> Result<(), Fail> {
     let num_files: u32 = uc.texture_file_map_view().size();
-    let files: *mut TextureFile = uc.result_view().push(num_files as usize);
-    ufbxi_check!(uc, !files.is_null(), "files");
+    let files = uc.result_view().push_run::<TextureFile>(num_files as usize);
+    ufbxi_check!(uc, files.is_some(), "files");
+    let files = files.unwrap();
 
-    let entries: *mut TextureFileEntry =
-        uc.texture_file_map_view().items() as *mut TextureFileEntry;
-    // SAFETY: `entries` is uc's own texture-file map storage, which holds
-    // `num_files` live entries; `files` is the fresh non-null `num_files`-entry
-    // push above, so both sides of every copy are in bounds and disjoint. The
-    // loop initializes the full destination run before its result-arena
-    // descriptor is published, preserving the allocator's empty sentinel.
-    let files_list = unsafe {
-        for i in 0..num_files as usize {
-            ptr::copy_nonoverlapping((*entries.add(i)).file, files.add(i), 1);
-        }
-        List::from_raw_parts(files, num_files as usize)
-    };
-    uc.scene_view().texture_files_view().set(files_list);
+    let entries = uc.texture_file_map().items_run();
+    for i in 0..num_files as usize {
+        files.write_at(i, entries.copy_at(i).file.view::<Mut>().copied());
+    }
+    uc.scene_view().texture_files_view().set_run(files);
 
     Ok(())
 }
@@ -6310,12 +6248,7 @@ pub(crate) fn absolute_to_relative_path(
         uc.grow_tmp_arr(max_length),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (max_length))"
     );
-    // SAFETY: the grow above sized `uc`'s own tmp array to at least
-    // `max_length` bytes, one contiguous write-capable allocation that nothing
-    // else touches until the intern below reads it back; the bytes may still
-    // be uninitialized, which a `u8` slice written before it is read
-    // tolerates. The exclusive borrow ends at that read.
-    let tmp: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(uc.tmp_arr(), max_length) };
+    let tmp: Run<'_, u8> = uc.tmp_arr_run().subrun(0, max_length);
     let mut tmp_length: usize = 0;
 
     let mut rel_begin: usize = 0;
@@ -6343,11 +6276,11 @@ pub(crate) fn absolute_to_relative_path(
         // one (past a possibly empty `rel` segment and its separator), so
         // this loop emits at most `3 * (rel_length - rel_begin)` bytes. The
         // slice indexing bounds every write, here and in the copy loop below.
-        tmp[tmp_length] = b'.';
+        tmp.write_at(tmp_length, b'.');
         tmp_length += 1;
-        tmp[tmp_length] = b'.';
+        tmp.write_at(tmp_length, b'.');
         tmp_length += 1;
-        tmp[tmp_length] = separator;
+        tmp.write_at(tmp_length, separator);
         tmp_length += 1;
         rel_begin = rel_end + 1;
     }
@@ -6359,11 +6292,12 @@ pub(crate) fn absolute_to_relative_path(
         // The copied segments plus their separators total exactly
         // `src_length - src_begin` bytes on top of the `..`-prefix written
         // above, so the same accounting as that loop applies.
-        tmp[tmp_length..tmp_length + len].copy_from_slice(&src_bytes[src_begin..src_end]);
+        tmp.subrun(tmp_length, len)
+            .copy_from_slice(&src_bytes[src_begin..src_end]);
         tmp_length += len;
 
         if src_end < src_length {
-            tmp[tmp_length] = separator;
+            tmp.write_at(tmp_length, separator);
             tmp_length += 1;
         }
 
@@ -6374,24 +6308,10 @@ pub(crate) fn absolute_to_relative_path(
 
     // C-parity: `raw` is hardcoded `true` here, independent of the `raw`
     // parameter that selected the source/destination strblob members.
-    // SAFETY: `tmp[..tmp_length]` are the initialized bytes just written into
-    // the tmp array; the pool copies them.
-    let dst: *const u8 = unsafe {
-        sp::push_string(
-            uc.string_pool_view(),
-            tmp.as_ptr(),
-            tmp_length,
-            ptr::null_mut(),
-            true,
-        )
-    };
-    ufbxi_check!(uc, !dst.is_null(), "dst");
-
-    // `dst`/`tmp_length` describe the string just interned in `uc`'s pool. The
-    // discriminator visibly selects the matching union member for publication.
-    // SAFETY: `dst` is the checked-non-null `tmp_length`-byte string just
-    // interned in uc's pool, which outlives the scene.
-    let dst = unsafe { String::new_c(dst, tmp_length) };
+    let dst: Option<String> =
+        sp::push_string_checked(uc.string_pool_view(), tmp.subrun(0, tmp_length), true);
+    ufbxi_check!(uc, dst.is_some(), "dst");
+    let dst = dst.unwrap();
     if raw {
         strblob_set_blob(p_dst, Blob::from_string(dst));
     } else {
@@ -6524,10 +6444,7 @@ pub(crate) fn fetch_file_content(
     };
     macro_lower_bound_eq(8, &mut index, 0, file_content.len(), cmp_lambda, eq_lambda);
     if index != usize::MAX {
-        // SAFETY: a hit is in bounds of `file_content`; `p_data` is the live
-        // writable destination Blob field supplied by the caller. Preserve
-        // C's whole-struct assignment as one publication.
-        unsafe { core::ptr::write(p_data.get(), file_content.at(index).content()) };
+        p_data.set(file_content.at(index).content());
     }
 }
 
@@ -6630,14 +6547,7 @@ pub(crate) fn validate_indices(
     max_index: usize,
 ) -> Result<(), Fail> {
     if max_index == 0 && uc.opts_view().index_error_handling() == IndexErrorHandling::Clamp {
-        let indices = indices_view.get();
-        // SAFETY: `indices` is this view's own live list header. C clears the
-        // pointer before the count; no list operation observes the intermediate
-        // header state.
-        unsafe {
-            (*indices).data = ptr::null();
-            (*indices).count = 0;
-        }
+        indices_view.set_zero();
         return Ok(());
     }
 
@@ -6845,11 +6755,7 @@ pub(crate) fn push_anim(
 // into the public `ufbx_scene` graph. Split into no helpers upstream, so it is
 // ported as one function.
 #[inline(never)]
-// Stays `unsafe fn`: ~1900 lines of raw arena work (push/pop runs, element
-// pointer patching, per-element fetch/sort passes) with ~930 residual raw
-// operations threaded through hundreds of escaping locals — no honest
-// clustering exists, only a whole-body wrap.
-pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
+pub(crate) fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
     let num_elements: usize = uc.num_elements() as usize;
 
     let scene_elements = uc.result_view().push_run::<Ref<Element>>(num_elements);
@@ -6991,29 +6897,12 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
         let node: &NodeView = scene_nodes.at(node_ix);
         // C keeps the ITERATOR itself as `parent->children.data`, so the slot
         // pointer is derived from the list base rather than from `node`.
-        let p_node: *const Ref<Node> = scene_nodes.data().wrapping_add(node_ix);
+
         let node_ref: Ref<Node> = scene_nodes.ref_at(node_ix);
         if let Some(parent_ref) = node.parent() {
             let parent: &NodeView = parent_ref.view();
-            // SAFETY (this count bump and the `set_data` below):
-            // `linearize_nodes` ordered the scene's node-pointer run so each
-            // parent's children are contiguous; the first child seen sets
-            // `data` to its own slot in that run, and each later child is the
-            // next slot, so the count never exceeds the children present in
-            // the run. The slots are non-null `Ref<ufbx_node>`s in uc's result
-            // buffer (scene lifetime). Between the bump and the first `data`
-            // store only `data` is read.
-            unsafe {
-                parent
-                    .children_view()
-                    .set_count(parent.children_view().count() + 1)
-            };
-            if parent.children_view().data().is_null() {
-                // `linearize_nodes` ordered the node-pointer run so each parent's
-                // children are contiguous, and `p_node` is the first of them.
-                // SAFETY: see the count bump above.
-                unsafe { parent.children_view().set_data(p_node) };
-            }
+            // C: `parent->children.count++;`, setting `data` on the first child
+            parent.children_view().extend_sub_list(scene_nodes, node_ix);
 
             if node.is_geometry_transform_helper() {
                 parent.set_geometry_transform_helper(Some(node_ref));
@@ -7037,6 +6926,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             }
         }
 
+        let mut num_attribs: usize = 0;
         let conns = find_dst_connections(node.element(), None);
 
         // C: `ufbxi_for_list(ufbx_connection, conn, conns)`
@@ -7053,12 +6943,8 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
 
             // C: `size_t index = node->all_attribs.count++;` — the
             // pre-increment value.
-            let index: usize = node.all_attribs_view().count();
-            // SAFETY: the count runs ahead of `data` while attributes are
-            // collected (only `count` is read meanwhile); after the loop the
-            // list is retargeted either at a fresh run of exactly `count`
-            // pointers or, for one attribute, at the node's own `attrib` slot.
-            unsafe { node.all_attribs_view().set_count(index + 1) };
+            let index: usize = num_attribs;
+            num_attribs += 1;
             if index == 0 {
                 node.set_attrib(Some(elem_ref));
                 node.set_attrib_type(type_);
@@ -7088,25 +6974,24 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             }
         }
 
-        if node.all_attribs_view().count() > 1 {
+        if num_attribs > 1 {
             ufbxi_check!(
                 uc,
                 node.all_attribs_view().push_pop(
                     uc.result_view(),
                     uc.tmp_stack_view(),
-                    node.all_attribs_view().count()
+                    num_attribs
                 ),
                 "node->all_attribs.data"
             );
-        } else if node.all_attribs_view().count() == 1 {
-            // The node's own single element-pointer field IS the one-entry list.
-            // SAFETY: with `count == 1` the loop set `attrib` to the one
-            // non-null attribute at `index == 0`; its slot lives inside the
-            // node in the result-buffer element blob (scene lifetime).
+        } else if num_attribs == 1 {
+            // C: `node->all_attribs.data = &node->attrib;`
+            // SAFETY: `attrib` was set above, and it lives as long as the node.
             unsafe {
                 node.all_attribs_view()
-                    .set_data(node.attrib_ptr() as *const Ref<Element>)
-            };
+                    .set_data(node.attrib_ptr() as *const Ref<Element>);
+                node.all_attribs_view().set_count(1);
+            }
         }
 
         fetch_dst_elements_header(
@@ -7496,11 +7381,12 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
     // C reads `uc->tmp_full_weights.num_items` as the `ufbxi_push_pop()` count
     // argument; hoisted so the `&mut` borrow does not overlap the read.
     let num_full_weights: usize = uc.tmp_full_weights_view().num_items();
-    let full_weights_base: *mut List<Real> = uc
+    let full_weights_run = uc
         .tmp_view()
-        .push_pop::<List<Real>>(uc.tmp_full_weights_view(), num_full_weights);
+        .push_pop_run::<List<Real>>(uc.tmp_full_weights_view(), num_full_weights);
     buf_free(uc.tmp_full_weights_view());
-    ufbxi_check!(uc, !full_weights_base.is_null(), "full_weights");
+    ufbxi_check!(uc, full_weights_run.is_some(), "full_weights");
+    let full_weights_run = full_weights_run.unwrap();
 
     // C: `ufbxi_for_ptr_list(ufbx_blend_channel, p_channel, uc->scene.blend_channels)`
     let scene_blend_channels: &RefListView<BlendChannel> = uc.scene_view().blend_channels_view();
@@ -7512,11 +7398,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
         // C carries `full_weights` as a cursor advanced once per channel; the
         // popped run holds one list header per blend channel, so the per-channel
         // header is derived from the run's base.
-        // SAFETY: `channel_ix` is below the blend-channel count, which the assert
-        // above pins to the popped run's length, so the offset addresses a live
-        // header of that `uc`-owned run — write-capable provenance for the view.
-        let full_weights: &ListView<Real> =
-            unsafe { ListView::<Real>::from_ptr(full_weights_base.wrapping_add(channel_ix)) };
+        let full_weights: &ListView<Real> = full_weights_run.at(channel_ix);
 
         let keyframes: &ListView<BlendKeyframe> = channel.keyframes_view();
         for i in 0..keyframes.count() {
@@ -7632,16 +7514,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             }
             if mesh.color_sets().count > 0 {
                 let color_set: &View<ColorSet> = mesh.color_sets_view().at(0);
-                // SAFETY: source and destination are the color set's own
-                // `vertex_color` header and the mesh's own `vertex_color`
-                // header, distinct places of the same type.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        color_set.vertex_color_ptr(),
-                        mesh.vertex_color_raw(),
-                        1,
-                    )
-                };
+                mesh.set_vertex_color(color_set.vertex_color().copied());
             }
 
             if mesh.face_group_parts().count == 1 {
@@ -7662,48 +7535,25 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                     // C-parity: `mesh->materials.data[0]` may be NULL (broken
                     // element connections), so the entry is read as the bare
                     // `ufbx_material*` the `Ref` field is at the ABI level.
-                    let mesh_materials: *mut *mut Material =
-                        mesh.materials_view().data() as *mut *mut Material;
-                    // SAFETY: `materials.count > 0` makes element `0` of the
-                    // mesh's own material run live.
+                    let mesh_materials = mesh.materials_view().opt_run();
                     if node_materials.count() < mesh.materials_view().count()
-                        && !unsafe { *mesh_materials.add(0) }.is_null()
+                        && mesh_materials.copy_at(0).is_some()
                     {
                         // `result_view()` is `uc`'s own result buffer.
-                        let materials: *mut *mut Material = uc
+                        let materials = uc
                             .result_view()
-                            .push::<*mut Material>(mesh.materials_view().count());
-                        ufbxi_check!(uc, !materials.is_null(), "materials");
-                        // C: `ufbxi_nounroll for (...)` — the no-unroll pragma
-                        // is optimizer-only and has no Rust analogue.
-                        for i in 0..node_materials.count() {
-                            // SAFETY: `materials` is the non-null run just pushed
-                            // with `mesh->materials.count` slots, and the loop bound
-                            // `node->materials.count` is below it (checked above);
-                            // the node's own material run holds that many entries,
-                            // whose slots are read as bare pointer bits.
-                            unsafe {
-                                *materials.add(i) =
-                                    *(node_materials.data() as *mut *mut Material).add(i)
-                            };
-                        }
-                        for i in node_materials.count()..mesh.materials_view().count() {
-                            // SAFETY: `i < mesh->materials.count`, the length of both
-                            // the pushed `materials` run and the mesh's own material
-                            // run.
-                            unsafe { *materials.add(i) = *mesh_materials.add(i) };
-                        }
-                        // `materials` is the run just filled in.
-                        // SAFETY: `materials` is the non-null result-buffer push
-                        // (scene lifetime) of `mesh->materials.count` slots, all
-                        // written by the two loops above with refs taken from the
-                        // node's and the mesh's own material lists, which
-                        // `fetch_mesh_materials` built from connection sources
-                        // (non-null live materials).
-                        unsafe {
-                            node_materials.set_data(materials as *const Ref<Material>);
-                            node_materials.set_count(mesh.materials_view().count());
-                        }
+                            .push_run::<Ref<Material>>(mesh.materials_view().count());
+                        ufbxi_check!(uc, materials.is_some(), "materials");
+                        let materials = materials.unwrap();
+                        let num_node = node_materials.count();
+                        let num_rest = mesh.materials_view().count() - num_node;
+                        materials
+                            .subrun(0, num_node)
+                            .copy_from(node_materials.as_run());
+                        materials
+                            .subrun(num_node, num_rest)
+                            .copy_from(mesh.materials_view().as_run().subrun(num_node, num_rest));
+                        node_materials.set_run(materials);
                     }
                 }
             }
@@ -7912,7 +7762,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             for ac_ix in 0..connections_src.count() {
                 let ac: &View<Connection> = connections_src.at(ac_ix);
                 if ac.src_prop_view().length() == 0 && ac.dst_prop_view().length() > 0 {
-                    let aprop: *mut AnimProp = uc.tmp_stack_view().push::<AnimProp>(1);
+                    let aprop = uc.tmp_stack_view().push_one::<AnimProp>();
                     let id: u32 = ac.dst().view::<Mut>().element_id();
                     min_id = min32(min_id, id);
                     max_id = max32(max_id, id);
@@ -7923,14 +7773,9 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                     let id_mask: u32 = element_id_bitmask.len() as u32 - 1;
                     element_id_bitmask[((id >> 5) & id_mask) as usize] |= 1u32 << (id & 31);
                     layer.set_element_id_bitmask(element_id_bitmask);
-                    ufbxi_check!(uc, !aprop.is_null(), "aprop");
-                    // SAFETY: `aprop` is the non-null one-element push just
-                    // made into `uc`'s tmp stack, so it addresses a live
-                    // `ufbx_anim_prop` of that arena run.
-                    let aprop: &View<AnimProp> = unsafe { View::<AnimProp>::from_ptr(aprop) };
-                    // SAFETY: `value` views a live anim value of this layer's
-                    // own list, so `get()` yields its non-null address.
-                    aprop.set_anim_value(unsafe { Ref::from_ptr(value.get()) });
+                    ufbxi_check!(uc, aprop.is_some(), "aprop");
+                    let aprop: &View<AnimProp> = aprop.unwrap();
+                    aprop.set_anim_value(anim_values.ref_at(value_ix));
                     aprop.set_element(ac.dst());
                     aprop.set_internal_key(get_name_key(ac.dst_prop_view().bytes()));
                     aprop.set_prop_name(ac.dst_prop());
@@ -8002,25 +7847,16 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
         // The loop above pushed `num_anim_props` anim props onto `uc`'s tmp
         // stack plus the terminator, and they are popped into `uc`'s own result
         // buffer here.
-        // SAFETY (this `set_data` and the `set_count` below): the loop above
-        // pushed `num_anim_props` fully written anim props plus the zeroed
-        // terminator; `push_pop` copies all `num_anim_props + 1` into a fresh
-        // result-buffer run (scene lifetime), of which the count publishes the
-        // first `num_anim_props`. A null result is rejected by the check
-        // before the count is written, and nothing reads the list between.
-        unsafe {
-            layer.anim_props_view().set_data(
-                uc.result_view()
-                    .push_pop::<AnimProp>(uc.tmp_stack_view(), num_anim_props + 1),
-            )
-        };
         ufbxi_check!(
             uc,
-            !layer.anim_props_view().data().is_null(),
+            layer.anim_props_view().push_pop(
+                uc.result_view(),
+                uc.tmp_stack_view(),
+                num_anim_props + 1
+            ),
             "layer->anim_props.data"
         );
-        // SAFETY: see the `set_data` above.
-        unsafe { layer.anim_props_view().set_count(num_anim_props) };
+        layer.anim_props_view().truncate(num_anim_props);
         sort_anim_props(uc, Run::from_list(layer.anim_props_view()))?;
     }
 
@@ -8049,7 +7885,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             if src.type_() == ElementType::AnimCurve && conn.src_prop_view().length() == 0 {
                 // The check above pins the source's type, so it heads a live
                 // `ufbx_anim_curve`.
-                let curve: *mut AnimCurve = conn.src().ptr() as *mut AnimCurve;
+                let curve: Option<Ref<AnimCurve>> = conn.src().downcast::<AnimCurve>();
 
                 let mut index: u32 = 0;
                 let name: *const u8 = conn.dst_prop_view().data();
@@ -8071,10 +7907,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                         .reals()
                         .write_at(index as usize, prop.value_vec4_view().x());
                 }
-                // SAFETY: `curves_raw()` addresses the anim value's own
-                // three-entry curve array, which `index <= 2` bounds; `curve`
-                // is the non-null source element above.
-                unsafe { (*value.curves_raw())[index as usize] = opt_ref(curve) };
+                value.curves_view().elems().write_at(index as usize, curve);
             }
         }
     }
@@ -8209,12 +8042,8 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             // C: `ufbx_texture_list textures;` — uninitialized local (no
             // upstream `// ufbxi_uninit` marker); `ufbxi_fetch_dst_elements`
             // writes both fields before the first read.
-            let mut textures_storage = MaybeUninit::<RefList<Texture>>::uninit();
-            // SAFETY: the MaybeUninit slot is live, aligned, stable for this
-            // scope, and write-capable. A Mut View may carry its uninitialized
-            // bytes; the fetch writes data then count before any getter below.
-            let textures_view: &RefListView<Texture> =
-                unsafe { RefListView::<Texture>::from_ptr(textures_storage.as_mut_ptr()) };
+            let mut textures: RefList<Texture> = crate::native::zeroed::zeroed(); // ufbxi_uninit
+            let textures_view: &RefListView<Texture> = RefListView::from_mut(&mut textures);
             fetch_dst_elements(
                 uc,
                 element_flags,
@@ -8320,39 +8149,25 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                         // C admits a NULL slot here, so the entry is read as
                         // bare pointer bits off the list base rather than as a
                         // `Ref`.
-                        // SAFETY: `prev_material` came from an entry bounded by
-                        // the mesh material-run length. A non-null slot points
-                        // at a live uc-owned material. The tmp stack holds the
-                        // `num_textures_in_material` initialized entries just
-                        // built for this material; `push_pop` moves them into
-                        // stable result storage and is checked before the List
-                        // is published, while the other branch discards exactly
-                        // that same top run.
-                        unsafe {
-                            let mat = *(mesh.materials_view().data() as *const *mut Material)
-                                .add(prev_material as usize);
-                            let mat = if mat.is_null() {
-                                None
-                            } else {
-                                Some(MaterialView::from_ptr(mat))
-                            };
-                            // C: `if (mat && mat->textures.count == 0)`
-                            if let Some(mat) = mat.filter(|mat| mat.textures_view().count() == 0) {
-                                let texs: *mut MaterialTexture =
-                                    uc.result_view().push_pop::<MaterialTexture>(
-                                        uc.tmp_stack_view(),
-                                        num_textures_in_material,
-                                    );
-                                ufbxi_check!(uc, !texs.is_null(), "texs");
-                                mat.textures_view()
-                                    .set(List::from_raw_parts(texs, num_textures_in_material));
-                            } else {
-                                pop::<MaterialTexture>(
+
+                        let mat = mesh
+                            .materials_view()
+                            .opt_run()
+                            .copy_at(prev_material as usize);
+                        let mat: Option<&MaterialView> = mat.as_ref().map(|mat| mat.view());
+                        if let Some(mat) = mat.filter(|mat| mat.textures_view().count() == 0) {
+                            ufbxi_check!(
+                                uc,
+                                mat.textures_view().push_pop(
+                                    uc.result_view(),
                                     uc.tmp_stack_view(),
-                                    num_textures_in_material,
-                                    ptr::null_mut(),
-                                );
-                            }
+                                    num_textures_in_material
+                                ),
+                                "texs"
+                            );
+                        } else {
+                            uc.tmp_stack_view()
+                                .pop_discard::<MaterialTexture>(num_textures_in_material);
                         }
                     }
 
@@ -8370,18 +8185,11 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                 prev_texture = mat_tex_texture_id;
                 prev_prop = mat_tex_prop_name.data;
 
-                let tex: *mut MaterialTexture = uc.tmp_stack_view().push::<MaterialTexture>(1);
-                ufbxi_check!(uc, !tex.is_null(), "tex");
+                let tex = uc.tmp_stack_view().push_one::<MaterialTexture>();
+                ufbxi_check!(uc, tex.is_some(), "tex");
                 ufbx_assert!(prev_texture >= 0 && (prev_texture as usize) < textures_view.count());
-                // SAFETY: `tex` is the non-null one-element push just made into
-                // `uc`'s tmp stack, so it heads a live `ufbx_material_texture` with
-                // write-capable arena provenance.
-                let tex: &View<MaterialTexture> = unsafe { View::<MaterialTexture>::from_ptr(tex) };
-                // C indexes the fetched run from its list base; the assert above
-                // bounds `prev_texture` by that run's length.
-                // SAFETY: the index is within the fetched texture run, whose slots
-                // hold live `ufbx_texture` references.
-                tex.set_texture(unsafe { *textures_view.data().add(prev_texture as usize) });
+                let tex: &View<MaterialTexture> = tex.unwrap();
+                tex.set_texture(textures_view.ref_at(prev_texture as usize));
                 // C: `tex->shader_prop = tex->material_prop = mat_tex.prop_name;`
                 tex.set_material_prop(mat_tex_prop_name);
                 tex.set_shader_prop(tex.material_prop());
@@ -8560,9 +8368,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                 if instances.count() > 0 {
                     // C: `node->target_mesh->instances.data[0]` — indexed from
                     // the list base.
-                    // SAFETY: the instance list is non-empty, so its element `0`
-                    // is a live, initialized node reference.
-                    node.set_target_node(Some(unsafe { *instances.data() }));
+                    node.set_target_node(Some(instances.ref_at(0)));
                 }
             }
             _ => {}
@@ -8596,7 +8402,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             if dst.type_() != ElementType::Node {
                 continue;
             }
-            let node: &NodeView = conn_dst.downcast::<Node>().unwrap().view();
+            let node: Ref<Node> = conn_dst.downcast::<Node>().unwrap();
             add_constraint_prop(uc, constraint, node, conn.src_prop_view().bytes())?;
         }
         // C: `ufbxi_for_list(ufbx_connection, conn, constraint->element.connections_dst)`
@@ -8609,27 +8415,16 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             if src.type_() != ElementType::Node {
                 continue;
             }
-            let node: &NodeView = conn_src.downcast::<Node>().unwrap().view();
+            let node: Ref<Node> = conn_src.downcast::<Node>().unwrap();
             add_constraint_prop(uc, constraint, node, conn.dst_prop_view().bytes())?;
         }
 
         let num_targets: usize = uc.tmp_stack_view().num_items() - tmp_base;
-        // SAFETY: since `tmp_base` the only `tmp_stack` pushes are
-        // `add_constraint_prop`'s one-element `ConstraintTarget`s (node,
-        // weight and transform written), so the top `num_targets` items are
-        // those targets; `push_pop` copies them into a fresh `num_targets`-
-        // element result-buffer run (scene lifetime). A null result is rejected
-        // by the check below.
-        unsafe {
-            constraint.targets_view().set_count(num_targets);
-            constraint.targets_view().set_data(
-                uc.result_view()
-                    .push_pop::<ConstraintTarget>(uc.tmp_stack_view(), num_targets),
-            );
-        }
         ufbxi_check!(
             uc,
-            !constraint.targets_view().data().is_null(),
+            constraint
+                .targets_view()
+                .push_pop(uc.result_view(), uc.tmp_stack_view(), num_targets),
             "constraint->targets.data"
         );
     }
@@ -8936,10 +8731,10 @@ pub(crate) fn get_geometry_transform(props: &PropsView, node: &NodeView) -> Tran
 // function's composition chain. The two are pinned together by the
 // `ufbxi_regression_assert` at ufbx.c:22984.
 #[inline(never)]
-pub(crate) fn get_rotation<M: Mode>(
+pub(crate) fn get_rotation<M: Mode, N: Mode>(
     props: &View<Props, M>,
     order: RotationOrder,
-    node: &View<Node, Const>,
+    node: &View<Node, N>,
 ) -> Quat {
     let rotation: Vec3 = find_vec3(props, &sp::Lcl_Rotation, 0.0, 0.0, 0.0);
     let pre_rotation: Vec3 = find_vec3(props, &sp::PreRotation, 0.0, 0.0, 0.0);
@@ -8993,7 +8788,7 @@ pub(crate) fn get_rotation<M: Mode>(
 // Scale-only fast path, pinned to `ufbxi_get_transform` by the
 // `ufbxi_regression_assert` at ufbx.c:22985.
 #[inline(never)]
-pub(crate) fn get_scale<M: Mode>(props: &View<Props, M>, node: &View<Node, Const>) -> Vec3 {
+pub(crate) fn get_scale<M: Mode, N: Mode>(props: &View<Props, M>, node: &View<Node, N>) -> Vec3 {
     let scaling: Vec3 = find_vec3(props, &sp::Lcl_Scaling, 1.0, 1.0, 1.0);
 
     // C: `ufbx_transform t = { { 0,0,0 }, { 0,0,0,1 }, { 1,1,1 }};`
@@ -9034,11 +8829,11 @@ pub(crate) fn get_scale<M: Mode>(props: &View<Props, M>, node: &View<Node, Const
 // shape the `ufbxi_get_rotation`/`ufbxi_get_scale` fast paths take);
 // `translation_scale` carries C's nullable `const ufbx_vec3 *`.
 #[inline(never)]
-pub(crate) fn get_transform<M: Mode>(
+pub(crate) fn get_transform<M: Mode, N: Mode>(
     props: &View<Props, M>,
     order: RotationOrder,
-    node: &View<Node, Const>,
-    translation_scale: Option<&Vec3>,
+    node: &View<Node, N>,
+    translation_scale: Option<Vec3>,
 ) -> Transform {
     let scale_pivot: Vec3 = find_vec3(props, &sp::ScalingPivot, 0.0, 0.0, 0.0);
     let rot_pivot: Vec3 = find_vec3(props, &sp::RotationPivot, 0.0, 0.0, 0.0);
@@ -9256,29 +9051,20 @@ pub(crate) fn update_node(node_view: &NodeView, overrides: &[TransformOverride])
             find_int(node_view.props_view(), &sp::RotationSpaceForLimitOnly, 0) != 0;
         node_view.set_use_rotation_space(rotation_active && !rotation_limit_only);
 
-        let mut transform_scale: Option<&Vec3> = None;
+        let mut transform_scale: Option<Vec3> = None;
         // C: `if (node->parent && node->parent->scale_helper)` — the helper link
         // is reached through the parent, as in C.
         if let Some(parent) = node_view.parent() {
             let parent_view: &NodeView = parent.view();
             if let Some(scale_helper) = parent_view.scale_helper() {
                 let scale_helper_view: &NodeView = scale_helper.view();
-                // SAFETY: `local_transform_ptr()` is the helper's own live
-                // transform field, so the nested `scale` member lies inside it;
-                // the borrow asserts nothing beyond that (no `View<Transform>`
-                // impl exists to reach the member safely), and it is read-only
-                // and dead before anything writes the helper's transform.
-                transform_scale =
-                    Some(unsafe { &(*scale_helper_view.local_transform_ptr()).scale });
+                transform_scale = Some(scale_helper_view.local_transform().scale);
             }
         }
-        // SAFETY: `node_view.get()` is the view's own live, initialized storage,
-        // read-only for the composition; nothing writes through the node while
-        // the read-only view is held.
         let local_transform: Transform = get_transform(
             node_view.props_view(),
             node_view.rotation_order(),
-            unsafe { View::<Node, Const>::from_ptr(node_view.get()) },
+            node_view,
             transform_scale,
         );
         node_view.set_local_transform(local_transform);
@@ -9867,20 +9653,17 @@ pub(crate) fn update_pose(pose_view: &PoseView) {
         // C: `ufbx_node *node = bone->bone_node;` — a non-optional link.
         let node: &NodeView = bone.bone_node_view();
 
-        let mut parent_to_world: *const Matrix = &raw const IDENTITY_MATRIX;
+        let mut parent_to_world: Matrix = IDENTITY_MATRIX;
         if let Some(bone_pose) = get_bone_pose_entry(Some(pose_view), node.parent_view()) {
-            parent_to_world = bone_pose.bone_to_world_ptr();
+            parent_to_world = bone_pose.bone_to_world();
         } else if let Some(parent) = node.parent_view() {
             // The parent view projects a live scene node's own matrix, which
             // outlives this loop.
-            parent_to_world = parent.node_to_world_ptr();
+            parent_to_world = parent.node_to_world();
         }
 
-        // SAFETY: `parent_to_world` is either the static identity matrix or a
-        // live scene matrix borrowed above and stays frozen for this value
-        // computation.
         let world_to_parent: Matrix =
-            unsafe { matrix_invert(View::<Matrix, Const>::from_ptr(parent_to_world)) };
+            matrix_invert(View::<Matrix, Const>::from_ref(&parent_to_world));
         // C: `bone->bone_to_parent = ufbxi_mul_matrix(&world_to_parent, &bone->bone_to_world);`
         // — the input is read through the entry's own projected view before the
         // distinct output field is written.
@@ -10849,11 +10632,10 @@ pub(crate) fn update_adjust_transforms<'a>(uc: &'a Context, scene: &'a SceneView
 
 // ufbx.c:23889-23950 `ufbxi_update_scene`
 #[inline(never)]
-pub(crate) unsafe fn update_scene<'a>(
+pub(crate) fn update_scene<'a>(
     scene_view: &'a SceneView,
     initial: bool,
-    transform_overrides: *const TransformOverride,
-    num_transform_overrides: usize,
+    overrides: &[TransformOverride],
 ) {
     // The scene VIEW is the uc-anchored dispatch root: `scene_view` is
     // `<= uc` (minted by the caller from `uc.scene_view()`), and every element
@@ -10862,18 +10644,6 @@ pub(crate) unsafe fn update_scene<'a>(
     // tables reached through them stay provably within the `uc` arena scope.
     // Indexing a list view over its own `count()`, bound once before the loop,
     // is C's `ufbxi_for_ptr_list` walk of the `*mut *mut T` run.
-
-    // The raw (`transform_overrides`, `num_transform_overrides`) pair crosses
-    // the public evaluate ABI; make the slice exactly once at this boundary.
-    // SAFETY: the fn contract is that `transform_overrides` addresses
-    // `num_transform_overrides` readable, initialized `ufbx_transform_override`s
-    // (sorted by `node_id`) live for this call; a zero count takes the empty
-    // arm (the pointer may be null then).
-    let overrides: &[TransformOverride] = if num_transform_overrides > 0 {
-        unsafe { core::slice::from_raw_parts(transform_overrides, num_transform_overrides) }
-    } else {
-        &[]
-    };
 
     // C: `ufbxi_for_ptr_list(ufbx_node, p_node, scene->nodes)`
     let nodes: &'a RefListView<Node> = scene_view.nodes_view();
@@ -11109,30 +10879,25 @@ pub(crate) fn update_scene_settings(settings_view: &SceneSettingsView) {
     // C: `(ufbx_time_mode)ufbxi_find_enum(...)` etc — `ufbxi_find_enum` clamps
     // each result to its enum's `[0, LAST]` range (same device as
     // `ufbxi_update_camera` above).
-    // SAFETY: `ufbxi_find_enum` clamps each result to the `[0, LAST]` range
-    // passed for its enum, so every transmute below is of an in-range
-    // discriminant.
-    unsafe {
-        settings_view.set_time_mode(enum_from_raw::<TimeMode>(find_enum(
-            settings_view.props_view(),
-            &sp::TimeMode,
-            TimeMode::E24Fps as i64,
-            TimeMode::E5994Fps as i64,
-        )));
-        settings_view.set_time_protocol(core::mem::transmute::<u32, TimeProtocol>(find_enum(
-            settings_view.props_view(),
-            &sp::TimeProtocol,
-            TimeProtocol::Default as i64,
-            TimeProtocol::Default as i64,
-        )
-            as u32));
-        settings_view.set_snap_mode(enum_from_raw::<SnapMode>(find_enum(
-            settings_view.props_view(),
-            &sp::SnapOnFrameMode,
-            SnapMode::None as i64,
-            SnapMode::SnapAndPlay as i64,
-        )));
-    }
+
+    settings_view.set_time_mode(enum_from_raw::<TimeMode>(find_enum(
+        settings_view.props_view(),
+        &sp::TimeMode,
+        TimeMode::E24Fps as i64,
+        TimeMode::E5994Fps as i64,
+    )));
+    settings_view.set_time_protocol(enum_from_raw::<TimeProtocol>(find_enum(
+        settings_view.props_view(),
+        &sp::TimeProtocol,
+        TimeProtocol::Default as i64,
+        TimeProtocol::Default as i64,
+    )));
+    settings_view.set_snap_mode(enum_from_raw::<SnapMode>(find_enum(
+        settings_view.props_view(),
+        &sp::SnapOnFrameMode,
+        SnapMode::None as i64,
+        SnapMode::SnapAndPlay as i64,
+    )));
 
     if settings_view.time_mode() != TimeMode::Custom {
         // C: real `ufbxi_time_mode_fps[]` entry promotes to the `double` field.

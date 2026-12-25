@@ -20,12 +20,15 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+use crate::generated::RawProgressCb;
+use crate::native::platform::min_sz;
+use crate::native::view::Const;
 use core::ffi::c_void;
 use core::mem::size_of;
 
 use crate::generated::{InflateInput, InflateRetain};
 use crate::native::allocator::{does_overflow, ZERO_SIZE_BUFFER};
-use crate::native::buf::{push_size, Buf, BufView};
+use crate::native::buf::{push_size, BufView};
 use crate::native::deflate::{inflate, inflate_init_retain};
 use crate::native::error::{
     ufbxi_check, ufbxi_check_err, ufbxi_check_msg, ufbxi_check_return, ufbxi_fail, ufbxi_fail_err,
@@ -37,9 +40,9 @@ use crate::native::io::{
 };
 use crate::native::parse::{
     array_type_size, get_read_offset, is_array_node, is_raw_string, normalize_array_type,
-    update_parse_state, ArrayInfo, Context, InnerContext, Node, ParseState, Value, ValueArray,
-    ValueNum, ValueType, ARRAY_FLAG_PAD_BEGIN, ARRAY_FLAG_RESULT, ARRAY_FLAG_TMP_BUF,
-    MAX_NODE_DEPTH, MAX_NON_ARRAY_VALUES,
+    update_parse_state, ArrayInfo, Context, Node, ParseState, Value, ValueArray, ValueNum,
+    ValueType, ARRAY_FLAG_PAD_BEGIN, ARRAY_FLAG_RESULT, ARRAY_FLAG_TMP_BUF, MAX_NODE_DEPTH,
+    MAX_NON_ARRAY_VALUES,
 };
 use crate::native::platform::{
     f64_to_i32, f64_to_i64, min32, read_f32, read_f64, read_i16, read_i32, read_i64, read_u32,
@@ -110,64 +113,72 @@ macro_rules! ufbxi_cast_f64_to_i64 {
 // C: `ufbxi_nodiscard static ufbxi_noinline char *` — returns NULL on failure.
 #[inline(never)]
 #[must_use]
-pub(crate) fn swap_endian(uc: &Context, src: &[u8], count: usize, elem_size: usize) -> *mut u8 {
+pub(crate) fn swap_endian<'a>(
+    uc: &'a Context,
+    src: &[u8],
+    count: usize,
+    elem_size: usize,
+) -> Option<Run<'a, u8, Const>> {
     ufbxi_dev_assert!(elem_size > 1);
     let total_size = count.wrapping_mul(elem_size);
     ufbxi_check_return!(
         uc,
         !does_overflow(total_size, count, elem_size),
-        core::ptr::null_mut(),
+        None,
         "!ufbxi_does_overflow(total_size, count, elem_size)"
     );
     if uc.swap_arr_size() < total_size {
         ufbxi_check_return!(
             uc,
             uc.grow_swap_arr(total_size),
-            core::ptr::null_mut(),
+            None,
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->swap_arr)), (&uc->swap_arr), (&uc->swap_arr_size), (total_size))"
         );
     }
     let dst: *mut u8 = uc.swap_arr();
-    if total_size == 0 || dst.is_null() {
-        return dst;
+    if dst.is_null() {
+        return None;
+    }
+    // SAFETY: `dst` is the non-null context-owned swap buffer, grown above to
+    // at least `total_size` bytes; no slice of it outlives a statement.
+    let dst = unsafe { Run::<u8>::from_raw_parts(dst, total_size) };
+    if total_size == 0 {
+        return Some(dst.as_const());
     }
     ufbx_assert!(src.len() >= total_size);
     let src = &src[..total_size];
-    // SAFETY: `dst` is the non-null context-owned swap buffer, grown above to
-    // at least `total_size` bytes; it is exclusively written for this call.
-    let dst_bytes = unsafe { core::slice::from_raw_parts_mut(dst, total_size) };
 
     match elem_size {
         2 => {
             // C: `ufbxi_nounroll` — optimizer pragma, no Rust analogue.
             for i in 0..count {
                 let base = i * 2;
-                dst_bytes[base] = src[base + 1];
-                dst_bytes[base + 1] = src[base];
+                dst.write_at(base, src[base + 1]);
+                dst.write_at(base + 1, src[base]);
             }
         }
         4 => {
             // C: `ufbxi_nounroll` — optimizer pragma, no Rust analogue.
             for i in 0..count {
                 let base = i * 4;
-                dst_bytes[base] = src[base + 3];
-                dst_bytes[base + 1] = src[base + 2];
-                dst_bytes[base + 2] = src[base + 1];
-                dst_bytes[base + 3] = src[base];
+                dst.write_at(base, src[base + 3]);
+                dst.write_at(base + 1, src[base + 2]);
+                dst.write_at(base + 2, src[base + 1]);
+                dst.write_at(base + 3, src[base]);
             }
         }
         8 => {
             // C: `ufbxi_nounroll` — optimizer pragma, no Rust analogue.
             for i in 0..count {
                 let base = i * 8;
-                dst_bytes[base] = src[base + 7];
-                dst_bytes[base + 1] = src[base + 6];
-                dst_bytes[base + 2] = src[base + 5];
-                dst_bytes[base + 3] = src[base + 4];
-                dst_bytes[base + 4] = src[base + 3];
-                dst_bytes[base + 5] = src[base + 2];
-                dst_bytes[base + 6] = src[base + 1];
-                dst_bytes[base + 7] = src[base];
+                dst.write_at(base, src[base + 7]);
+                dst.write_at(base + 1, src[base + 6]);
+                dst.write_at(base + 2, src[base + 5]);
+                dst.write_at(base + 3, src[base + 4]);
+                dst.write_at(base + 4, src[base + 3]);
+                dst.write_at(base + 5, src[base + 2]);
+                dst.write_at(base + 6, src[base + 1]);
+                dst.write_at(base + 7, src[base]);
             }
         }
         _ => {
@@ -175,49 +186,87 @@ pub(crate) fn swap_endian(uc: &Context, src: &[u8], count: usize, elem_size: usi
         }
     }
 
-    dst
+    Some(dst.as_const())
 }
 
 // Swap the endianness of an array typed with a lowercase letter
 // ufbx.c:8642-8649 `ufbxi_swap_endian_array`
 #[inline(never)]
 #[must_use]
-pub(crate) fn swap_endian_array(uc: &Context, src: &[u8], count: usize, type_: u8) -> *const u8 {
+pub(crate) fn swap_endian_array<'a>(
+    uc: &'a Context,
+    src: &'a [u8],
+    count: usize,
+    type_: u8,
+) -> Option<Run<'a, u8, Const>> {
     match type_ {
         b'i' | b'f' => swap_endian(uc, src, count, 4),
         b'l' | b'd' => swap_endian(uc, src, count, 8),
-        _ => src.as_ptr(),
+        _ => Some(Run::from_slice(src)),
     }
 }
 
-// Rust-port helper (no C counterpart): byte count readable through the pointer
-// `swap_endian_value` returns for `type_`. A swapped value lives in `swap_arr`,
-// which is only guaranteed to hold the bytes that arm swapped; an unswapped
-// one is the caller's 12-byte source window.
+// Rust-port helpers (no C counterpart): `ufbxi_peek_bytes`/`ufbxi_read_bytes` of
+// a few bytes, copied out of the parser window, which the next refill reuses.
 #[inline(always)]
-pub(crate) fn swapped_value_size(type_: u8) -> usize {
-    match type_ {
-        b'Y' => 2,
-        b'I' | b'F' => 4,
-        b'L' | b'D' => 8,
-        b'S' | b'R' => 4,
-        _ => 12,
+pub(crate) fn peek_array<const N: usize>(uc: &Context) -> Option<[u8; N]> {
+    let data: *const u8 = peek_bytes(uc, N);
+    // SAFETY: a non-null result addresses `N` readable bytes.
+    (!data.is_null()).then(|| unsafe { *(data as *const [u8; N]) })
+}
+
+// The leading `size` bytes of the result are read, the rest are zero.
+#[inline(always)]
+fn read_array<const N: usize>(uc: &Context, size: usize) -> Option<[u8; N]> {
+    let mut dst = [0u8; N];
+    let data: *const u8 = read_bytes(uc, size);
+    if data.is_null() {
+        return None;
     }
+    // SAFETY: a non-null result addresses `size` readable bytes.
+    dst[..size].copy_from_slice(unsafe { slice_from_ptr(data, size) });
+    Some(dst)
+}
+
+// The 12 payload bytes after the type code of a peeked value, in native byte
+// order: C's `val = ufbxi_swap_endian_value(uc, val, type)`.
+fn value_words(uc: &Context, window: &[u8; 13], type_: u8) -> Option<[u8; 12]> {
+    let mut words = [0u8; 12];
+    let swapped = swap_endian_value(uc, &window[1..], type_)?;
+    Run::from_mut_slice(&mut words[..swapped.len()]).copy_from(swapped);
+    Some(words)
 }
 
 // Swap the endianness of a single value (shallow, swaps string/array header words)
 // ufbx.c:8652-8662 `ufbxi_swap_endian_value`
 #[inline(never)]
 #[must_use]
-pub(crate) fn swap_endian_value(uc: &Context, src: &[u8], type_: u8) -> *const u8 {
+pub(crate) fn swap_endian_value<'a>(
+    uc: &'a Context,
+    src: &'a [u8],
+    type_: u8,
+) -> Option<Run<'a, u8, Const>> {
     match type_ {
         b'Y' => swap_endian(uc, src, 1, 2),
         b'I' | b'F' => swap_endian(uc, src, 1, 4),
         b'L' | b'D' => swap_endian(uc, src, 1, 8),
         b'S' | b'R' => swap_endian(uc, src, 1, 4),
         b'i' | b'l' | b'f' | b'd' | b'b' => swap_endian(uc, src, 3, 4),
-        _ => src.as_ptr(),
+        _ => Some(Run::from_slice(src)),
     }
+}
+
+// Rust-port helper: `ufbxi_swap_endian_array()` with the result as a slice.
+fn swap_array_bytes<'a>(
+    uc: &'a Context,
+    src: &'a [u8],
+    count: usize,
+    type_: u8,
+) -> Option<&'a [u8]> {
+    // SAFETY: the result is `src` itself or the freshly written `uc->swap_arr`,
+    // which `binary_convert_array` finishes reading before anything reuses it.
+    swap_endian_array(uc, src, count, type_)
+        .map(|run| unsafe { slice_from_ptr(run.as_ptr(), run.len()) })
 }
 
 // Read and convert a post-7000 FBX data array into a different format. `src_type` may be equal to `dst_type`
@@ -227,22 +276,15 @@ pub(crate) fn swap_endian_value(uc: &Context, src: &[u8], type_: u8) -> *const u
 // WITHOUT recording an error (and with `maybe_uc == NULL` so can they not) —
 // `Err(Fail::unrecorded())` carries no payload, so that maps directly.
 #[inline(never)]
-pub(crate) unsafe fn binary_convert_array(
-    maybe_uc: *mut InnerContext,
+pub(crate) fn binary_convert_array<'a>(
+    maybe_uc: Option<&'a Context>,
     src_type: u8,
-    dst_type: u8,
-    mut src: *const c_void,
-    dst: *mut c_void,
-    size: usize,
+    mut src: &'a [u8],
+    dst: &ValueArray,
 ) -> Result<(), Fail> {
-    // SAFETY: `maybe_uc`, when non-null, points to an `InnerContext` that stays
-    // alive, unmoved and write-capable for this call (the fn contract), reached
-    // through `*mut`, so the borrow may be write-capable as `Context` requires.
-    let maybe_uc: Option<&Context> = if maybe_uc.is_null() {
-        None
-    } else {
-        Some(unsafe { Context::from_ptr(maybe_uc) })
-    };
+    let dst: &View<ValueArray, Const> = View::from_ref(dst);
+    let (dst_type, size) = (dst.type_(), dst.size());
+    ufbx_assert!(src.len() == size * array_type_size(src_type));
 
     // TODO: We might want to use the slow path if the machine float/double doesn't match IEEE 754!
     // Convert commented out lines under some `#if UFBX_NON_IEE754` define or something.
@@ -252,64 +294,28 @@ pub(crate) unsafe fn binary_convert_array(
         // The always-on assert above established `Some`; C dereferences
         // `maybe_uc` here unconditionally.
         let uc: &Context = maybe_uc.expect("asserted above");
-        // SAFETY: the caller's `src` holds `size` `src_type` elements. The
-        // bounded span is consumed immediately by the endian copy into `uc`'s
-        // owned `swap_arr`.
-        src = unsafe {
-            swap_endian_array(
-                uc,
-                slice_from_ptr(
-                    src as *const u8,
-                    size.wrapping_mul(array_type_size(src_type)),
-                ),
-                size,
-                src_type,
-            ) as *const c_void
-        };
-        ufbxi_check_err!(uc.error_view(), !src.is_null(), "src");
-        // SAFETY: `src` (the swap buffer, or the caller's decode buffer handed
-        // back unchanged for 1-byte types) and `dst` are distinct allocations
-        // each holding `size * array_type_size(dst_type)` bytes — the
-        // identical-type copy the C mirrors.
+        let swapped = swap_array_bytes(uc, src, size, src_type);
+        ufbxi_check_err!(uc.error_view(), swapped.is_some(), "src");
+        src = swapped.unwrap();
+        // C: `memcpy(dst, src, size * array_type_size(dst_type))`
+        // SAFETY: `dst` holds `size` elements of `dst_type`, which is the element
+        // type of the equally long `src`, a distinct allocation.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                src as *const u8,
-                dst as *mut u8,
-                size * array_type_size(dst_type),
-            );
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst.data() as *mut u8, src.len());
         }
         return Ok(());
     }
 
     // C: `if (maybe_uc && maybe_uc->file_big_endian) {`
     if let Some(uc) = maybe_uc.filter(|uc| uc.file_big_endian()) {
-        // SAFETY: the caller's `src` holds `size` `src_type` elements. The
-        // bounded span is consumed immediately by the endian copy into `uc`'s
-        // owned `swap_arr`.
-        src = unsafe {
-            swap_endian_array(
-                uc,
-                slice_from_ptr(
-                    src as *const u8,
-                    size.wrapping_mul(array_type_size(src_type)),
-                ),
-                size,
-                src_type,
-            ) as *const c_void
-        };
-        ufbxi_check_err!(uc.error_view(), !src.is_null(), "src");
+        let swapped = swap_array_bytes(uc, src, size, src_type);
+        ufbxi_check_err!(uc.error_view(), swapped.is_some(), "src");
+        src = swapped.unwrap();
     }
 
     // The one source run every arm below walks: `size` elements of `src_type`,
     // C's `val` / `val_end` pair.
-    // SAFETY: `src` addresses `size` `src_type` elements — the caller's
-    // contract for the untouched pointer, and for the byte-swapped paths above
-    // the `swap_endian` copy in `uc`'s own `swap_arr`, which that call sized to
-    // the same `size * array_type_size(src_type)` bytes. The span is read-only
-    // and the buffer stays alive and unwritten for the conversion, which
-    // neither allocates nor reads further input.
-    let src_bytes: &[u8] =
-        unsafe { slice_from_ptr(src as *const u8, size * array_type_size(src_type)) };
+    let src_bytes: &[u8] = src;
 
     // C: the two `#define`s below live inside the `switch`; in Rust they must
     // be declared before use. Defined here (inside the fn) so that hygiene lets
@@ -343,12 +349,7 @@ pub(crate) unsafe fn binary_convert_array(
 
     match dst_type {
         b'c' => {
-            // SAFETY: `dst` addresses `size` writable slots of the destination
-            // type, correctly aligned for it (caller contract), staying alive and
-            // unmoved for this call — the conversion below neither allocates nor
-            // frees. This single vouch replaces C's `*d++` walk: every store
-            // through the run is bounds-checked against `size`.
-            let d = unsafe { Run::<u8>::from_raw_parts(dst as *mut u8, size) };
+            let d = dst.run_mut::<u8>();
             match src_type {
                 // case 'c': ufbxi_convert_loop_fast(char, (char), 1, *val != 0); break;
                 b'i' => ufbxi_convert_loop_slow!(d, ufbxi_cast_u8, 4, val, read_i32(val)),
@@ -365,12 +366,7 @@ pub(crate) unsafe fn binary_convert_array(
         }
 
         b'i' => {
-            // SAFETY: `dst` addresses `size` writable slots of the destination
-            // type, correctly aligned for it (caller contract), staying alive and
-            // unmoved for this call — the conversion below neither allocates nor
-            // frees. This single vouch replaces C's `*d++` walk: every store
-            // through the run is bounds-checked against `size`.
-            let d = unsafe { Run::<i32>::from_raw_parts(dst as *mut i32, size) };
+            let d = dst.run_mut::<i32>();
             match src_type {
                 // C-parity: `*val` is `char`, which is SIGNED on this port's targets
                 // (x86-64 SysV and Apple AArch64) — the read sign-extends. This is the
@@ -393,12 +389,7 @@ pub(crate) unsafe fn binary_convert_array(
         }
 
         b'l' => {
-            // SAFETY: `dst` addresses `size` writable slots of the destination
-            // type, correctly aligned for it (caller contract), staying alive and
-            // unmoved for this call — the conversion below neither allocates nor
-            // frees. This single vouch replaces C's `*d++` walk: every store
-            // through the run is bounds-checked against `size`.
-            let d = unsafe { Run::<i64>::from_raw_parts(dst as *mut i64, size) };
+            let d = dst.run_mut::<i64>();
             match src_type {
                 // C-parity: signed `char` deref, see the `dst_type == 'i'` arm above.
                 b'c' => ufbxi_convert_loop_slow!(d, ufbxi_cast_i64, 1, val, val[0] as i8),
@@ -416,12 +407,7 @@ pub(crate) unsafe fn binary_convert_array(
         }
 
         b'f' => {
-            // SAFETY: `dst` addresses `size` writable slots of the destination
-            // type, correctly aligned for it (caller contract), staying alive and
-            // unmoved for this call — the conversion below neither allocates nor
-            // frees. This single vouch replaces C's `*d++` walk: every store
-            // through the run is bounds-checked against `size`.
-            let d = unsafe { Run::<f32>::from_raw_parts(dst as *mut f32, size) };
+            let d = dst.run_mut::<f32>();
             match src_type {
                 // C-parity: signed `char` deref, see the `dst_type == 'i'` arm above.
                 b'c' => ufbxi_convert_loop_slow!(d, ufbxi_cast_f32, 1, val, val[0] as i8),
@@ -439,12 +425,7 @@ pub(crate) unsafe fn binary_convert_array(
         }
 
         b'd' => {
-            // SAFETY: `dst` addresses `size` writable slots of the destination
-            // type, correctly aligned for it (caller contract), staying alive and
-            // unmoved for this call — the conversion below neither allocates nor
-            // frees. This single vouch replaces C's `*d++` walk: every store
-            // through the run is bounds-checked against `size`.
-            let d = unsafe { Run::<f64>::from_raw_parts(dst as *mut f64, size) };
+            let d = dst.run_mut::<f64>();
             match src_type {
                 // C-parity: signed `char` deref, see the `dst_type == 'i'` arm above.
                 b'c' => ufbxi_convert_loop_slow!(d, ufbxi_cast_f64, 1, val, val[0] as i8),
@@ -469,17 +450,16 @@ pub(crate) unsafe fn binary_convert_array(
 // Read pre-7000 separate properties as an array.
 // ufbx.c:8761-8867 `ufbxi_binary_parse_multivalue_array`
 #[inline(never)]
-pub(crate) unsafe fn binary_parse_multivalue_array(
+pub(crate) fn binary_parse_multivalue_array(
     uc: &Context,
-    dst_type: u8,
-    dst: *mut c_void,
-    size: usize,
+    dst: &ValueArray,
     tmp_buf: &BufView,
 ) -> Result<(), Fail> {
+    let dst: &View<ValueArray, Const> = View::from_ref(dst);
+    let (dst_type, size) = (dst.type_(), dst.size());
     if size == 0 {
         return Ok(());
     }
-    let mut val: *const u8;
     let mut val_size: usize;
 
     let file_big_endian: bool = uc.file_big_endian();
@@ -489,34 +469,24 @@ pub(crate) unsafe fn binary_parse_multivalue_array(
         let raw: bool = dst_type == b's';
         // The one destination run this branch fills: `size` `ufbx_string`
         // slots, C's `d` / `d++` walk.
-        // SAFETY: `dst` addresses `size` writable, `String`-aligned slots
-        // (caller contract) in arena memory that stays alive and unmoved for
-        // the loop — the pushes below only append fresh chunks and never move
-        // an existing run. Every store through the run is bounds-checked.
-        let dst_run = unsafe { Run::<String>::from_raw_parts(dst as *mut String, size) };
+        let dst_run = dst.run_mut::<String>();
         for i in 0..size {
-            val = peek_bytes(uc, 13);
-            ufbxi_check!(uc, !val.is_null(), "val");
-            // SAFETY: the non-null `peek_bytes` result is the requested
-            // 13-byte parser window.
-            let val_bytes = unsafe { slice_from_ptr(val, 13) };
+            let val_bytes = peek_array::<13>(uc);
+            ufbxi_check!(uc, val_bytes.is_some(), "val");
+            let val_bytes = val_bytes.unwrap();
             let type_: u8 = val_bytes[0];
-            val = val_bytes[1..].as_ptr();
             ufbxi_check!(
                 uc,
                 type_ == b'S' || type_ == b'R',
                 "type == 'S' || type == 'R'"
             );
-            let mut val_len: usize = 12;
+            let mut value_bytes: &[u8] = &val_bytes[1..];
+            let swapped;
             if file_big_endian {
-                val = swap_endian_value(uc, &val_bytes[1..], type_);
-                ufbxi_check!(uc, !val.is_null(), "val");
-                val_len = swapped_value_size(type_);
+                swapped = value_words(uc, &val_bytes, type_);
+                ufbxi_check!(uc, swapped.is_some(), "val");
+                value_bytes = swapped.as_ref().unwrap();
             }
-            // SAFETY: `val` addresses the 12-byte payload within the peeked
-            // window, or the `val_len` bytes `swap_endian_value` wrote into
-            // the swap buffer for this type.
-            let value_bytes = unsafe { slice_from_ptr(val, val_len) };
             let len: usize = read_u32(value_bytes) as usize;
             consume_bytes(uc, 5);
             // C: `d->data = ufbxi_read_bytes(uc, len); d->length = len;` — the
@@ -535,11 +505,8 @@ pub(crate) unsafe fn binary_parse_multivalue_array(
                 } else {
                     tmp_buf
                 };
-                // SAFETY: `d.data()` is the non-null `len`-byte run just read
-                // from the input (checked above); it lives in the read buffer
-                // or the memory-mapped source, never in `buf`'s own chunks, so
-                // the copy-in does not overlap its destination.
-                let copy = unsafe { buf.push_copy_raw::<u8>(len, d.data()) };
+                // The bytes live in the read buffer or the memory-mapped source.
+                let copy = buf.push_copy_slice::<u8>(d.bytes());
                 // C: `d->data = ufbxi_push_copy(...)` — `length` is unchanged,
                 // so the descriptor is republished with the same `len`.
                 // SAFETY: `copy` is null (checked next) or the fresh
@@ -557,20 +524,19 @@ pub(crate) unsafe fn binary_parse_multivalue_array(
     let mut base: usize = 0;
 
     // C: `#define ufbxi_convert_parse_fast` sits above the string special case;
-    // in Rust the macro body has to see the local `base` (and `val`), so the
+    // in Rust the macro body has to see the local `base`, so the
     // definition moves down to just before its first use. Same expansion.
     macro_rules! ufbxi_convert_parse_fast {
-        ($m_dst:ty, $m_type:expr, $m_expr:expr) => {{
-            let mut d: *mut $m_dst = dst as *mut $m_dst;
+        ($m_dst:ty, $m_type:expr, $m_read:ident) => {{
+            let d: Run<$m_dst> = dst.run_mut();
             while base < size {
-                val = peek_bytes(uc, 13);
-                ufbxi_check!(uc, !val.is_null(), "val");
-                if *val != $m_type {
+                let val_bytes = peek_array::<13>(uc);
+                ufbxi_check!(uc, val_bytes.is_some(), "val");
+                let val_bytes = val_bytes.unwrap();
+                if val_bytes[0] != $m_type {
                     break;
                 }
-                val = val.add(1);
-                *d = ($m_expr) as $m_dst;
-                d = d.add(1);
+                d.write_at(base, $m_read(&val_bytes[1..]));
                 consume_bytes(uc, 1 + size_of::<$m_dst>());
                 base += 1;
             }
@@ -578,19 +544,12 @@ pub(crate) unsafe fn binary_parse_multivalue_array(
     }
 
     if !file_big_endian {
-        // SAFETY: the fast-parse loop re-peeks a fresh 13-byte window each
-        // step (null-checked), reads its typed value, and writes one `$m_dst`
-        // to `d`, which walks the `dst` array of `size` elements (caller
-        // contract) starting at `base`; it advances `d` only after checking
-        // `base < size`, so writes stay in bounds.
-        unsafe {
-            match dst_type {
-                b'i' => ufbxi_convert_parse_fast!(i32, b'I', read_i32(slice_from_ptr(val, 4))),
-                b'l' => ufbxi_convert_parse_fast!(i64, b'L', read_i64(slice_from_ptr(val, 8))),
-                b'f' => ufbxi_convert_parse_fast!(f32, b'F', read_f32(slice_from_ptr(val, 4))),
-                b'd' => ufbxi_convert_parse_fast!(f64, b'D', read_f64(slice_from_ptr(val, 8))),
-                _ => {} // Fallthrough to rest
-            }
+        match dst_type {
+            b'i' => ufbxi_convert_parse_fast!(i32, b'I', read_i32),
+            b'l' => ufbxi_convert_parse_fast!(i64, b'L', read_i64),
+            b'f' => ufbxi_convert_parse_fast!(f32, b'F', read_f32),
+            b'd' => ufbxi_convert_parse_fast!(f64, b'D', read_f64),
+            _ => {} // Fallthrough to rest
         }
 
         // Early return if we handled everything
@@ -604,53 +563,46 @@ pub(crate) unsafe fn binary_parse_multivalue_array(
     // — a nested `macro_rules!` cannot be defined from within another one.
     macro_rules! ufbxi_convert_parse_switch {
         ($m_dst:ty, $m_cast_int:ident, $m_cast_float:ident) => {{
-            let mut d: *mut $m_dst = (dst as *mut $m_dst).add(base);
+            let d: Run<$m_dst> = dst.run_mut();
             let mut i: usize = base;
             while i < size {
-                val = peek_bytes(uc, 13);
-                ufbxi_check!(uc, !val.is_null(), "val");
-                let val_bytes = slice_from_ptr(val, 13);
+                let val_bytes = peek_array::<13>(uc);
+                ufbxi_check!(uc, val_bytes.is_some(), "val");
+                let val_bytes = val_bytes.unwrap();
                 let type_: u8 = val_bytes[0];
-                val = val_bytes[1..].as_ptr();
-                let mut val_len: usize = 12;
+                let mut value_bytes: &[u8] = &val_bytes[1..];
+                let swapped;
                 if file_big_endian {
-                    val = swap_endian_value(uc, &val_bytes[1..], type_);
-                    ufbxi_check!(uc, !val.is_null(), "val");
-                    val_len = swapped_value_size(type_);
+                    swapped = value_words(uc, &val_bytes, type_);
+                    ufbxi_check!(uc, swapped.is_some(), "val");
+                    value_bytes = swapped.as_ref().unwrap();
                 }
-                let value_bytes = slice_from_ptr(val, val_len);
                 match type_ {
                     // C-parity: `*val` is `char` — SIGNED on this port's targets.
                     // Documented exception to the `u8` storage rule, see
                     // PORTING.md "Integer semantics" (the `char` (value) row).
                     b'C' | b'B' => {
-                        *d = $m_cast_int!(value_bytes[0] as i8);
-                        d = d.add(1);
+                        d.write_at(i, $m_cast_int!(value_bytes[0] as i8));
                         val_size = 1 + 1;
                     }
                     b'Y' => {
-                        *d = $m_cast_int!(read_i16(value_bytes));
-                        d = d.add(1);
+                        d.write_at(i, $m_cast_int!(read_i16(value_bytes)));
                         val_size = 2 + 1;
                     }
                     b'I' => {
-                        *d = $m_cast_int!(read_i32(value_bytes));
-                        d = d.add(1);
+                        d.write_at(i, $m_cast_int!(read_i32(value_bytes)));
                         val_size = 4 + 1;
                     }
                     b'L' => {
-                        *d = $m_cast_int!(read_i64(value_bytes));
-                        d = d.add(1);
+                        d.write_at(i, $m_cast_int!(read_i64(value_bytes)));
                         val_size = 8 + 1;
                     }
                     b'F' => {
-                        *d = $m_cast_float!(read_f32(value_bytes));
-                        d = d.add(1);
+                        d.write_at(i, $m_cast_float!(read_f32(value_bytes)));
                         val_size = 4 + 1;
                     }
                     b'D' => {
-                        *d = $m_cast_float!(read_f64(value_bytes));
-                        d = d.add(1);
+                        d.write_at(i, $m_cast_float!(read_f64(value_bytes)));
                         val_size = 8 + 1;
                     }
                     _ => ufbxi_fail!(uc, "Bad multivalue array type"),
@@ -661,22 +613,14 @@ pub(crate) unsafe fn binary_parse_multivalue_array(
         }};
     }
 
-    // SAFETY: the switch loop re-peeks a fresh 13-byte window each step
-    // (null-checked), reads its typed value (for a big-endian file the header
-    // words are first copied byte-swapped into `uc`'s owned swap buffer and
-    // read from there), and writes one `$m_dst` to `d`, which starts at
-    // `base` in the `dst` array of `size` elements (caller contract) and
-    // advances only while `i < size`, so writes stay in bounds.
-    unsafe {
-        match dst_type {
-            b'c' => ufbxi_convert_parse_switch!(u8, ufbxi_cast_u8, ufbxi_cast_u8),
-            b'i' => ufbxi_convert_parse_switch!(i32, ufbxi_cast_i32, ufbxi_cast_f64_to_i32),
-            b'l' => ufbxi_convert_parse_switch!(i64, ufbxi_cast_i64, ufbxi_cast_f64_to_i64),
-            b'f' => ufbxi_convert_parse_switch!(f32, ufbxi_cast_f32, ufbxi_cast_f32),
-            b'd' => ufbxi_convert_parse_switch!(f64, ufbxi_cast_f64, ufbxi_cast_f64),
+    match dst_type {
+        b'c' => ufbxi_convert_parse_switch!(u8, ufbxi_cast_u8, ufbxi_cast_u8),
+        b'i' => ufbxi_convert_parse_switch!(i32, ufbxi_cast_i32, ufbxi_cast_f64_to_i32),
+        b'l' => ufbxi_convert_parse_switch!(i64, ufbxi_cast_i64, ufbxi_cast_f64_to_i64),
+        b'f' => ufbxi_convert_parse_switch!(f32, ufbxi_cast_f32, ufbxi_cast_f32),
+        b'd' => ufbxi_convert_parse_switch!(f64, ufbxi_cast_f64, ufbxi_cast_f64),
 
-            _ => return Err(Fail::unrecorded()),
-        }
+        _ => return Err(Fail::unrecorded()),
     }
 
     Ok(())
@@ -689,41 +633,32 @@ pub(crate) unsafe fn binary_parse_multivalue_array(
 pub(crate) fn push_array_data(
     uc: &Context,
     info: &ArrayInfo,
-    mut size: usize,
+    size: usize,
     tmp_buf: &BufView,
-) -> *mut c_void {
+) -> Option<ValueArray> {
+    let mut push_count: usize = size;
     let elem_size: usize = array_type_size(info.type_);
     // C: `uint32_t flags = info->flags;` (widened from the `uint8_t` field).
     let flags: u32 = info.flags as u32;
     if flags & ARRAY_FLAG_PAD_BEGIN as u32 != 0 {
-        ufbxi_check_return!(
-            uc,
-            size <= usize::MAX - 4,
-            core::ptr::null_mut(),
-            "size <= SIZE_MAX - 4"
-        );
-        size += 4;
+        ufbxi_check_return!(uc, size <= usize::MAX - 4, None, "size <= SIZE_MAX - 4");
+        push_count += 4;
     }
 
     // The array may be pushed either to the result or temporary buffer depending
     // if it's already in the right format
-    let mut arr_buf: *mut Buf = tmp_buf.get();
+    let mut arr_buf: &BufView = tmp_buf;
     if flags & ARRAY_FLAG_RESULT as u32 != 0 {
-        arr_buf = uc.result_mut_ptr();
+        arr_buf = uc.result_view();
     } else if flags & ARRAY_FLAG_TMP_BUF as u32 != 0 {
-        arr_buf = uc.tmp_mut_ptr();
+        arr_buf = uc.tmp_view();
     }
-    // SAFETY: `arr_buf` is a live, initialized `Buf` in context/arena-owned
-    // memory with write-capable provenance (the view's own buffer or a
-    // context-owned one, selected above) — the `BufView::from_ptr` mint
-    // invariant.
-    let mut data: *mut u8 =
-        push_size(unsafe { BufView::from_ptr(arr_buf) }, elem_size, size) as *mut u8;
-    ufbxi_check_return!(uc, !data.is_null(), core::ptr::null_mut(), "data");
+    let mut data: *mut u8 = push_size(arr_buf, elem_size, push_count) as *mut u8;
+    ufbxi_check_return!(uc, !data.is_null(), None, "data");
 
     if flags & ARRAY_FLAG_PAD_BEGIN as u32 != 0 {
-        // SAFETY: `data` is the freshly allocated buffer of `size` elements and
-        // the pad flag added 4 to `size` above, so the leading `elem_size * 4`
+        // SAFETY: `data` is the freshly allocated buffer and
+        // the pad flag added 4 to `push_count` above, so the leading `elem_size * 4`
         // pad bytes are in bounds to zero and to step past.
         unsafe {
             core::ptr::write_bytes(data, 0, elem_size * 4);
@@ -731,15 +666,24 @@ pub(crate) fn push_array_data(
         }
     }
 
-    data as *mut c_void
+    // SAFETY: `size` elements of `info->type` were pushed after the padding, in a
+    // buffer that keeps them alive with the parse tree; the callers fill them.
+    // `'b'` elements are parsed as `'c'` and postprocessed.
+    Some(unsafe {
+        ValueArray::new(
+            data as *mut c_void,
+            size,
+            normalize_array_type(info.type_, b'c'),
+        )
+    })
 }
 
 // ufbx.c:8894-8899 `ufbxi_postprocess_bool_array`
 #[inline(never)]
-pub(crate) fn postprocess_bool_array(data: &mut [u8]) {
+pub(crate) fn postprocess_bool_array(data: Run<'_, u8>) {
     // C: `ufbxi_for(char, b, (char*)data, size)`
-    for b in data {
-        *b = (*b != 0) as u8;
+    for b in data.iter() {
+        b.write_value((b.copied() != 0) as u8);
     }
 }
 
@@ -749,13 +693,11 @@ pub(crate) fn postprocess_bool_array(data: &mut [u8]) {
 pub(crate) struct DeflateTask {
     pub encoded_size: usize,
     pub src_elem_size: usize,
-    pub array_size: usize,
     pub src_type: u8,
-    pub dst_type: u8,
     pub arr_type: u8,
     pub encoded_data: *const c_void,
     pub decoded_data: *mut c_void,
-    pub dst_data: *mut c_void,
+    pub dst_data: ValueArray, // < C: `dst_data`, `array_size` and `dst_type`
     pub inflate_retain: *mut InflateRetain,
 }
 
@@ -765,82 +707,57 @@ pub(crate) struct DeflateTask {
 pub(crate) unsafe extern "C" fn deflate_task_fn(task: *mut Task) -> bool {
     // SAFETY: the thread pool invokes this callback with a live `Task` whose
     // `data` was set to a live `DeflateTask` by the dispatcher below.
-    let t: *mut DeflateTask = unsafe { (*task).data } as *mut DeflateTask;
-
-    let mut input = core::mem::MaybeUninit::<InflateInput>::uninit(); // ufbxi_uninit
-    let input: *mut InflateInput = input.as_mut_ptr();
-    // SAFETY: `input` addresses the local `MaybeUninit` storage (valid to write);
-    // `t` is the live `DeflateTask` above, so its `encoded_*` fields read.
-    unsafe {
-        (*input).total_size = (*t).encoded_size;
-        (*input).data = (*t).encoded_data;
-        (*input).data_size = (*t).encoded_size;
-        (*input).no_header = false;
-        (*input).no_checksum = false;
-        (*input).internal_fast_bits = 0;
-        (*input).progress_cb.fn_ = None;
-        (*input).progress_cb.user = core::ptr::null_mut();
-        (*input).progress_size_before = 0;
-        (*input).progress_size_after = 0;
-        (*input).progress_interval_hint = 0;
-        (*input).buffer = core::ptr::null_mut();
-        (*input).buffer_size = 0;
-        (*input).read_fn = None;
-        (*input).read_user = core::ptr::null_mut();
-    }
-
-    // SAFETY: `t` is the live `DeflateTask`; read its element/array sizes.
-    let decoded_data_size: usize = unsafe { (*t).src_elem_size * (*t).array_size };
-    // SAFETY: `t`'s `decoded_data` is the destination buffer sized for
-    // `decoded_data_size`, `input` is the fully initialized descriptor above,
-    // and `inflate_retain` is the live retain handle stored on the task.
-    let res: isize = unsafe {
-        inflate(
-            (*t).decoded_data,
-            decoded_data_size,
-            input,
-            (*t).inflate_retain,
-        )
+    let (task, t) = unsafe {
+        let task = View::<Task>::from_ptr(task);
+        (task, *(task.data() as *const DeflateTask))
     };
+
+    let input = InflateInput {
+        total_size: t.encoded_size,
+        data: t.encoded_data,
+        data_size: t.encoded_size,
+        no_header: false,
+        no_checksum: false,
+        internal_fast_bits: 0,
+        progress_cb: RawProgressCb {
+            fn_: None,
+            user: core::ptr::null_mut(),
+        },
+        progress_size_before: 0,
+        progress_size_after: 0,
+        progress_interval_hint: 0,
+        buffer: core::ptr::null_mut(),
+        buffer_size: 0,
+        read_fn: None,
+        read_user: core::ptr::null_mut(),
+    };
+
+    let decoded_data_size: usize = t.src_elem_size * t.dst_data.size;
+    // SAFETY: `decoded_data` holds `decoded_data_size` writable bytes, `input`
+    // describes the task's encoded bytes, and `inflate_retain` is the live
+    // retain handle stored on the task.
+    let res: isize =
+        unsafe { inflate(t.decoded_data, decoded_data_size, &input, t.inflate_retain) };
     if res == -28 {
-        // SAFETY: `task` is the live `Task`; write its `error` slot.
-        unsafe { (*task).error = "Cancelled\0".as_ptr() };
+        task.set_error("Cancelled\0".as_ptr());
         return false;
     } else if res != decoded_data_size as isize {
-        // SAFETY: `task` is the live `Task`; write its `error` slot.
-        unsafe { (*task).error = "Bad DEFLATE data\0".as_ptr() };
+        task.set_error("Bad DEFLATE data\0".as_ptr());
         return false;
     }
 
-    // SAFETY: `t` is the live `DeflateTask`; compare its two buffer pointers.
-    if unsafe { (*t).decoded_data != (*t).dst_data } {
-        // SAFETY: `t` is the live `DeflateTask`; `decoded_data`/`dst_data` are its
-        // distinct source/destination buffers of `array_size` elements, converted
-        // with a null `maybe_uc` (this path is never big-endian).
-        let ok = unsafe {
-            binary_convert_array(
-                core::ptr::null_mut(),
-                (*t).src_type,
-                (*t).dst_type,
-                (*t).decoded_data,
-                (*t).dst_data,
-                (*t).array_size,
-            )
-        };
-        if ok.is_err() {
-            // SAFETY: `task` is the live `Task`; write its `error` slot.
-            unsafe { (*task).error = "Failed to convert array\0".as_ptr() };
+    if t.decoded_data != t.dst_data.data {
+        // SAFETY: `inflate` just filled all `decoded_data_size` bytes.
+        let decoded = unsafe { slice_from_ptr(t.decoded_data as *const u8, decoded_data_size) };
+        // This path is never big-endian, so it needs no `maybe_uc`.
+        if binary_convert_array(None, t.src_type, decoded, &t.dst_data).is_err() {
+            task.set_error("Failed to convert array\0".as_ptr());
             return false;
         }
     }
 
-    // SAFETY: `t` is the live `DeflateTask`; read its array element type.
-    if unsafe { (*t).arr_type } == b'b' {
-        // SAFETY: `t`'s `dst_data` holds `array_size` initialized, exclusively
-        // writable bytes for this bool-array task.
-        let data =
-            unsafe { core::slice::from_raw_parts_mut((*t).dst_data as *mut u8, (*t).array_size) };
-        postprocess_bool_array(data);
+    if t.arr_type == b'b' {
+        postprocess_bool_array(View::from_ref(&t.dst_data).run_mut());
     }
 
     true
@@ -900,36 +817,36 @@ fn binary_parse_node_rec(
     let values_len: u64;
     let name_len: u8;
     let header_size: usize = if uc.version() >= 7500 { 25 } else { 13 };
-    let header: *const u8 = read_bytes(uc, header_size);
-    ufbxi_check!(uc, !header.is_null(), "header");
-    // SAFETY: the non-null `read_bytes` result is the requested `header_size`
-    // byte run in the parser buffer.
-    let header_bytes = unsafe { slice_from_ptr(header, header_size) };
-    let mut header_words: *const u8 = header_bytes.as_ptr();
+    let header = read_array::<25>(uc, header_size);
+    ufbxi_check!(uc, header.is_some(), "header");
+    let header = header.unwrap();
+    let mut header_words = [0u8; 24];
     if uc.version() >= 7500 {
+        let words = &mut header_words[..24];
         if uc.file_big_endian() {
-            header_words = swap_endian(uc, &header_bytes[..24], 3, 8);
-            ufbxi_check!(uc, !header_words.is_null(), "header_words");
+            let swapped = swap_endian(uc, &header[..24], 3, 8);
+            ufbxi_check!(uc, swapped.is_some(), "header_words");
+            Run::from_mut_slice(words).copy_from(swapped.unwrap());
+        } else {
+            words.copy_from_slice(&header[..24]);
         }
-        // SAFETY: `header_words` addresses the three 8-byte words from the
-        // 25-byte header, or the corresponding 24-byte swap buffer.
-        let words = unsafe { slice_from_ptr(header_words, 24) };
         end_offset = read_u64(&words[0..]);
         num_values64 = read_u64(&words[8..]);
         values_len = read_u64(&words[16..]);
-        name_len = header_bytes[24];
+        name_len = header[24];
     } else {
+        let words = &mut header_words[..12];
         if uc.file_big_endian() {
-            header_words = swap_endian(uc, &header_bytes[..12], 3, 4);
-            ufbxi_check!(uc, !header_words.is_null(), "header_words");
+            let swapped = swap_endian(uc, &header[..12], 3, 4);
+            ufbxi_check!(uc, swapped.is_some(), "header_words");
+            Run::from_mut_slice(words).copy_from(swapped.unwrap());
+        } else {
+            words.copy_from_slice(&header[..12]);
         }
-        // SAFETY: `header_words` addresses the three 4-byte words from the
-        // 13-byte header, or the corresponding 12-byte swap buffer.
-        let words = unsafe { slice_from_ptr(header_words, 12) };
         end_offset = read_u32(&words[0..]) as u64;
         num_values64 = read_u32(&words[4..]) as u64;
         values_len = read_u32(&words[8..]) as u64;
-        name_len = header_bytes[12];
+        name_len = header[12];
     }
 
     ufbxi_check!(
@@ -957,75 +874,46 @@ fn binary_parse_node_rec(
     ufbxi_check!(uc, node.is_some(), "node");
     let node = node.unwrap();
 
-    // Parse and intern the name to the string pool.
-    let mut name: *const u8 = read_bytes(uc, name_len as usize);
+    let name: *const u8 = read_bytes(uc, name_len as usize);
     ufbxi_check!(uc, !name.is_null(), "name");
-    // SAFETY: `name` is the non-null `name_len`-byte run just read; `push_string`
-    // interns it into `uc`'s string pool and returns the pooled pointer.
-    name = unsafe {
-        push_string(
-            uc.string_pool_view(),
-            name,
-            name_len as usize,
-            core::ptr::null_mut(),
-            true,
-        )
-    };
-    ufbxi_check!(uc, !name.is_null(), "name");
-    // `name`/`name_len` are a run/length pair `name_bytes()` reads together, so
-    // they are published as one raw write rather than through split setters.
-    // SAFETY: `node.get()` is the live zero-initialized `Node` just pushed;
-    // writes exactly its two name fields.
-    unsafe {
-        (*node.get()).name_len = name_len;
-        (*node.get()).name = name;
-    }
+    // SAFETY: `name` is the non-null `name_len`-byte run just read.
+    let name = unsafe { slice_from_ptr(name, name_len as usize) };
+    let name = push_string(uc.string_pool_view(), name, true);
+    ufbxi_check!(uc, name.is_some(), "name");
+    node.set_name(name.unwrap());
 
     let values_end_offset: u64 = get_read_offset(uc).wrapping_add(values_len);
 
-    // Check if the values of the node we're parsing currently should be
-    // treated as an array.
-    let mut arr_info = core::mem::MaybeUninit::<ArrayInfo>::uninit();
-    // SAFETY: this frame's own `ArrayInfo` storage, borrowed exclusively for the
-    // rest of the body — nothing else names it; `is_array_node` writes `flags`
-    // before reading it and writes `type_` on every path returning `true`, so
-    // the reads below never touch uninitialized bytes.
-    let arr_info: &mut ArrayInfo = unsafe { &mut *arr_info.as_mut_ptr() };
-    // SAFETY: `name` is the non-null pooled node name checked above, addressing
-    // its `name_len` interned bytes; `is_array_node` compares the run by
-    // interned pointer identity.
-    let name_run: &[u8] = unsafe { slice_from_ptr(name, name_len as usize) };
-    if is_array_node(uc, parent_state, name_run, arr_info) {
+    let mut arr_info = ArrayInfo { type_: 0, flags: 0 };
+    let name_run: &[u8] = node.name_bytes();
+    if is_array_node(uc, parent_state, name_run, &mut arr_info) {
         // Normalize the array type (eg. 'r' to 'f'/'d' depending on the build)
         // and get the per-element size of the array.
         // Boolean arrays 'b' are normalized to 'c' as they are postprocessed
         // below based on `arr_info.type`.
         let dst_type: u8 = normalize_array_type(arr_info.type_, b'c');
 
-        let arr: *mut ValueArray = tmp_buf.push::<ValueArray>(1);
-        ufbxi_check!(uc, !arr.is_null(), "arr");
+        let arr = tmp_buf.push_one::<ValueArray>();
+        ufbxi_check!(uc, arr.is_some(), "arr");
+        let arr = arr.unwrap();
 
         node.set_value_type_mask(ValueType::Array as u16);
-        node.set_content_array(arr);
-        // SAFETY: `arr` is the freshly pushed, non-null `ValueArray` slot in
-        // `tmp_buf`, which only appends, so it stays alive, unmoved and
-        // write-capable for the rest of this branch.
-        let arr: &View<ValueArray> = unsafe { View::<ValueArray>::from_ptr(arr) };
-        // SAFETY: every branch below sets a payload of this element type.
-        unsafe { arr.set_type_(normalize_array_type(arr_info.type_, b'b')) };
+        node.set_content_array(arr.get());
+        arr.set_empty(
+            normalize_array_type(arr_info.type_, b'b'),
+            core::ptr::null_mut(),
+        );
 
         // Peek the first bytes of the array. We can always look at least 13 bytes
         // ahead safely as valid FBX files must end in a 13/25 byte NULL record.
-        let data: *const u8 = peek_bytes(uc, 13);
-        ufbxi_check!(uc, !data.is_null(), "data");
-        // SAFETY: the non-null `peek_bytes` result is the requested 13-byte
-        // parser window.
-        let data_bytes = unsafe { slice_from_ptr(data, 13) };
+        let data = peek_array::<13>(uc);
+        ufbxi_check!(uc, data.is_some(), "data");
+        let data = data.unwrap();
 
         // Check if the data type is one of the explicit array types (post-7000).
         // Otherwise we form the array by concatenating all the normal values of the
         // node (pre-7000)
-        let mut c: u8 = data_bytes[0];
+        let mut c: u8 = data[0];
 
         // HACK: Override the "type" if either the array is empty or we want to
         // specifically ignore the contents.
@@ -1039,17 +927,16 @@ fn binary_parse_node_rec(
         let mut deferred: bool = false;
 
         if c == b'c' || c == b'b' || c == b'i' || c == b'l' || c == b'f' || c == b'd' {
-            let mut arr_words: *const u8 = data_bytes[1..].as_ptr();
+            let mut arr_words = [0u8; 12];
+            arr_words.copy_from_slice(&data[1..]);
             if uc.file_big_endian() {
-                arr_words = swap_endian(uc, &data_bytes[1..], 3, 4);
-                ufbxi_check!(uc, !arr_words.is_null(), "arr_words");
+                let swapped = swap_endian(uc, &data[1..], 3, 4);
+                ufbxi_check!(uc, swapped.is_some(), "arr_words");
+                Run::from_mut_slice(&mut arr_words).copy_from(swapped.unwrap());
             }
 
             // Parse the array header from the prefix we already peeked above.
-            let mut src_type: u8 = data_bytes[0];
-            // SAFETY: `arr_words` addresses the three 4-byte header words in
-            // the peeked or byte-swapped window.
-            let arr_words = unsafe { slice_from_ptr(arr_words, 12) };
+            let mut src_type: u8 = data[0];
             let size: u32 = read_u32(&arr_words[0..]);
             let encoding: u32 = read_u32(&arr_words[4..]);
             let encoded_size: u32 = read_u32(&arr_words[8..]);
@@ -1069,9 +956,9 @@ fn binary_parse_node_rec(
             );
 
             // Allocate `size` elements for the array.
-            let arr_data: *mut u8 =
-                push_array_data(uc, arr_info, size as usize, tmp_buf) as *mut u8;
-            ufbxi_check!(uc, !arr_data.is_null(), "arr_data");
+            let arr_data = push_array_data(uc, &arr_info, size as usize, tmp_buf);
+            ufbxi_check!(uc, arr_data.is_some(), "arr_data");
+            let arr_data: ValueArray = arr_data.unwrap();
 
             let arr_begin: u64 = get_read_offset(uc);
             ufbxi_check!(
@@ -1091,71 +978,56 @@ fn binary_parse_node_rec(
                 && !uc.file_big_endian()
                 && !uc.local_big_endian()
             {
-                let task: *mut Task =
-                    thread_pool_create_task(uc.thread_pool_view(), deflate_task_fn);
-                if !task.is_null() {
-                    let t: *mut DeflateTask = tmp_buf.push_zero::<DeflateTask>(1);
-                    ufbxi_check!(uc, !t.is_null(), "t");
+                let task = thread_pool_create_task(uc.thread_pool_view(), deflate_task_fn);
+                if let Some(task) = task {
+                    let t = tmp_buf.push_zero_one::<DeflateTask>();
+                    ufbxi_check!(uc, t.is_some(), "t");
+                    let t = t.unwrap();
 
                     // SAFETY: `uc.inflate_retain()` addresses `uc`'s live retain
                     // scratch, reset here for reuse by the deferred task.
                     unsafe { inflate_init_retain(uc.inflate_retain()) };
 
-                    // SAFETY: `t` is the live zero-initialized `DeflateTask` just
-                    // pushed; populate the task's fields from the parsed array
-                    // header.
-                    unsafe {
-                        (*t).src_elem_size = src_elem_size;
-                        (*t).encoded_size = encoded_size as usize;
-                        (*t).array_size = size as usize;
-                        (*t).src_type = src_type;
-                        (*t).dst_type = dst_type;
-                        (*t).arr_type = arr.type_();
-                        (*t).dst_data = arr_data as *mut c_void;
-                        (*t).inflate_retain = uc.inflate_retain();
-                    }
-
+                    let encoded_data: *const c_void;
                     if uc.read_fn().is_none() {
                         // From memory, no need to copy
-                        // SAFETY: `t` is the live task; point its encoded source
-                        // at `uc`'s in-memory read cursor.
-                        unsafe { (*t).encoded_data = uc.data() as *const c_void };
+                        encoded_data = uc.data() as *const c_void;
                         skip_bytes(uc, encoded_size as u64)?;
                     } else {
-                        let encoded_data: *mut c_void =
+                        let data: *mut c_void =
                             tmp_buf.push::<u8>(encoded_size as usize) as *mut c_void;
-                        ufbxi_check!(uc, !encoded_data.is_null(), "encoded_data");
-                        // SAFETY: `encoded_data` is the `encoded_size`-byte scratch
-                        // just pushed; `read_to` fills it from the IO source.
-                        unsafe { read_to(uc, encoded_data, encoded_size as usize) }?;
-                        // SAFETY: `t` is the live task; store the copied buffer.
-                        unsafe { (*t).encoded_data = encoded_data };
+                        ufbxi_check!(uc, !data.is_null(), "encoded_data");
+                        // SAFETY: the `encoded_size`-byte scratch just pushed.
+                        let encoded_run =
+                            unsafe { Run::from_raw_parts(data as *mut u8, encoded_size as usize) };
+                        read_to(uc, encoded_run)?;
+                        encoded_data = data;
                     }
 
+                    let decoded_data: *mut c_void;
                     if src_type != dst_type {
-                        // SAFETY: `t` is the live task; `push_size` allocates a
-                        // `size`-element decode scratch of `src_elem_size` each.
-                        unsafe {
-                            (*t).decoded_data = push_size(tmp_buf, src_elem_size, size as usize)
-                        };
-                        // SAFETY: `t` is the live task; read back its scratch ptr.
-                        ufbxi_check!(
-                            uc,
-                            !unsafe { (*t).decoded_data }.is_null(),
-                            "t->decoded_data"
-                        );
+                        decoded_data = push_size(tmp_buf, src_elem_size, size as usize);
+                        ufbxi_check!(uc, !decoded_data.is_null(), "t->decoded_data");
                     } else {
-                        // SAFETY: `t` is the live task; decode straight into the
-                        // array buffer since no conversion is needed.
-                        unsafe { (*t).decoded_data = arr_data as *mut c_void };
+                        decoded_data = arr_data.data;
                     }
 
-                    // SAFETY: `task` is the live pool task; hand it the populated
-                    // `DeflateTask` and enqueue it on `uc`'s thread pool.
-                    unsafe {
-                        (*task).data = t as *mut c_void;
-                        thread_pool_run_task(uc.thread_pool_view(), task);
-                    }
+                    // C assigns the fields one by one as they become known.
+                    t.write_value(DeflateTask {
+                        encoded_size: encoded_size as usize,
+                        src_elem_size,
+                        src_type,
+                        arr_type: arr.type_(),
+                        encoded_data,
+                        decoded_data,
+                        dst_data: arr_data,
+                        inflate_retain: uc.inflate_retain(),
+                    });
+
+                    task.set_data(t.get() as *mut c_void);
+                    // SAFETY: `task->data` is the arena-stable `DeflateTask` that
+                    // `deflate_task_fn` expects.
+                    unsafe { thread_pool_run_task(uc.thread_pool_view(), task) };
                     deferred = true;
                 }
             }
@@ -1163,7 +1035,7 @@ fn binary_parse_node_rec(
             // If the source and destination types are equal and our build is binary-compatible
             // with the FBX format we can read the decoded data directly into the array buffer.
             // Otherwise we need a temporary buffer to decode the array into before conversion.
-            let mut decoded_data: *mut c_void = arr_data as *mut c_void;
+            let mut decoded_data: *mut c_void = arr_data.data;
             if !deferred && (src_type != dst_type || uc.local_big_endian() != uc.file_big_endian())
             {
                 ufbxi_check!(
@@ -1188,7 +1060,7 @@ fn binary_parse_node_rec(
                 // the data anyway we can use the read buffer as the decoded array source, otherwise
                 // do a plain byte copy to the array/conversion buffer.
                 if uc.yield_size().wrapping_add(uc.data_size()) >= encoded_size as usize
-                    && decoded_data != arr_data as *mut c_void
+                    && decoded_data != arr_data.data
                 {
                     // Yield right after this if we crossed the yield threshold
                     if encoded_size as usize > uc.yield_size() {
@@ -1206,10 +1078,12 @@ fn binary_parse_node_rec(
                     decoded_data = uc.data() as *mut c_void;
                     consume_bytes(uc, encoded_size as usize);
                 } else {
-                    // SAFETY: `decoded_data` is the array/conversion buffer sized
-                    // for `decoded_data_size == encoded_size`; `read_to` fills its
-                    // `encoded_size` bytes from the IO source.
-                    unsafe { read_to(uc, decoded_data, encoded_size as usize) }?;
+                    // SAFETY: the array or conversion buffer, sized for
+                    // `decoded_data_size == encoded_size`.
+                    let decoded_run = unsafe {
+                        Run::from_raw_parts(decoded_data as *mut u8, encoded_size as usize)
+                    };
+                    read_to(uc, decoded_run)?;
                 }
             } else if encoding == 1 {
                 // Encoding 1: DEFLATE
@@ -1217,39 +1091,31 @@ fn binary_parse_node_rec(
                 pause_progress(uc);
 
                 // Inflate the data from the user-provided IO buffer / read callbacks
-                let mut input = core::mem::MaybeUninit::<InflateInput>::uninit();
-                let input: *mut InflateInput = input.as_mut_ptr();
-                // SAFETY: `input` addresses the local `MaybeUninit` storage, valid
-                // to write; initialize the DEFLATE descriptor from `uc`'s cursor.
-                unsafe {
-                    (*input).total_size = encoded_size as usize;
-                    (*input).data = uc.data() as *const c_void;
-                    (*input).data_size = uc.data_size();
-                    (*input).no_header = false;
-                    (*input).no_checksum = false;
-                    (*input).internal_fast_bits = 0;
-                }
+                let mut input = InflateInput {
+                    total_size: encoded_size as usize,
+                    data: uc.data() as *const c_void,
+                    data_size: uc.data_size(),
+                    no_header: false,
+                    no_checksum: false,
+                    internal_fast_bits: 0,
+                    progress_cb: RawProgressCb {
+                        fn_: None,
+                        user: core::ptr::null_mut(),
+                    },
+                    progress_size_before: 0,
+                    progress_size_after: 0,
+                    progress_interval_hint: 0,
+                    buffer: core::ptr::null_mut(),
+                    buffer_size: 0,
+                    read_fn: None,
+                    read_user: core::ptr::null_mut(),
+                };
 
                 if uc.opts_view().progress_cb().fn_.is_some() {
-                    // SAFETY: `input` is the local descriptor above; store the
-                    // progress callback and its byte-range hints.
-                    unsafe {
-                        (*input).progress_cb = uc.opts_view().progress_cb();
-                        (*input).progress_size_before = arr_begin;
-                        (*input).progress_size_after =
-                            uc.progress_bytes_total().wrapping_sub(arr_end);
-                        (*input).progress_interval_hint = uc.progress_interval() as u64;
-                    }
-                } else {
-                    // SAFETY: `input` is the local descriptor above; clear its
-                    // progress fields.
-                    unsafe {
-                        (*input).progress_cb.fn_ = None;
-                        (*input).progress_cb.user = core::ptr::null_mut();
-                        (*input).progress_size_before = 0;
-                        (*input).progress_size_after = 0;
-                        (*input).progress_interval_hint = 0;
-                    }
+                    input.progress_cb = uc.opts_view().progress_cb();
+                    input.progress_size_before = arr_begin;
+                    input.progress_size_after = uc.progress_bytes_total().wrapping_sub(arr_end);
+                    input.progress_interval_hint = uc.progress_interval() as u64;
                 }
 
                 // If the encoded array is larger than the data we have currently buffered
@@ -1260,44 +1126,34 @@ fn binary_parse_node_rec(
                 // usual (given that we clear the `uc->data/_size` buffer below).
                 // NOTE: We _cannot_ share `read_buffer` if we plan to read later from it
                 // as `ufbx_inflate()` overwrites parts of it with zeroes.
-                // SAFETY: `input` is the local descriptor; read its buffered
-                // `data_size` to decide whether inflate must fall back to IO.
-                if encoded_size as usize > unsafe { (*input).data_size } {
-                    // SAFETY: `input` is the local descriptor and `uc.data()` its
-                    // in-memory cursor; give inflate the read buffer/callbacks and
-                    // advance `uc`'s cursor past the `(*input).data_size` bytes it
-                    // consumes from memory.
-                    unsafe {
-                        (*input).buffer = uc.read_buffer() as *mut c_void;
-                        (*input).buffer_size = uc.read_buffer_size();
-                        (*input).read_fn = uc.read_fn();
-                        (*input).read_user = uc.read_user();
-                        uc.set_data_offset(uc.data_offset().wrapping_add(
-                            (encoded_size as usize).wrapping_sub((*input).data_size) as u64,
-                        ));
-                        uc.set_data(uc.data().add((*input).data_size));
-                        uc.set_data_size(0);
-                    }
+                let consumed: usize = min_sz(encoded_size as usize, input.data_size);
+                // SAFETY: the window drops the `consumed <= data_size` buffered
+                // bytes that `inflate` reads from memory (`pause_progress` zeroed
+                // the yield).
+                unsafe {
+                    uc.set_data(uc.data().add(consumed));
+                    uc.set_data_size(uc.data_size().wrapping_sub(consumed));
+                }
+                if encoded_size as usize > input.data_size {
+                    input.buffer = uc.read_buffer() as *mut c_void;
+                    input.buffer_size = uc.read_buffer_size();
+                    input.read_fn = uc.read_fn();
+                    input.read_user = uc.read_user();
+                    uc.set_data_offset(
+                        uc.data_offset().wrapping_add(
+                            (encoded_size as usize).wrapping_sub(input.data_size) as u64,
+                        ),
+                    );
                 } else {
-                    // SAFETY: `input` is the local descriptor; the whole encoded
-                    // array is buffered, so clear inflate's IO fields and advance
-                    // `uc`'s cursor past the `encoded_size` in-memory bytes.
-                    unsafe {
-                        (*input).buffer = core::ptr::null_mut();
-                        (*input).buffer_size = 0;
-                        (*input).read_fn = None;
-                        (*input).read_user = core::ptr::null_mut();
-                        uc.set_data(uc.data().add(encoded_size as usize));
-                        uc.set_data_size(uc.data_size().wrapping_sub(encoded_size as usize));
-                    }
                     resume_progress(uc)?;
                 }
 
                 // SAFETY: `decoded_data` is the destination buffer of
-                // `decoded_data_size` bytes, `input` the fully initialized
-                // descriptor, and `uc.inflate_retain()` `uc`'s live retain scratch.
-                let res: isize =
-                    unsafe { inflate(decoded_data, decoded_data_size, input, uc.inflate_retain()) };
+                // `decoded_data_size` bytes, `input` describes the encoded ones, and
+                // `uc.inflate_retain()` is `uc`'s live retain scratch.
+                let res: isize = unsafe {
+                    inflate(decoded_data, decoded_data_size, &input, uc.inflate_retain())
+                };
                 ufbxi_check_msg!(uc, res != -28, "Cancelled");
                 ufbxi_check_msg!(
                     uc,
@@ -1310,60 +1166,35 @@ fn binary_parse_node_rec(
             }
 
             // Convert the decoded array if necessary.
-            if !deferred && decoded_data != arr_data as *mut c_void {
-                // SAFETY: `decoded_data` holds `size` `src_type` elements and
-                // `arr_data` the `size`-element destination; `uc.get()` is the
-                // live context for the big-endian swap path.
-                unsafe {
-                    binary_convert_array(
-                        uc.get(),
-                        src_type,
-                        dst_type,
-                        decoded_data,
-                        arr_data as *mut c_void,
-                        size as usize,
-                    )
-                }?;
+            if !deferred && decoded_data != arr_data.data {
+                // SAFETY: `decoded_data` holds the `size` decoded `src_type`
+                // elements, in the conversion buffer or the consumed read window,
+                // neither of which is written before the conversion ends.
+                let decoded =
+                    unsafe { slice_from_ptr(decoded_data as *const u8, decoded_data_size) };
+                binary_convert_array(Some(uc), src_type, decoded, &arr_data)?;
             }
 
-            // SAFETY: the `size`-element `dst_type` allocation above, filled by
-            // the conversion or by the deferred task before the node is read.
-            unsafe { arr.set_payload(arr_data as *mut c_void, size as usize) };
+            arr.set_elements(&arr_data);
         } else if c == b'0' || c == b'-' {
-            // Ignore the array
-            // SAFETY: an empty payload of either type. Its address is 32 bytes
-            // into the shared zero-size sentinel, a static of at least 64 bytes.
-            unsafe {
-                arr.set_type_(if c == b'-' { b'-' } else { dst_type });
-                arr.set_payload(ZERO_SIZE_BUFFER.as_ptr().add(32) as *mut c_void, 0);
-            }
+            // The address is 32 bytes into the shared zero-size sentinel, a static
+            // of at least 64 bytes.
+            arr.set_empty(
+                if c == b'-' { b'-' } else { dst_type },
+                ZERO_SIZE_BUFFER.as_ptr().wrapping_add(32) as *mut c_void,
+            );
         } else {
             // Allocate `num_values` elements for the array and parse single values into it.
-            let arr_data: *mut u8 =
-                push_array_data(uc, arr_info, num_values as usize, tmp_buf) as *mut u8;
-            ufbxi_check!(uc, !arr_data.is_null(), "arr_data");
-            // SAFETY: `arr_data` is the `num_values`-element destination just
-            // allocated; the multivalue reader parses single values into it.
-            unsafe {
-                binary_parse_multivalue_array(
-                    uc,
-                    dst_type,
-                    arr_data as *mut c_void,
-                    num_values as usize,
-                    tmp_buf,
-                )
-            }?;
-            // SAFETY: the `num_values`-element `dst_type` run just filled.
-            unsafe { arr.set_payload(arr_data as *mut c_void, num_values as usize) };
+            let arr_data = push_array_data(uc, &arr_info, num_values as usize, tmp_buf);
+            ufbxi_check!(uc, arr_data.is_some(), "arr_data");
+            let arr_data: ValueArray = arr_data.unwrap();
+            binary_parse_multivalue_array(uc, &arr_data, tmp_buf)?;
+            arr.set_elements(&arr_data);
         }
 
         // Post-process boolean arrays
         if !deferred && arr_info.type_ == b'b' {
-            // SAFETY: the array's `data`/`size` describe the just-filled,
-            // exclusively writable bool run to normalize.
-            let data =
-                unsafe { core::slice::from_raw_parts_mut(arr.data() as *mut u8, arr.size()) };
-            postprocess_bool_array(data);
+            postprocess_bool_array(arr.run_mut());
         }
     } else {
         // Parse up to UFBXI_MAX_NON_ARRAY_VALUES as plain values
@@ -1371,34 +1202,27 @@ fn binary_parse_node_rec(
         let vals_run = tmp_buf.push_run::<Value>(num_values as usize);
         ufbxi_check!(uc, vals_run.is_some(), "vals");
         let vals_run = vals_run.unwrap();
-        let vals = vals_run.as_mut_ptr();
 
         // The one destination run this branch fills: C's `vals[i]`, indexed by
         // the same `i` the loop below walks.
-        node.set_content_vals(vals);
+        node.set_content_vals(vals_run.as_mut_ptr());
 
         let mut type_mask: u32 = 0;
         let mut i: usize = 0;
         while i < num_values as usize {
             // The file must end in a 13/25 byte NULL record, so we can peek
             // up to 13 bytes safely here.
-            let data: *const u8 = peek_bytes(uc, 13);
-            ufbxi_check!(uc, !data.is_null(), "data");
-            // SAFETY: the non-null `peek_bytes` result is the requested
-            // 13-byte parser window.
-            let data_bytes = unsafe { slice_from_ptr(data, 13) };
-            let mut value: *const u8 = data_bytes[1..].as_ptr();
-            let type_: u8 = data_bytes[0];
-            let mut value_size: usize = 12;
+            let data = peek_array::<13>(uc);
+            ufbxi_check!(uc, data.is_some(), "data");
+            let data = data.unwrap();
+            let type_: u8 = data[0];
+            let mut value_bytes: &[u8] = &data[1..];
+            let swapped;
             if uc.file_big_endian() {
-                value = swap_endian_value(uc, &data_bytes[1..], type_);
-                ufbxi_check!(uc, !value.is_null(), "value");
-                value_size = swapped_value_size(type_);
+                swapped = value_words(uc, &data, type_);
+                ufbxi_check!(uc, swapped.is_some(), "value");
+                value_bytes = swapped.as_ref().unwrap();
             }
-            // SAFETY: `value` addresses the 12-byte payload in the peeked
-            // window, or the `value_size` bytes `swap_endian_value` wrote into
-            // the swap buffer for this type.
-            let value_bytes = unsafe { slice_from_ptr(value, value_size) };
 
             match type_ {
                 b'C' | b'B' | b'Z' => {
@@ -1484,14 +1308,7 @@ fn binary_parse_node_rec(
 
                     // C: `&vals[i].s` — the string variant of the value union,
                     // written by every path below.
-                    // SAFETY: `vals_run.at(i)` bounds-checks the slot against
-                    // `num_values` and yields its write-capable arena address;
-                    // `&raw mut` projects the union's `s` member, a live
-                    // `SanitizedString` place in the `tmp_buf` run that
-                    // outlives this call.
-                    let s: &SanitizedStringView = unsafe {
-                        SanitizedStringView::from_ptr(&raw mut (*vals_run.at(i).get()).s)
-                    };
+                    let s: &SanitizedStringView = vals_run.at(i).s_view();
                     if length == 0 {
                         s.set_raw_data(EMPTY_CHAR.as_ptr());
                         s.set_utf8_data(EMPTY_CHAR.as_ptr());
@@ -1570,20 +1387,11 @@ fn binary_parse_node_rec(
             num_children += 1;
         }
 
-        // Pop children from `tmp_stack` to a contiguous array
-        // `children`/`num_children` are a run/count pair `children_iter()` reads
-        // together, so they stay raw writes rather than split setters.
-        // SAFETY: `node.get()` is the live pushed `Node`; store its child count,
-        // then its children pointer popped from the tmp stack.
-        unsafe { (*node.get()).num_children = num_children };
         if num_children > 0 {
-            // SAFETY: `node.get()` is that same live slot; `push_pop` moves the
-            // `num_children` children off the tmp stack into `tmp_buf`.
-            unsafe {
-                (*node.get()).children =
-                    tmp_buf.push_pop::<Node>(uc.tmp_stack_view(), num_children as usize)
-            };
-            ufbxi_check!(uc, !node.children().is_null(), "node->children");
+            // Pop children from `tmp_stack` to a contiguous array
+            let children = tmp_buf.push_pop_run::<Node>(uc.tmp_stack_view(), num_children as usize);
+            ufbxi_check!(uc, children.is_some(), "node->children");
+            node.set_children(children.unwrap());
         }
     } else {
         let current_offset: u64 = get_read_offset(uc);
@@ -1625,27 +1433,32 @@ mod tests {
 
             let swapped = swap_endian(context, &src[..6], 3, 2);
             assert_eq!(
-                crate::prelude::slice_from_ptr(swapped, 6),
+                crate::prelude::slice_from_ptr(swapped.unwrap().as_ptr(), 6),
                 [1, 0, 3, 2, 5, 4]
             );
 
             let swapped = swap_endian_array(context, &src[..12], 3, b'i');
             assert_eq!(
-                crate::prelude::slice_from_ptr(swapped, 12),
+                crate::prelude::slice_from_ptr(swapped.unwrap().as_ptr(), 12),
                 [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8]
             );
 
             let swapped = swap_endian_value(context, &src, b'D');
             assert_eq!(
-                crate::prelude::slice_from_ptr(swapped, 8),
+                crate::prelude::slice_from_ptr(swapped.unwrap().as_ptr(), 8),
                 [7, 6, 5, 4, 3, 2, 1, 0]
             );
 
             assert_eq!(
-                swap_endian_array(context, &src, src.len(), b'c'),
+                swap_endian_array(context, &src, src.len(), b'c')
+                    .unwrap()
+                    .as_ptr(),
                 src.as_ptr()
             );
-            assert_eq!(swap_endian_value(context, &src, b'C'), src.as_ptr());
+            assert_eq!(
+                swap_endian_value(context, &src, b'C').unwrap().as_ptr(),
+                src.as_ptr()
+            );
 
             free(Some(context.ator_tmp_view()), uc.swap_arr, uc.swap_arr_size);
         }

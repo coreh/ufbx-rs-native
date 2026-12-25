@@ -9,15 +9,16 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+use crate::native::view::{view_fields, view_project_mut};
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
 
 use crate::generated::{Error, RawThreadOpts, RawThreadPool, ThreadPoolInfo};
 use crate::native::allocator::{alloc, free, Allocator, AllocatorView};
 use crate::native::error::{strlen, ufbxi_check_err, ufbxi_fail_err, ErrorView, Fail, EMPTY_CHAR};
 use crate::native::platform::{min_sz, ufbx_assert, ufbxi_ignore};
-use crate::native::view::{view_raw_mut, view_read, view_write, View};
-use crate::prelude::{ScalarView, ThreadPoolContext};
+use crate::native::view::{view_read, view_write, View};
+use crate::native::zeroed::zeroable_struct;
+use crate::prelude::{String, ThreadPoolContext};
 
 // ufbx.h:170 `#define UFBX_THREAD_GROUP_COUNT 4`
 pub(crate) const THREAD_GROUP_COUNT: usize = 4;
@@ -180,16 +181,19 @@ impl ThreadPoolView {
     /// C: `pool->opts.pool`, the callback table.
     #[inline(always)]
     fn callbacks(&self) -> RawThreadPool {
-        // SAFETY: a field of the live viewed pool, copied bitwise like C; it
-        // holds only fn pointers and an opaque user pointer.
-        unsafe { core::ptr::read(&raw const (*self.get()).opts.pool) }
+        view_read!(self, opts).pool
+    }
+    /// C: `pool->error`
+    #[inline(always)]
+    fn error_view(&self) -> &ErrorView {
+        // SAFETY: the slot `thread_pool_init` stored; the load context that owns
+        // it outlives the pool.
+        unsafe { ErrorView::from_ptr(self.error()) }
     }
     /// C: `&pool->groups[ix]`
     #[inline(always)]
-    fn group_at(&self, ix: u32) -> &ScalarView<TaskGroup> {
-        // SAFETY: the array index is bounds-checked, and the group is a field of
-        // the live viewed pool.
-        unsafe { &*(&raw mut (*self.get()).groups[ix as usize] as *mut ScalarView<TaskGroup>) }
+    fn group_at(&self, ix: u32) -> &View<TaskGroup> {
+        view_project_mut!(self, groups).elems().at(ix as usize)
     }
     /// C: `&pool->tasks[index % pool->num_tasks]`
     #[inline(always)]
@@ -208,21 +212,42 @@ impl ThreadPoolView {
     }
 }
 
+zeroable_struct! {
+    Task { data, error }
+    TaskImp { task, fn_ }
+}
+
+view_fields! {
+    TaskGroup {
+        max_index set_max_index: u32,
+        wait_index set_wait_index: u32,
+    }
+}
+
+view_fields! {
+    Task {
+        data set_data: *mut c_void,
+        error set_error: *const u8,
+    }
+}
+
 impl View<TaskImp> {
     /// C: `&imp->task`
     #[inline(always)]
+    fn task_view(&self) -> &View<Task> {
+        view_project_mut!(self, task)
+    }
+    #[inline(always)]
     fn task_mut_ptr(&self) -> *mut Task {
-        view_raw_mut!(self, task)
+        self.task_view().get()
     }
     #[inline(always)]
     fn task_error(&self) -> *const u8 {
-        // SAFETY: a field of the live viewed ring entry.
-        unsafe { (*self.get()).task.error }
+        self.task_view().error()
     }
     #[inline(always)]
     fn set_task_error(&self, error: *const u8) {
-        // SAFETY: a field of the live viewed ring entry.
-        unsafe { (*self.get()).task.error = error };
+        self.task_view().set_error(error)
     }
     #[inline(always)]
     fn fn_(&self) -> Option<TaskFn> {
@@ -273,37 +298,26 @@ pub(crate) fn thread_pool_wait_imp(
     can_fail: bool,
 ) -> Result<(), Fail> {
     let p_group = pool.group_at(group);
-    let max_index: u32 = p_group.get().max_index;
+    let max_index: u32 = p_group.max_index();
 
-    if p_group.get().wait_index < max_index {
+    if p_group.wait_index() < max_index {
+        let cb = pool.callbacks();
         // SAFETY: C-callback contract: the user's `wait_fn` gets its own `user`
         // pointer and this pool's handle. An enabled pool always has a `wait_fn`.
         unsafe {
-            (pool.callbacks().wait_fn.unwrap())(
-                pool.callbacks().user,
-                pool.context(),
-                group,
-                max_index,
-            );
+            (cb.wait_fn.unwrap())(cb.user, pool.context(), group, max_index);
         }
-        p_group.set(TaskGroup {
-            wait_index: max_index,
-            ..p_group.get()
-        });
+        p_group.set_wait_index(max_index);
     }
     thread_pool_update_finished(pool, max_index);
 
     if pool.failed() && can_fail {
-        // SAFETY: `error` is the slot `thread_pool_init` stored; the load
-        // context that owns it outlives the pool.
-        let error = unsafe { ErrorView::from_ptr(pool.error()) };
+        let error = pool.error_view();
         if !pool.error_desc().is_null() {
             // SAFETY: `error_desc` is the NUL-terminated `'static` string a
             // failing task published.
-            unsafe {
-                (*error.get()).description.data = pool.error_desc();
-                (*error.get()).description.length = strlen(pool.error_desc());
-            }
+            let desc = unsafe { String::new_c(pool.error_desc(), strlen(pool.error_desc())) };
+            error.description_view().set(desc);
         }
         ufbxi_fail_err!(error, "Task failed");
     }
@@ -340,9 +354,7 @@ pub(crate) unsafe fn thread_pool_init(
     opts: &View<RawThreadOpts>,
 ) -> Result<(), Fail> {
     // C: `pool->opts = *opts;` — struct assignment is memcpy.
-    // SAFETY: `opts` views a live, initialized `RawThreadOpts`: scalars and fn
-    // pointers, so the bitwise copy duplicates no ownership.
-    let opts: RawThreadOpts = unsafe { core::ptr::read(opts.get()) };
+    let opts: RawThreadOpts = opts.copied();
     if !(opts.pool.run_fn.is_some() && opts.pool.wait_fn.is_some()) {
         return Ok(());
     }
@@ -355,17 +367,14 @@ pub(crate) unsafe fn thread_pool_init(
 
     pool.set_opts(opts);
     if pool.callbacks().init_fn.is_some() {
-        let mut info = MaybeUninit::<ThreadPoolInfo>::uninit(); // ufbxi_uninit
-        let info: *mut ThreadPoolInfo = info.as_mut_ptr();
-        // SAFETY: `info` addresses the live local above. C: `ufbxi_uninit`
-        // leaves the rest for the callback to fill.
-        unsafe { (*info).max_concurrent_tasks = num_tasks };
+        let cb = pool.callbacks();
+        let info = ThreadPoolInfo {
+            max_concurrent_tasks: num_tasks,
+        };
         ufbxi_check_err!(
             error,
             // SAFETY: C-callback contract, with the live `info` just set up.
-            unsafe {
-                (pool.callbacks().init_fn.unwrap())(pool.callbacks().user, pool.context(), info)
-            },
+            unsafe { (cb.init_fn.unwrap())(cb.user, pool.context(), &info) },
             "pool->opts.pool.init_fn(pool->opts.pool.user, (ufbx_thread_pool_context)pool, &info)"
         );
     }
@@ -397,9 +406,10 @@ pub(crate) unsafe fn thread_pool_free(pool: &ThreadPoolView) {
         i += 1;
     }
 
-    if pool.callbacks().free_fn.is_some() {
+    let cb = pool.callbacks();
+    if let Some(free_fn) = cb.free_fn {
         // SAFETY: C-callback contract.
-        unsafe { (pool.callbacks().free_fn.unwrap())(pool.callbacks().user, pool.context()) };
+        unsafe { free_fn(cb.user, pool.context()) };
     }
 
     // SAFETY: `ator` is null or the live allocator stored by
@@ -433,24 +443,14 @@ pub(crate) fn thread_pool_flush_group(pool: &ThreadPoolView) {
     let start_index: u32 = pool.execute_index();
     let count: u32 = pool.start_index().wrapping_sub(start_index);
     if count > 0 {
-        if pool.callbacks().run_fn.is_some() {
+        let cb = pool.callbacks();
+        if let Some(run_fn) = cb.run_fn {
             // SAFETY: C-callback contract. Every task in the range was published
             // through `thread_pool_run_task`.
-            unsafe {
-                (pool.callbacks().run_fn.unwrap())(
-                    pool.callbacks().user,
-                    pool.context(),
-                    group,
-                    start_index,
-                    count,
-                );
-            }
+            unsafe { run_fn(cb.user, pool.context(), group, start_index, count) };
         }
         let p_group = pool.group_at(group);
-        p_group.set(TaskGroup {
-            max_index: start_index.wrapping_add(count),
-            ..p_group.get()
-        });
+        p_group.set_max_index(start_index.wrapping_add(count));
         pool.set_execute_index(start_index.wrapping_add(count));
     }
     pool.set_group((group + 1) % THREAD_GROUP_COUNT as u32);
@@ -459,40 +459,38 @@ pub(crate) fn thread_pool_flush_group(pool: &ThreadPoolView) {
 // ufbx.c:6131-6152 `ufbxi_thread_pool_create_task`
 #[inline(never)]
 #[must_use]
-pub(crate) fn thread_pool_create_task(pool: &ThreadPoolView, fn_: TaskFn) -> *mut Task {
+pub(crate) fn thread_pool_create_task(pool: &ThreadPoolView, fn_: TaskFn) -> Option<&View<Task>> {
     let index: u32 = pool.start_index();
     if index.wrapping_sub(pool.wait_index()) >= pool.num_tasks() {
         // C-parity: the C nests the same condition twice (ufbx.c:6134-6139) —
         // kept verbatim.
         if index.wrapping_sub(pool.wait_index()) >= pool.num_tasks() {
             // No space left
-            return core::ptr::null_mut();
+            return None;
         }
     } else if index == i32::MAX as u32 {
         // TODO: Expand to 64 bits if possible?
-        return core::ptr::null_mut();
+        return None;
     }
 
     let imp = pool.task_imp(index);
     if index < pool.num_tasks() {
-        // SAFETY: the view covers one whole writable `TaskImp`, for which
-        // all-zero is a valid value.
-        unsafe { core::ptr::write_bytes(imp.get(), 0, 1) };
+        imp.set_zero();
     }
 
     imp.set_fn(Some(fn_));
 
-    imp.task_mut_ptr()
+    Some(imp.task_view())
 }
 
 // ufbx.c:6154-6160 `ufbxi_thread_pool_run_task`
 // Stays `unsafe fn`: publishing hands `task` to a pool thread, so `task->data`
 // must be what the task's `fn_` expects and stay valid until the group is
 // waited on.
-pub(crate) unsafe fn thread_pool_run_task(pool: &ThreadPoolView, task: *mut Task) {
+pub(crate) unsafe fn thread_pool_run_task(pool: &ThreadPoolView, task: &View<Task>) {
     // C: `(void)task;` — `task` is only read by the assert below.
     let _ = task;
     let index: u32 = pool.start_index();
-    ufbx_assert!(task == pool.task_imp(index).task_mut_ptr());
+    ufbx_assert!(task.get() == pool.task_imp(index).task_mut_ptr());
     pool.set_start_index(index.wrapping_add(1));
 }

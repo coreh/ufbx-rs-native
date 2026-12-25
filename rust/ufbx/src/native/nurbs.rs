@@ -17,6 +17,8 @@
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
 
 #[cfg(feature = "tessellation")]
+use crate::native::string_pool::ONE_VEC3;
+#[cfg(feature = "tessellation")]
 use crate::native::view::view_project_mut;
 use core::mem::size_of;
 
@@ -27,7 +29,7 @@ use crate::generated::LineCurve;
 use crate::generated::{CurvePoint, SurfacePoint};
 #[cfg(feature = "tessellation")]
 use crate::generated::{
-    ElementType, Face, LineSegment, Material, Mesh, NurbsCurve, NurbsSurface, NurbsTopology,
+    ElementType, Face, LineSegment, Mesh, NurbsCurve, NurbsSurface, NurbsTopology,
     RawTessellateCurveOpts, RawTessellateSurfaceOpts, Vec2, Vec3,
 };
 use crate::native::allocator::LINE_CURVE_IMP_MAGIC;
@@ -35,7 +37,7 @@ use crate::native::allocator::LINE_CURVE_IMP_MAGIC;
 use crate::native::allocator::{does_overflow, init_ator, Allocator};
 #[cfg(feature = "tessellation")]
 use crate::native::api::{
-    compute_normals, evaluate_nurbs_curve_view, evaluate_nurbs_surface_view, EMPTY_STRING,
+    compute_normals_run, evaluate_nurbs_curve_view, evaluate_nurbs_surface_view, EMPTY_STRING,
     ZERO_VEC2, ZERO_VEC3,
 };
 #[cfg(feature = "tessellation")]
@@ -62,9 +64,9 @@ use crate::native::view::view_raw_mut;
 use crate::native::view::View;
 use crate::native::view::{view_project, view_read, view_write};
 use crate::native::view::{Const, Run};
-use crate::prelude::Real;
 #[cfg(feature = "tessellation")]
-use crate::prelude::{List, Ref};
+use crate::prelude::List;
+use crate::prelude::Real;
 
 // ufbx.c:64-66 `UFBXI_MAX_NURBS_ORDER` (top-of-file config constant, owned by
 // this section — only the NURBS evaluation entry points read it)
@@ -319,10 +321,10 @@ impl TessellateCurveContext {
         view_project_mut!(self, result)
     }
 
-    // `line` — raw-ptr getter (address of field for out-param/mutation sites).
+    // `line` (LineCurve) — typed VIEW handle (reinterpret-in-place).
     #[inline(always)]
-    pub(crate) fn line_mut_ptr(&self) -> *mut LineCurve {
-        view_raw_mut!(self, line)
+    pub(crate) fn line_view(&self) -> &View<LineCurve> {
+        view_project_mut!(self, line)
     }
 
     // `ator_result` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -456,10 +458,10 @@ impl TessellateSurfaceContext {
         view_project_mut!(self, tmp)
     }
 
-    // `mesh` — raw-ptr getter (address of field for out-param/mutation sites).
+    // `mesh` (Mesh) — typed VIEW handle (reinterpret-in-place).
     #[inline(always)]
-    pub(crate) fn mesh_mut_ptr(&self) -> *mut Mesh {
-        view_raw_mut!(self, mesh)
+    pub(crate) fn mesh_view(&self) -> &View<Mesh> {
+        view_project_mut!(self, mesh)
     }
 
     // `position_map` (Map) — typed VIEW handle (reinterpret-in-place); accessors on MapView.
@@ -547,7 +549,6 @@ pub(crate) fn tessellate_nurbs_curve_imp(
     let num_sub: usize = tc.opts_view().span_subdivision();
 
     let curve = tc.curve();
-    let line = tc.line_mut_ptr();
     // SAFETY: the context was constructed around this live input curve, whose
     // bytes remain read-only for the tessellation call.
     let curve_view = unsafe { View::<NurbsCurve, Const>::from_ptr(curve) };
@@ -614,26 +615,19 @@ pub(crate) fn tessellate_nurbs_curve_imp(
     );
 
     // Each result-buffer push checks its own element-size/count product.
-    let (indices, vertices, segments): (*mut u32, *mut Vec3, *mut LineSegment) = (
-        tc.result_view().push::<u32>(num_indices),
-        tc.result_view().push::<Vec3>(num_vertices),
-        tc.result_view().push::<LineSegment>(1),
+    let (indices, vertices, segments) = (
+        tc.result_view().push_run::<u32>(num_indices),
+        tc.result_view().push_run::<Vec3>(num_vertices),
+        tc.result_view().push_run::<LineSegment>(1),
     );
     ufbxi_check_err!(
         tc.error_view(),
-        !indices.is_null() && !vertices.is_null() && !segments.is_null(),
+        indices.is_some() && vertices.is_some() && segments.is_some(),
         "indices && vertices && segments"
     );
     let spans = Run::from_list(curve_view.basis().spans_view());
-    // SAFETY: each successful push checked its own byte size, and the combined
-    // check above establishes all three fresh allocations.
-    let (indices_write, vertices_write, segments_write) = unsafe {
-        (
-            Run::<u32>::from_raw_parts(indices, num_indices),
-            Run::<Vec3>::from_raw_parts(vertices, num_vertices),
-            Run::<LineSegment>::from_raw_parts(segments, 1),
-        )
-    };
+    let (indices_write, vertices_write, segments_write) =
+        (indices.unwrap(), vertices.unwrap(), segments.unwrap());
 
     for span_ix in 0..num_spans {
         let num_splits: usize = if span_ix + 1 == num_spans { 1 } else { num_sub };
@@ -661,32 +655,17 @@ pub(crate) fn tessellate_nurbs_curve_imp(
     segment.set_index_begin(0);
     segment.set_num_indices(num_indices as u32);
 
-    // SAFETY: `line` is the context's live, zero-initialized output slot; its
-    // nested color field has the same write-capable provenance and lifetime.
-    // The three result-arena runs were fully initialized above and remain live,
-    // stable, and unwritten for the returned line curve's lifetime.
-    let (line_view, color, control_points, point_indices, segments) = unsafe {
-        let line_view = View::<LineCurve>::from_ptr(line);
-        (
-            line_view,
-            View::<Vec3>::from_ptr(line_view.color_raw()),
-            List::from_raw_parts(vertices, num_vertices),
-            List::from_raw_parts(indices, num_indices),
-            List::from_raw_parts(segments, 1),
-        )
-    };
+    let line_view: &View<LineCurve> = tc.line_view();
     line_view.element().name_view().set(EMPTY_STRING.0);
     line_view.element().set_type(ElementType::LineCurve);
     line_view.element().set_typed_id(u32::MAX);
     line_view.element().set_element_id(u32::MAX);
 
-    color.set_x(1.0f32 as Real);
-    color.set_y(1.0f32 as Real);
-    color.set_z(1.0f32 as Real);
+    line_view.set_color(ONE_VEC3);
 
-    line_view.control_points_view().set(control_points);
-    line_view.point_indices_view().set(point_indices);
-    line_view.segments_view().set(segments);
+    line_view.control_points_view().set_run(vertices_write);
+    line_view.point_indices_view().set_run(indices_write);
+    line_view.segments_view().set_run(segments_write);
 
     line_view.set_from_tessellated_nurbs(true);
 
@@ -709,7 +688,7 @@ pub(crate) fn tessellate_nurbs_curve_imp(
         finish_imp(
             tc.imp(),
             ImpHandle::<SceneImp>::from_payload(curve_view.element().scene().ptr()).refcount_ptr(),
-            line,
+            line_view.get(),
             tc.ator_result(),
             tc.take_result(),
         )
@@ -736,7 +715,6 @@ pub(crate) fn tessellate_nurbs_surface_imp(
     let sub_v: usize = tc.opts_view().span_subdivision_v();
 
     let surface = tc.surface();
-    let mesh = tc.mesh_mut_ptr();
     // SAFETY: the context was constructed around this live input surface,
     // whose bytes remain read-only for the tessellation call.
     let surface_view = unsafe { View::<NurbsSurface, Const>::from_ptr(surface) };
@@ -831,19 +809,13 @@ pub(crate) fn tessellate_nurbs_surface_imp(
     );
 
     // The counts were just overflow-checked above.
-    let position_ix: *mut u32 = tc.tmp_view().push::<u32>(num_indices);
-    let (mut positions, mut normals, uvs, tangents, bitangents): (
-        *mut Vec3,
-        *mut Vec3,
-        *mut Vec2,
-        *mut Vec3,
-        *mut Vec3,
-    ) = (
-        tc.result_view().push::<Vec3>(num_indices + 1),
-        tc.result_view().push::<Vec3>(num_indices + 1),
-        tc.result_view().push::<Vec2>(num_indices + 1),
-        tc.result_view().push::<Vec3>(num_indices + 1),
-        tc.result_view().push::<Vec3>(num_indices + 1),
+    let position_ix = tc.tmp_view().push_run::<u32>(num_indices);
+    let (positions, normals, uvs, tangents, bitangents) = (
+        tc.result_view().push_run::<Vec3>(num_indices + 1),
+        tc.result_view().push_run::<Vec3>(num_indices + 1),
+        tc.result_view().push_run::<Vec2>(num_indices + 1),
+        tc.result_view().push_run::<Vec3>(num_indices + 1),
+        tc.result_view().push_run::<Vec3>(num_indices + 1),
     );
     // C checks `positions && normals` only after writing their zero elements
     // (ufbx.c:28085-28086 vs 28141), so an allocation failure dereferences
@@ -851,41 +823,36 @@ pub(crate) fn tessellate_nurbs_surface_imp(
     // is unobservable, on failure the load reports the error instead.
     ufbxi_check_err!(
         tc.error_view(),
-        !position_ix.is_null()
-            && !uvs.is_null()
-            && !tangents.is_null()
-            && !bitangents.is_null()
-            && !positions.is_null()
-            && !normals.is_null(),
+        position_ix.is_some()
+            && uvs.is_some()
+            && tangents.is_some()
+            && bitangents.is_some()
+            && positions.is_some()
+            && normals.is_some(),
         "position_ix && uvs && tangents && bitangents"
     );
 
-    // SAFETY: all six pointers are the checked non-null fresh arena pushes
-    // above, each `num_indices + 1` elements long.
-    let (position_ix_write, uvs_all, tangents_all, bitangents_all) = unsafe {
-        *positions = ZERO_VEC3;
-        positions = positions.add(1);
-        *normals = ZERO_VEC3;
-        normals = normals.add(1);
-        (
-            Run::<u32>::from_raw_parts(position_ix, num_indices),
-            Run::<Vec2>::from_raw_parts(uvs, num_indices + 1),
-            Run::<Vec3>::from_raw_parts(tangents, num_indices + 1),
-            Run::<Vec3>::from_raw_parts(bitangents, num_indices + 1),
-        )
-    };
+    let (positions, normals) = (positions.unwrap(), normals.unwrap());
+    let (position_ix, uvs, tangents, bitangents) = (
+        position_ix.unwrap(),
+        uvs.unwrap(),
+        tangents.unwrap(),
+        bitangents.unwrap(),
+    );
+    // C: `*positions++ = ufbx_zero_vec3;` and the like for each attribute.
+    positions.write_at(0, ZERO_VEC3);
+    let positions = positions.subrun(1, num_indices);
+    normals.write_at(0, ZERO_VEC3);
+    let normals = normals.subrun(1, num_indices);
 
     // C: index 0 of each attribute array is a reserved zero element; the live
     // sampled data starts at the incremented pointer.
-    uvs_all.write_at(0, ZERO_VEC2);
-    let uvs_write = uvs_all.subrun(1, num_indices);
-    let uvs = uvs_write.as_mut_ptr();
-    tangents_all.write_at(0, ZERO_VEC3);
-    let tangents_write = tangents_all.subrun(1, num_indices);
-    let tangents = tangents_write.as_mut_ptr();
-    bitangents_all.write_at(0, ZERO_VEC3);
-    let bitangents_write = bitangents_all.subrun(1, num_indices);
-    let bitangents = bitangents_write.as_mut_ptr();
+    uvs.write_at(0, ZERO_VEC2);
+    let uvs = uvs.subrun(1, num_indices);
+    tangents.write_at(0, ZERO_VEC3);
+    let tangents = tangents.subrun(1, num_indices);
+    bitangents.write_at(0, ZERO_VEC3);
+    let bitangents = bitangents.subrun(1, num_indices);
 
     let mut num_positions: u32 = 0;
 
@@ -970,15 +937,8 @@ pub(crate) fn tessellate_nurbs_surface_imp(
                     for i in 0..num_neighbors {
                         let nb_ix: usize = neighbors[i];
                         ufbx_assert!(nb_ix < ix);
-                        // SAFETY: raster order initialized the full `[0, ix)`
-                        // position-index prefix, `nb_ix < ix`, and `Run::at()`
-                        // bounds-checks the slot. The stored value is below
-                        // `num_positions`; `positions` remains the inherited
-                        // unchecked raw allocation boundary.
-                        let (nb_pos_ix, nb_pos): (u32, Vec3) = unsafe {
-                            let nb_pos_ix = position_ix_write.at(nb_ix).as_ptr().read();
-                            (nb_pos_ix, *positions.add(nb_pos_ix as usize))
-                        };
+                        let nb_pos_ix: u32 = position_ix.copy_at(nb_ix);
+                        let nb_pos: Vec3 = positions.copy_at(nb_pos_ix as usize);
                         let dx: Real = nb_pos.x - pos.x;
                         let dy: Real = nb_pos.y - pos.y;
                         let dz: Real = nb_pos.z - pos.z;
@@ -990,48 +950,33 @@ pub(crate) fn tessellate_nurbs_surface_imp(
                         }
                     }
 
-                    position_ix_write.write_at(ix, pos_ix);
-                    // SAFETY: `positions` is the inherited unchecked raw
-                    // allocation boundary above. Dense first-seen indices keep
-                    // `pos_ix == num_positions` within the requested capacity.
-                    unsafe {
-                        if pos_ix == num_positions {
-                            *positions.add(pos_ix as usize) = pos;
-                            num_positions = pos_ix + 1;
-                        }
+                    position_ix.write_at(ix, pos_ix);
+                    if pos_ix == num_positions {
+                        positions.write_at(pos_ix as usize, pos);
+                        num_positions = pos_ix + 1;
                     }
-                    let uv = uvs_write.at(ix);
+                    let uv = uvs.at(ix);
                     uv.set_x(original_u);
                     uv.set_y(original_v);
-                    tangents_write.write_at(ix, tangent_u);
-                    bitangents_write.write_at(ix, tangent_v);
+                    tangents.write_at(ix, tangent_u);
+                    bitangents.write_at(ix, tangent_v);
                 }
             }
         }
     }
 
-    let (faces, vertex_ix, attrib_ix): (*mut Face, *mut u32, *mut u32) = (
-        tc.result_view().push::<Face>(num_faces),
-        tc.result_view().push::<u32>(num_faces.wrapping_mul(4)),
-        tc.result_view().push::<u32>(num_faces.wrapping_mul(4)),
+    let (faces, vertex_ix, attrib_ix) = (
+        tc.result_view().push_run::<Face>(num_faces),
+        tc.result_view().push_run::<u32>(num_faces.wrapping_mul(4)),
+        tc.result_view().push_run::<u32>(num_faces.wrapping_mul(4)),
     );
     ufbxi_check_err!(
         tc.error_view(),
-        !faces.is_null() && !vertex_ix.is_null() && !attrib_ix.is_null(),
+        faces.is_some() && vertex_ix.is_some() && attrib_ix.is_some(),
         "faces && vertex_ix && attrib_ix"
     );
-    let corner_capacity = num_faces.wrapping_mul(4);
-    // SAFETY: the sampling loops initialized all `num_indices` tmp slots and
-    // never write them again. Non-empty result pushes provide stable disjoint
-    // slots; zero-count pushes produce empty runs that are never indexed.
-    let (position_ix_read, faces_write, vertex_ix_write, attrib_ix_write) = unsafe {
-        (
-            Run::<u32, Const>::from_const_raw_parts(position_ix, num_indices),
-            Run::<Face>::from_raw_parts(faces, num_faces),
-            Run::<u32>::from_raw_parts(vertex_ix, corner_capacity),
-            Run::<u32>::from_raw_parts(attrib_ix, corner_capacity),
-        )
-    };
+    let (faces_write, vertex_ix_write, attrib_ix_write) =
+        (faces.unwrap(), vertex_ix.unwrap(), attrib_ix.unwrap());
 
     let mut face_ix: usize = 0;
     let mut dst_index: usize = 0;
@@ -1051,13 +996,13 @@ pub(crate) fn tessellate_nurbs_surface_imp(
             attrib_ix_write.write_at(dst_index + 3, attrib[3]);
 
             let mut vertex = [0u32; 4];
-            vertex[0] = position_ix_read.copy_at(attrib[0] as usize);
+            vertex[0] = position_ix.copy_at(attrib[0] as usize);
             vertex_ix_write.write_at(dst_index + 0, vertex[0]);
-            vertex[1] = position_ix_read.copy_at(attrib[1] as usize);
+            vertex[1] = position_ix.copy_at(attrib[1] as usize);
             vertex_ix_write.write_at(dst_index + 1, vertex[1]);
-            vertex[2] = position_ix_read.copy_at(attrib[2] as usize);
+            vertex[2] = position_ix.copy_at(attrib[2] as usize);
             vertex_ix_write.write_at(dst_index + 2, vertex[2]);
-            vertex[3] = position_ix_read.copy_at(attrib[3] as usize);
+            vertex[3] = position_ix.copy_at(attrib[3] as usize);
             vertex_ix_write.write_at(dst_index + 3, vertex[3]);
 
             let mut is_triangle = false;
@@ -1084,70 +1029,37 @@ pub(crate) fn tessellate_nurbs_surface_imp(
         }
     }
 
-    ufbxi_check_err!(
-        tc.error_view(),
-        !positions.is_null() && !normals.is_null(),
-        "positions && normals"
-    );
+    // C: `ufbxi_check_err(&tc->error, positions && normals);` — both were unwrapped
+    // from the check above.
 
-    // SAFETY: `mesh` is tc's own mesh slot, reached through `*mut` off the
-    // context (write-capable provenance for `Mut`) and live for the borrow;
-    // every field accessed below was either filled above or is zero-valid from
-    // tc's zeroed construction (`tessellate_nurbs_surface` creates the whole
-    // context zeroed).
-    let mesh_view = unsafe { View::<Mesh>::from_ptr(mesh) };
+    let mesh_view: &View<Mesh> = tc.mesh_view();
     mesh_view.element().name_view().set(EMPTY_STRING.0);
     mesh_view.element().set_type(ElementType::Mesh);
     mesh_view.element().set_typed_id(u32::MAX);
     mesh_view.element().set_element_id(u32::MAX);
 
-    // SAFETY: every run lives in `tc->result`, which the finished mesh imp owns.
-    // - `positions` is the checked non-null `num_indices + 1` result push
-    //   advanced past its reserved zero element, so `num_indices` slots follow
-    //   it; every sample `ix < num_indices` adds at most one first-seen
-    //   position, so `num_positions <= num_indices`, and the sampling loop wrote
-    //   each `[0, num_positions)` slot.
-    // - `normals` has the same layout and length but is not initialized yet:
-    //   nothing reads it before `compute_normals` below writes all
-    //   `num_positions` slots (`finalize_mesh` only copies the list header into
-    //   `skinned_normal`).
-    // - `vertex_ix` and `attrib_ix` are checked non-null `4 * num_faces` pushes
-    //   and the face loop wrote every slot below `dst_index <= 4 * num_faces`;
-    //   each stored index is a grid sample `< num_indices`.
-    // - `faces` is the checked non-null `num_faces` push, fully written by the
-    //   face loop (it runs `faces_u * faces_v == num_faces` times).
-    // - `uvs`, `tangents` and `bitangents` hold `num_indices` initialized slots
-    //   past their zero element. Their count is C's `dst_index` (ufbx.c:28255)
-    //   and is NOT shown here to be bounded by those slots: the pair is kept for
-    //   C byte parity, no in-crate reader iterates it, and values are only
-    //   reached through `attrib_ix`.
-    let (
-        positions_list,
-        normals_list,
-        vertex_ix_list,
-        attrib_ix_list,
-        faces_list,
-        uvs_list,
-        tangents_list,
-        bitangents_list,
-    ) = unsafe {
+    let num_positions: usize = num_positions as usize;
+    // C-parity: upstream publishes the per-corner attributes with `values.count =
+    // dst_index` (ufbx.c:28256, 28268, 28274) although only `num_indices` values were
+    // pushed, and a mesh has more corners than grid points. The counts are kept as C
+    // reports them; `attrib_ix` only ever indexes the first `num_indices`.
+    // SAFETY: the bases are the live result-buffer runs filled above, and every index
+    // in `attrib_ix` is below `num_indices`, inside the allocation.
+    let (uvs_list, tangents_list, bitangents_list) = unsafe {
         (
-            List::from_raw_parts(positions, num_positions as usize),
-            List::from_raw_parts(normals, num_positions as usize),
-            List::from_raw_parts(vertex_ix, dst_index),
-            List::from_raw_parts(attrib_ix, dst_index),
-            List::from_raw_parts(faces, num_faces),
-            List::from_raw_parts(uvs, dst_index),
-            List::from_raw_parts(tangents, dst_index),
-            List::from_raw_parts(bitangents, dst_index),
+            List::from_raw_parts(uvs.as_mut_ptr(), dst_index),
+            List::from_raw_parts(tangents.as_mut_ptr(), dst_index),
+            List::from_raw_parts(bitangents.as_mut_ptr(), dst_index),
         )
     };
-    mesh_view.vertices_view().set(positions_list);
-    mesh_view.set_num_vertices(num_positions as usize);
+    mesh_view
+        .vertices_view()
+        .set_run(positions.subrun(0, num_positions));
+    mesh_view.set_num_vertices(num_positions);
     let vertex_indices = mesh_view.vertex_indices_view();
-    vertex_indices.set(vertex_ix_list);
+    vertex_indices.set_run(vertex_ix_write.subrun(0, dst_index));
 
-    mesh_view.faces_view().set(faces_list);
+    mesh_view.faces_view().set_run(faces_write);
 
     let vertex_position = mesh_view.vertex_position();
     vertex_position.set_exists(true);
@@ -1160,11 +1072,15 @@ pub(crate) fn tessellate_nurbs_surface_imp(
     let vertex_uv = mesh_view.vertex_uv();
     vertex_uv.set_exists(true);
     vertex_uv.values_view().set(uvs_list);
-    vertex_uv.indices_view().set(attrib_ix_list);
+    vertex_uv
+        .indices_view()
+        .set_run(attrib_ix_write.subrun(0, dst_index));
 
     let vertex_normal = mesh_view.vertex_normal();
     vertex_normal.set_exists(true);
-    vertex_normal.values_view().set(normals_list);
+    vertex_normal
+        .values_view()
+        .set_run(normals.subrun(0, num_positions));
     vertex_normal.indices_view().set(vertex_indices.copied());
 
     let vertex_tangent = mesh_view.vertex_tangent();
@@ -1203,18 +1119,13 @@ pub(crate) fn tessellate_nurbs_surface_imp(
             "mesh->face_material.data"
         );
 
-        let material_ptr = material.ptr();
-        let mat: *mut *mut Material = tc.result_view().push_copy_ref(&material_ptr);
-        ufbxi_check_err!(tc.error_view(), !mat.is_null(), "mat");
-        // SAFETY: `mat` is the checked non-null one-slot result push holding
-        // a copy of `surface->material`, which is non-null (`Some`) and owned
-        // by the source scene that the mesh imp's parent refcount keeps live.
-        unsafe {
+        ufbxi_check_err!(
+            tc.error_view(),
             mesh_view
                 .materials_view()
-                .set_data(mat as *const Ref<Material>);
-            mesh_view.materials_view().set_count(1);
-        }
+                .push_copy(tc.result_view(), &[material]),
+            "mat"
+        );
     }
 
     if !tc.opts_view().skip_mesh_parts() {
@@ -1230,21 +1141,15 @@ pub(crate) fn tessellate_nurbs_surface_imp(
     finalize_mesh_material(tc.result_view(), tc.error_view(), mesh_view)?;
     finalize_mesh(tc.result_view(), tc.error_view(), mesh_view)?;
 
-    // SAFETY: the normal computation operates on tc's own mesh slot;
-    // `vertex_normal.values` is the `normals` push, whose `count` elements are
-    // exactly the run `compute_normals` writes.
-    unsafe {
-        mesh_view.set_generated_normals(true);
-        compute_normals(
-            mesh_view.as_ptr(),
-            mesh_view.vertex_position_ptr(),
-            mesh_view.vertex_normal().indices().data,
-            mesh_view.vertex_normal().indices().count,
-            mesh_view.vertex_normal().values().data as *mut Vec3,
-            mesh_view.vertex_normal().values().count,
-            tc.opts_view().normal_weighting(),
-        );
-    }
+    mesh_view.set_generated_normals(true);
+    compute_normals_run(
+        None,
+        mesh_view,
+        mesh_view.vertex_position(),
+        Run::from_list(mesh_view.vertex_normal().indices_view()).as_const(),
+        Run::from_list(mesh_view.vertex_normal().values_view()),
+        tc.opts_view().normal_weighting(),
+    );
 
     // `compute_normals` initialized the mesh-owned normal values before this
     // optional orientation pass.
@@ -1277,15 +1182,13 @@ pub(crate) fn tessellate_nurbs_surface_imp(
             tc.imp(),
             ImpHandle::<SceneImp>::from_payload(surface_view.element().scene().ptr())
                 .refcount_ptr(),
-            mesh,
+            mesh_view.get(),
             tc.ator_result(),
             tc.take_result(),
         )
     };
 
-    // SAFETY: the imp header is fully initialized just above, so its `mesh`
-    // payload is a live `Mesh` this call owns.
-    unsafe { (*tc.imp()).mesh.subdivision_evaluated = true };
+    finished_imp.payload_view().set_subdivision_evaluated(true);
 
     Ok(finished_imp)
 }

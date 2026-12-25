@@ -576,6 +576,14 @@ impl<'a, T, M: Mode> Run<'a, T, M> {
 
 #[cfg_attr(not(feature = "baking"), allow(dead_code))]
 impl<'a, T> Run<'a, T, Mut> {
+    /// The slots of an uninitialized local array (C: `T arr[N];`), which are
+    /// written before they are read like any other run's.
+    #[inline(always)]
+    pub(crate) fn from_uninit<const N: usize>(array: &'a mut MaybeUninit<[T; N]>) -> Self {
+        // SAFETY: the exclusive borrow covers `N` contiguous writable slots.
+        unsafe { Self::from_raw_parts(array.as_mut_ptr() as *mut T, N) }
+    }
+
     /// Borrow an exclusively held slice as a bounded interior-mutable run.
     ///
     /// The returned capability keeps the exclusive slice borrow active for
@@ -677,6 +685,15 @@ impl<'a, T> Run<'a, T, Mut> {
     }
 }
 
+impl<'a, T> Run<'a, T, Mut> {
+    /// C: an uninitialized local array, filled through the run before it is read.
+    #[inline(always)]
+    pub(crate) fn from_uninit_slice(slice: &'a mut [core::mem::MaybeUninit<T>]) -> Self {
+        // SAFETY: the exclusive borrow holds `len` writable slots for `'a`.
+        unsafe { Self::from_raw_parts(slice.as_mut_ptr() as *mut T, slice.len()) }
+    }
+}
+
 impl<'a, T> Run<'a, T, Const> {
     /// Borrow a shared slice as a bounded initialized read-only run.
     ///
@@ -720,29 +737,7 @@ pub(crate) struct SliceViewIter<'a, T, M: Mode = Mut> {
     _marker: PhantomData<&'a View<T, M>>,
 }
 
-impl<'a, T> SliceViewIter<'a, T, Mut> {
-    /// # Safety
-    /// `base` must point to `count` contiguous, allocated, write-capable `T`
-    /// slots that stay alive and unmoved for `'a` — one arena allocation run
-    /// (e.g. `tag->children` / `tag->num_children`, or a freshly pushed run).
-    /// The run must be genuinely contiguous (`push_pop`-materialized), not
-    /// skip-flagged. The slots need NOT hold initialized `T`: the yielded
-    /// `View<T, Mut>` stores `UnsafeCell<MaybeUninit<T>>`, so an
-    /// `ufbxi_push`-fresh, still-uninitialized run is a legal vouch — the
-    /// caller owes initialization before any read through the yielded views.
-    /// When
-    /// `count == 0` `base` is never offset or dereferenced, so null-with-zero
-    /// is allowed (unlike `slice::from_raw_parts`).
-    #[inline]
-    pub(crate) unsafe fn from_raw_parts(base: *mut T, count: usize) -> Self {
-        Self {
-            base,
-            count,
-            idx: 0,
-            _marker: PhantomData,
-        }
-    }
-}
+impl<'a, T> SliceViewIter<'a, T, Mut> {}
 
 impl<'a, T, M: Mode> Iterator for SliceViewIter<'a, T, M> {
     type Item = &'a View<T, M>;
@@ -760,6 +755,16 @@ impl<'a, T, M: Mode> Iterator for SliceViewIter<'a, T, M> {
         let elem = unsafe { self.base.add(self.idx) };
         self.idx += 1;
         Some(unsafe { View::<T, M>::mint(elem) })
+    }
+}
+
+impl<T, M: Mode> View<T, M> {
+    /// C: `&x` passed with a count of 1.
+    #[cfg_attr(not(feature = "scene-eval"), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn one_run(&self) -> Run<'_, T, M> {
+        // SAFETY: the view is one live slot with `M`'s provenance.
+        unsafe { Run::mint(self.as_ptr().cast_mut(), 1) }
     }
 }
 

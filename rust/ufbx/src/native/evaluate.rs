@@ -20,7 +20,10 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+#[cfg(feature = "skinning-eval")]
+use crate::native::topology::compute_topology;
 use crate::native::view::view_project_mut;
+use crate::native::zeroed::enum_from_raw;
 use core::ffi::c_void;
 use core::mem::{size_of, MaybeUninit};
 use core::ptr;
@@ -31,14 +34,14 @@ use crate::generated::{
     Keyframe, OpenFileInfo, OpenFileType, Prop, PropFlags, PropOverride, PropType, Quat,
     RawAnimOpts, RawGeometryCacheDataOpts, RawLoadOpts, RawOpenFileOpts, RawPropOverrideDesc,
     RawStream, RotationOrder, Scene, Tangent, TransformOverride, UnicodeErrorHandling, Vec3, Vec4,
-    Warning, WarningType,
+    WarningType,
 };
 #[cfg(feature = "scene-eval")]
 use crate::generated::{
     AnimStack, AudioLayer, BlendChannel, BlendKeyframe, BonePose, Constraint, ConstraintTarget,
     DisplayLayer, Material, MaterialMap, MaterialTexture, NameElement, Pose, RawEvaluateOpts,
-    SelectionNode, SelectionSet, Shader, ShaderTexture, ShaderTextureInput, SkinCluster,
-    StereoCamera, Texture, TextureLayer,
+    SelectionNode, SelectionSet, Shader, ShaderTexture, SkinCluster, StereoCamera, Texture,
+    TextureLayer,
 };
 #[cfg(any(feature = "scene-eval", feature = "baking"))]
 use crate::generated::{AnimValue, Node as UfbxNode};
@@ -56,10 +59,12 @@ use crate::native::allocator::{
 };
 #[cfg(feature = "baking")]
 use crate::native::allocator::{grow_array, BAKED_ANIM_IMP_MAGIC};
+#[cfg(feature = "scene-eval")]
+use crate::native::api::ELEMENT_TYPE_SIZE;
 #[cfg(feature = "skinning-eval")]
 use crate::native::api::{
-    add_blend_vertex_offsets_run, catch_get_skin_vertex_matrix, compute_normals, compute_topology,
-    generate_normal_mapping, sample_geometry_cache_vec3, transform_position, ZERO_VEC3,
+    add_blend_vertex_offsets_run, catch_get_skin_vertex_matrix, compute_normals_run,
+    generate_normal_mapping_run, sample_geometry_cache_vec3, transform_position, ZERO_VEC3,
 };
 use crate::native::api::{coordinate_axes_valid, default_open_file, open_file_ctx, EMPTY_STRING};
 use crate::native::api::{
@@ -69,16 +74,14 @@ use crate::native::api::{
 };
 #[cfg(feature = "baking")]
 use crate::native::api::{evaluate_baked_vec3_slice, evaluate_transform_flags, quat_fix_antipodal};
-#[cfg(feature = "scene-eval")]
-use crate::native::api::{evaluate_props_flags, ELEMENT_TYPE_SIZE};
 #[cfg(feature = "baking")]
-use crate::native::buf::{buf_clear, pop};
+use crate::native::buf::buf_clear;
 use crate::native::buf::{buf_free, Buf, BufView};
 use crate::native::cache::{load_external_files, scale_units, transform_to_axes};
 #[cfg(not(feature = "skinning-eval"))]
 use crate::native::error::ufbxi_report_err_msg;
 use crate::native::error::{
-    c_strcmp, fix_error_type, set_err_info, strcmp, strlen, ufbxi_check, ufbxi_check_err,
+    c_strcmp, fix_error_type, set_err_info, strlen, ufbxi_check, ufbxi_check_err,
     ufbxi_check_err_msg, ufbxi_check_msg, ufbxi_fail_err_msg, ufbxi_fail_msg, ufbxi_fmt_err_info,
     utf8_valid_length, Fail, EMPTY_CHAR,
 };
@@ -97,12 +100,10 @@ use crate::native::parse::{find_prop, is_vec3_zero};
 #[cfg(feature = "skinning-eval")]
 use crate::native::platform::max_sz;
 use crate::native::platform::{
-    add_ptr, f64_to_i64, math, ufbx_assert, ufbxi_dev_assert, unstable_sort_run, PATH_SEPARATOR,
+    f64_to_i64, math, ufbx_assert, ufbxi_dev_assert, unstable_sort_run, PATH_SEPARATOR,
 };
 #[cfg(feature = "baking")]
 use crate::native::platform::{macro_stable_sort_run, ufbxi_unreachable};
-#[cfg(feature = "scene-eval")]
-use crate::native::read::opt_ref;
 use crate::native::read::{
     init_file_paths, open_file, read_legacy_root, read_root, ref_ptr, supports_version,
     SYNTHETIC_ID_START,
@@ -113,8 +114,6 @@ use crate::native::scene_process::{
     update_scene_metadata, update_scene_settings, update_scene_settings_obj, AnimImp,
     ConnectionPropKey,
 };
-#[cfg(feature = "scene-eval")]
-use crate::native::scene_process::{MATERIAL_FBX_MAP_COUNT, MATERIAL_PBR_MAP_COUNT};
 use crate::native::string_pool as sp;
 #[cfg(feature = "baking")]
 use crate::native::string_pool::lerp3;
@@ -123,20 +122,12 @@ use crate::native::string_pool::{
 };
 use crate::native::thread::{thread_pool_free, thread_pool_init, THREAD_GROUP_COUNT};
 use crate::native::view::Run;
-use crate::native::view::SliceViewIter;
-use crate::native::view::{
-    view_project, view_raw_const, view_raw_mut, view_raw_shared, view_read, view_read_shared,
-    view_write,
-};
+use crate::native::view::{view_project, view_raw_mut, view_read, view_read_shared, view_write};
 use crate::native::view::{Const, Mode, Mut, View};
 use crate::native::warnings::{pop_warnings, ufbxi_warnf};
 use crate::prelude::as_f64;
 #[cfg(feature = "baking")]
-use crate::prelude::slice_from_ptr;
-#[cfg(feature = "baking")]
 use crate::prelude::ListView;
-#[cfg(any(feature = "scene-eval", feature = "baking"))]
-use crate::prelude::ScalarView;
 use crate::prelude::{List, OpenFileContext, RawStringView, Real, Ref, String, StringView};
 
 // -- Curve evaluation (ufbx.c:25100)
@@ -236,8 +227,9 @@ pub(crate) fn evaluate_skinning(
         max_skinned_indices = max_sz(max_skinned_indices, mesh.num_indices());
     }
 
-    let topo: *mut TopoEdge = buf_tmp.push::<TopoEdge>(max_skinned_indices);
-    ufbxi_check_err!(error, !topo.is_null(), "topo");
+    let topo = buf_tmp.push_run::<TopoEdge>(max_skinned_indices);
+    ufbxi_check_err!(error, topo.is_some(), "topo");
+    let topo = topo.unwrap();
 
     // C: `ufbxi_for_ptr_list(ufbx_mesh, p_mesh, scene->meshes)`
     let meshes = scene.meshes_view();
@@ -263,7 +255,6 @@ pub(crate) fn evaluate_skinning(
         // The `num_vertices` result slots past the sentinel; the capability
         // forms no exclusive slice over arena memory.
         let result_vertices: Run<'_, Vec3> = result_storage.subrun(1, num_vertices);
-        let result_pos: *mut Vec3 = result_vertices.as_mut_ptr();
 
         let mut cached_position: bool = false;
         let mut cached_normals: bool = false;
@@ -292,7 +283,7 @@ pub(crate) fn evaluate_skinning(
                         sample_geometry_cache_vec3(
                             channel.ptr(),
                             time,
-                            result_pos,
+                            result_vertices.as_mut_ptr(),
                             num_vertices,
                             cache_opts,
                         )
@@ -312,7 +303,7 @@ pub(crate) fn evaluate_skinning(
 
                     // C: `normal_data[0] = ufbx_zero_vec3; normal_data++;`
                     normal_storage.write_at(0, ZERO_VEC3);
-                    let normal_data = normal_storage.subrun(1, num_normals).as_mut_ptr();
+                    let normal_data = normal_storage.subrun(1, num_normals);
 
                     // SAFETY: `channel` is a live scene-owned cache channel,
                     // `normal_data` addresses `num_normals` writable `ufbx_vec3`
@@ -322,40 +313,22 @@ pub(crate) fn evaluate_skinning(
                         sample_geometry_cache_vec3(
                             channel.ptr(),
                             time,
-                            normal_data,
+                            normal_data.as_mut_ptr(),
                             num_normals,
                             cache_opts,
                         )
                     };
                     if num_read == num_normals {
                         cached_normals = true;
-                        // SAFETY: the list keeps its count `num_normals` (read
-                        // above, unchanged since); `normal_data` is the
-                        // non-null `num_normals`-slot sub-run of the
-                        // `buf_result` push past the sentinel, all of which the
-                        // cache sample just wrote (`num_read == num_normals`),
-                        // and the result buffer lives with the evaluated scene.
-                        unsafe {
-                            mesh.skinned_normal()
-                                .values_view()
-                                .set_data(normal_data as *const Vec3)
-                        };
+
+                        mesh.skinned_normal().values_view().set_run(normal_data);
                     }
                 }
             }
         }
 
         if !cached_position {
-            // C: `memcpy(result_pos, mesh->vertices.data, num_vertices * sizeof(ufbx_vec3));`
-            // SAFETY: the mesh's `vertices` list holds
-            // `num_vertices == mesh->num_vertices` elements; `result_pos`
-            // addresses that many writable slots of the freshly pushed
-            // allocation, which as a fresh push cannot overlap the previously
-            // allocated source vertex run (even when both live in the same
-            // result buffer, as on the load path).
-            unsafe {
-                ptr::copy_nonoverlapping(mesh.vertices_view().data(), result_pos, num_vertices)
-            };
+            result_vertices.copy_from(Run::from_list(mesh.vertices_view()).subrun(0, num_vertices));
 
             // `result_vertices` is that same run, whose slots the copy above
             // just initialized.
@@ -401,7 +374,7 @@ pub(crate) fn evaluate_skinning(
         }
 
         // SAFETY: the list keeps the count copied from `vertex_position.values`,
-        // which a loaded mesh sizes at `num_vertices`; `result_pos` is the
+        // which a loaded mesh sizes at `num_vertices`; `result_vertices` is the
         // non-null `num_vertices`-slot sub-run past the sentinel of the
         // `buf_result` push, fully written either by the cache sample
         // (`num_read == num_vertices`) or by the vertex copy above, and the
@@ -409,33 +382,19 @@ pub(crate) fn evaluate_skinning(
         unsafe {
             mesh.skinned_position()
                 .values_view()
-                .set_data(result_pos as *const Vec3)
+                .set_data(result_vertices.as_ptr())
         };
 
         if !cached_normals {
             let num_indices: usize = mesh.num_indices();
-            let normal_indices: *mut u32 = buf_result.push::<u32>(num_indices);
-            ufbxi_check_err!(error, !normal_indices.is_null(), "normal_indices");
+            let normal_indices = buf_result.push_run::<u32>(num_indices);
+            ufbxi_check_err!(error, normal_indices.is_some(), "normal_indices");
+            let normal_indices = normal_indices.unwrap();
 
-            // SAFETY: `mesh.as_ptr()` addresses the scene-owned mesh this view
-            // was minted over (read-only use) and `topo` is the non-null
-            // `max_skinned_indices`-element scratch allocation, where
-            // `max_skinned_indices >= mesh->num_indices` (the first loop maxed
-            // over a superset of the meshes this loop skins) covers
-            // `num_indices` entries.
-            unsafe { compute_topology(mesh.as_ptr(), topo, num_indices) };
-            // SAFETY: as above for `mesh`/`topo`; `normal_indices` is the non-null
-            // `num_indices`-element result allocation pushed just above.
-            let num_normals: usize = unsafe {
-                generate_normal_mapping(
-                    mesh.as_ptr(),
-                    topo,
-                    num_indices,
-                    normal_indices,
-                    num_indices,
-                    false,
-                )
-            };
+            let topo = topo.subrun(0, num_indices);
+            compute_topology(mesh, topo);
+            let num_normals: usize =
+                generate_normal_mapping_run(mesh, topo.as_const(), normal_indices, false);
 
             if num_normals == mesh.num_vertices() {
                 mesh.skinned_normal().set_unique_per_vertex(true);
@@ -447,37 +406,21 @@ pub(crate) fn evaluate_skinning(
 
             // C: `normal_data[0] = ufbx_zero_vec3; normal_data++;`
             normal_storage.write_at(0, ZERO_VEC3);
-            let normal_data = normal_storage.subrun(1, num_normals).as_mut_ptr();
+            let normal_data = normal_storage.subrun(1, num_normals);
 
-            // SAFETY: `mesh.as_ptr()` and the `skinned_position` projection both
-            // address the scene-owned mesh this view was minted over (read-only
-            // use); `normal_indices` holds the `num_indices` indices
-            // `generate_normal_mapping` wrote and `normal_data` addresses
-            // `num_normals` writable `ufbx_vec3` slots. `compute_normals`
-            // initializes that whole values run before both stable result-buffer
-            // runs are captured in the returned descriptors.
-            let (normal_values, normal_indices_list) = unsafe {
-                compute_normals(
-                    mesh.as_ptr(),
-                    mesh.skinned_position().as_ptr(),
-                    normal_indices,
-                    num_indices,
-                    normal_data,
-                    num_normals,
-                    normal_weighting,
-                );
-                (
-                    List::from_raw_parts(normal_data, num_normals),
-                    List::from_raw_parts(normal_indices, num_indices),
-                )
-            };
+            compute_normals_run(
+                None,
+                mesh,
+                mesh.skinned_position(),
+                normal_indices.as_const(),
+                normal_data,
+                normal_weighting,
+            );
 
             mesh.set_generated_normals(true);
             mesh.skinned_normal().set_exists(true);
-            mesh.skinned_normal().values_view().set(normal_values);
-            mesh.skinned_normal()
-                .indices_view()
-                .set(normal_indices_list);
+            mesh.skinned_normal().values_view().set_run(normal_data);
+            mesh.skinned_normal().indices_view().set_run(normal_indices);
             mesh.skinned_normal().set_value_reals(3);
         }
     }
@@ -554,31 +497,19 @@ pub(crate) fn resolve_warning_elements(uc: &Context) -> Result<(), Fail> {
     let num_elements: usize = uc.tmp_element_id_view().num_items();
     // Pops uc's element-id stack into uc's tmp buf; `num_elements` is that
     // stack's own item count, so the pop is exact.
-    let element_ids: *mut u32 = uc
+    let element_ids = uc
         .tmp_view()
-        .push_pop::<u32>(uc.tmp_element_id_view(), num_elements);
-    ufbxi_check!(uc, !element_ids.is_null(), "element_ids");
+        .push_pop_run::<u32>(uc.tmp_element_id_view(), num_elements);
+    ufbxi_check!(uc, element_ids.is_some(), "element_ids");
+    let element_ids = element_ids.unwrap();
 
     // C: `ufbxi_for_list(ufbx_warning, warning, uc->scene.metadata.warnings)`
-    let mut warning: *mut Warning =
-        uc.scene_view().metadata_view().warnings_view().data() as *mut Warning;
-    let warning_end: *mut Warning = add_ptr(
-        warning,
-        uc.scene_view().metadata_view().warnings_view().count(),
-    );
-    while warning != warning_end {
-        // SAFETY: `warning` walks the scene's own warning run
-        // (`data`/`count`), and the tagged ids it carries were assigned by
-        // `ufbxi_vwarnf_imp` as positions in the very element-id stack that
-        // was just popped into `element_ids` — see HACK(warning-element) —
-        // so the decoded index is `< num_elements`.
-        unsafe {
-            let element_id: u32 = (*warning).element_id;
-            // Decode `element_id`, see HACK(warning-element) in `ufbxi_vwarnf_imp()` for the encoding.
-            if (element_id & 0x80000000u32) != 0 && element_id != !0u32 {
-                (*warning).element_id = *element_ids.add((element_id & !0x80000000u32) as usize);
-            }
-            warning = warning.add(1);
+    // C: `ufbxi_for_list(ufbx_warning, warning, uc->scene.metadata.warnings)`
+    for warning in Run::from_list(uc.scene_view().metadata_view().warnings_view()).iter() {
+        // Untag encoded element IDs
+        let element_id: u32 = warning.element_id();
+        if (element_id & 0x80000000u32) != 0 && element_id != !0u32 {
+            warning.set_element_id(element_ids.copy_at((element_id & !0x80000000u32) as usize));
         }
     }
 
@@ -737,34 +668,26 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
                 }
             };
         } else {
-            // SAFETY: the callback pointer is `uc`'s own field (live for the
-            // borrow), `stream` is a live local, and
-            // `uc.load_filename()`/`filename_len` describe the caller's filename
-            // run — `open_file`'s contract.
-            ok = unsafe {
-                open_file::<Mut>(
-                    uc.opts_view().open_file_cb_ptr(),
-                    &raw mut stream,
-                    uc.load_filename(),
-                    filename_len,
-                    None,
-                    Some(uc.ator_tmp_view()),
-                    OpenFileType::MainModel,
-                )
-            };
+            // SAFETY: `load_filename`/`filename_len` describe the caller's filename run.
+            let filename = unsafe { String::new_c(uc.load_filename(), filename_len) };
+            ok = open_file::<_, Mut>(
+                uc.opts_view().open_file_cb_view(),
+                crate::prelude::RawStreamView::from_mut(&mut stream),
+                filename,
+                None,
+                Some(uc.ator_tmp_view()),
+                OpenFileType::MainModel,
+            );
         }
         if !ok {
             if error.type_ != ErrorType::None {
-                // cppcheck-suppress uninitStructMember
-                // C: `uc->error = error;` (struct copy)
-                // SAFETY: source is a borrow of the live local `error`,
-                // destination is `uc`'s own error field (live for the borrow),
-                // and the two are distinct allocations.
-                unsafe { ptr::copy_nonoverlapping(&raw const error, uc.error_mut_ptr(), 1) };
+                uc.error_view().write_value(error);
             } else {
                 // SAFETY: `filename`/`filename_len` describe the caller's
                 // filename run.
-                unsafe { set_err_info(Some(uc.error_view()), filename, filename_len) };
+                set_err_info(Some(uc.error_view()), unsafe {
+                    crate::prelude::slice_from_ptr(filename, filename_len)
+                });
             }
             ufbxi_fail_msg!(uc, "open_file_fn()", "File not found");
         }
@@ -942,12 +865,11 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
         let dom_root_view = uc.result_view().push_zero_one::<DomNode>();
         ufbxi_check!(uc, dom_root_view.is_some(), "dom_root");
         let dom_root_view = dom_root_view.unwrap();
-        let dom_root = dom_root_view.get();
         dom_root_view.name_view().set(EMPTY_STRING.0);
         // SAFETY: `dom_root` is that same non-null result-buffer node, which
         // lives as long as the scene the `Ref` is stored into.
         uc.scene_view()
-            .set_dom_root(Some(unsafe { Ref::from_ptr(dom_root) }));
+            .set_dom_root(Some(unsafe { dom_root_view.to_ref() }));
     }
 
     ufbxi_check!(
@@ -959,12 +881,7 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
     // We can free `tmp_parse` already here as all parsing is done by now.
     buf_free(uc.tmp_parse_view());
 
-    // SAFETY: `finalize_scene` takes the same `&Context` this fn was handed.
-    ufbxi_check!(
-        uc,
-        unsafe { finalize_scene(uc) }.is_ok(),
-        "ufbxi_finalize_scene(uc)"
-    );
+    ufbxi_check!(uc, finalize_scene(uc).is_ok(), "ufbxi_finalize_scene(uc)");
 
     update_scene_settings(uc.scene_view().settings_view());
     if uc.scene_view().metadata_view().file_format() == FileFormat::Obj {
@@ -991,22 +908,15 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
     ufbxi_check!(uc, modify_geometry(uc).is_ok(), "ufbxi_modify_geometry(uc)");
     postprocess_scene(uc);
 
-    // SAFETY: the scene is `uc`'s own field (live for the borrow) and the
-    // element run is passed as the empty `(NULL, 0)` pair, which
-    // `update_scene` accepts.
-    unsafe { update_scene(uc.scene_view(), true, ptr::null(), 0) };
+    update_scene(uc.scene_view(), true, &[]);
 
-    // Force a non-NULL anim pointer
-    // SAFETY: `anim_ptr()` addresses `uc`'s own `scene.anim` field, live for the
-    // `&Context` borrow.
-    if unsafe { ref_ptr(uc.scene_view().anim_ptr()) }.is_null() {
-        // C: `uc->scene.anim = ufbxi_push_zero(&uc->result, ufbx_anim, 1);`
-        // (NOT `ufbxi_check`ed in C — a failed allocation leaves it NULL).
-        // SAFETY: as above, writing the same live `scene.anim` field.
-        unsafe {
-            *(uc.scene_view().anim_mut_ptr() as *mut *mut Anim) =
-                uc.result_view().push_zero::<Anim>(1)
-        };
+    // Force an empty anim to be always present. C does not check this push: on failure
+    // the slot stays NULL.
+    if uc.scene_view().anim_opt().is_none() {
+        if let Some(anim) = uc.result_view().push_zero_one::<Anim>() {
+            // SAFETY: the anim lives in the result buffer, with the scene.
+            uc.scene_view().set_anim(unsafe { anim.to_ref() });
+        }
     }
 
     if uc.opts_view().load_external_files() {
@@ -1021,10 +931,8 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
     if uc.opts_view().evaluate_skinning() {
         // C: `ufbx_geometry_cache_data_opts cache_opts = { 0 };`
         let mut cache_opts: RawGeometryCacheDataOpts = crate::native::zeroed::zeroed();
-        // SAFETY: the source is `uc`'s own `opts.open_file_cb` field, live and
-        // initialized for the `&Context` borrow; `ufbx_open_file_cb` is `Copy`,
-        // so the read does not duplicate ownership.
-        cache_opts.open_file_cb = unsafe { ptr::read(uc.opts_view().open_file_cb_ptr()) };
+        // C: `cache_opts.open_file_cb = uc->opts.open_file_cb;` (struct assignment)
+        cache_opts.open_file_cb = uc.opts_view().open_file_cb_view().copied();
         ufbxi_check!(
             uc,
             evaluate_skinning(
@@ -1045,15 +953,11 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
     // Pop warnings to metadata
     ufbxi_check!(
         uc,
-        // SAFETY: the warning list and the scene metadata's warning run and
-        // `has_warning` array are all `uc`'s own fields, live for the borrow.
-        unsafe {
-            pop_warnings(
-                uc.warnings_mut_ptr(),
-                uc.scene_view().metadata_view().warnings_mut_ptr(),
-                uc.scene_view().metadata_view().has_warning_mut_ptr(),
-            )
-        }
+        pop_warnings(
+            uc.warnings_view(),
+            uc.scene_view().metadata_view().warnings_view(),
+            uc.scene_view().metadata_view().has_warning_view(),
+        )
         .is_ok(),
         "ufbxi_pop_warnings(&uc->warnings, &uc->scene.metadata.warnings, uc->scene.metadata.has_warning)"
     );
@@ -1081,21 +985,13 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
 
     // Retain the scene, this must be the final allocation as we copy
     // `ator_result` to `ufbx_scene_imp`.
-    let imp: *mut SceneImp = uc.result_view().push::<SceneImp>(1);
-    ufbxi_check!(uc, !imp.is_null(), "imp");
+    let imp = uc.result_view().push_one::<SceneImp>();
+    ufbxi_check!(uc, imp.is_some(), "imp");
+    let imp_view: &View<SceneImp> = imp.unwrap();
 
     // Expose the wide allocation so `get_imp` can recover this header from a
     // (possibly narrowed) public `&Scene` pointer via exposed provenance.
-    (imp as *mut u8).expose_provenance();
-
-    // SAFETY: `imp` is the non-null (checked just above) `ufbxi_scene_imp`
-    // pushed into `uc`'s result buffer — a live, write-capable arena
-    // allocation that outlives this frame; the `Mut` view's `MaybeUninit`
-    // storage tolerates the still-uninitialized push. The two addresses C
-    // keeps alive PAST this frame (`&imp->refcount.ator`, stored into both
-    // bufs, and `&imp->scene`, stored into every element) stay derived from
-    // `imp` itself below, so they outlive this navigation handle.
-    let imp_view: &View<SceneImp, Mut> = unsafe { View::<SceneImp, Mut>::from_ptr(imp) };
+    (imp_view.get() as *mut u8).expose_provenance();
 
     // SAFETY: the projected pointer addresses `imp`'s own leading `Refcount`
     // field, live for the view above — `init_ref`'s raw-pointer contract; the
@@ -1112,34 +1008,21 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
     // C: `imp->scene = uc->scene;` (struct copy)
     imp_view.scene_view().write_value(uc.scene_view().copied());
     imp_view.refcount_view().set_ator(uc.ator_result());
-    // SAFETY: this retained allocator is used only to own/account and finally
-    // free the transferred result buffers; no later path allocates or reports
-    // an error through it, so its error sink may be null.
+    // Copy retained buffers and translate the allocator struct to the one
+    // contained within `ufbxi_scene_imp`
+    imp_view.refcount_view().set_buf(uc.take_result());
+    imp_view.set_string_buf(uc.string_pool_view().take_buf());
+    // SAFETY: both buffers allocate through the allocator that was just moved into the
+    // same imp, which now has no error slot to report to.
     unsafe {
+        let imp_ator: *mut Allocator = imp_view.refcount_view().ator_view().get();
         imp_view
             .refcount_view()
             .ator_view()
             .set_error(ptr::null_mut());
+        imp_view.refcount_view().buf_view().set_ator(imp_ator);
+        imp_view.string_buf_view().set_ator(imp_ator);
     }
-
-    // Copy retained buffers and translate the allocator struct to the one
-    // contained within `ufbxi_scene_imp`
-    // C: `&imp->refcount.ator` — an address that outlives this frame (both bufs
-    // free through it), so it keeps `imp`'s own whole-header provenance.
-    // SAFETY: `refcount.ator` is a field of the live `ufbxi_scene_imp` above,
-    // so the projection stays inside that allocation.
-    let imp_ator: *mut Allocator = unsafe { &raw mut (*imp).refcount.ator };
-    imp_view.refcount_view().set_buf(uc.take_result());
-    // SAFETY: the populated result buffer was just moved into the imp, and
-    // `imp_ator` points to the allocator state copied into the same stable imp
-    // header above. The imp outlives the buffer, so ownership of every existing
-    // chunk and its allocator state are translated together.
-    unsafe { imp_view.refcount_view().buf_view().set_ator(imp_ator) };
-    imp_view.set_string_buf(uc.string_pool_view().take_buf());
-    // SAFETY: the populated string buffer was just moved into the same imp and
-    // is retargeted to that identical retained allocator state before any
-    // buffer operation. The allocator remains live until imp teardown.
-    unsafe { imp_view.string_buf_view().set_ator(imp_ator) };
 
     let ator_tmp: &AllocatorView = uc.ator_tmp_view();
     imp_view
@@ -1159,22 +1042,15 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
         .metadata_view()
         .set_temp_allocs(ator_tmp.num_allocs());
 
-    // C: `&imp->scene` — stored into every element and read for the scene's
-    // whole lifetime, so it too keeps `imp`'s own whole-header provenance.
-    // SAFETY: `scene` is a field of the live `ufbxi_scene_imp` above.
-    let imp_scene: *mut Scene = unsafe { &raw mut (*imp).scene };
+    // SAFETY: the imp owns the element buffer, so it outlives these back links.
+    let imp_scene: Ref<Scene> = unsafe { imp_view.scene_view().to_ref() };
     // C: `ufbxi_for_ptr_list(ufbx_element, p_elem, imp->scene.elements)`
     let elements = imp_view.scene_view().elements_view();
     for i in 0..elements.count() {
-        // C: `(*p_elem)->scene = &imp->scene;`
-        // SAFETY: `imp_scene` addresses the scene header inside the live
-        // result-buffer `ufbxi_scene_imp`, which outlives the scene itself.
-        elements
-            .at(i)
-            .set_scene(unsafe { Ref::from_ptr(imp_scene) });
+        elements.at(i).set_scene(imp_scene);
     }
 
-    uc.set_scene_imp(imp);
+    uc.set_scene_imp(imp_view.get());
 
     Ok(())
 }
@@ -1186,53 +1062,45 @@ pub(crate) fn free_temp(uc: &Context) {
     // this teardown is its last use (mirrors C `ufbxi_free_temp`).
     unsafe {
         thread_pool_free(uc.thread_pool_view());
-    }
-
-    // SAFETY: single teardown — `free_temp` is reached exactly once per load
-    // context, on the single teardown path of `load` after `load_imp` returns,
-    // so this is the only release of `uc`'s string-pool `temp_str`.
-    unsafe {
         string_pool_temp_free(uc.string_pool_view());
     }
 
-    // SAFETY: every allocator and pointer/capacity pair released through the
-    // raw `free` calls below is uc's own temp-side state, reached through uc's
-    // accessors and valid by construction; this is the last use of all of it
-    // (mirrors C `ufbxi_free_temp`). The buf and map teardowns interleaved
-    // here in C order are safe calls that need no vouch.
+    buf_free(uc.warnings_view().tmp_stack_view());
+
+    map_free(uc.prop_type_map_view());
+    map_free(uc.fbx_id_map_view());
+    map_free(uc.ptr_fbx_id_map_view());
+    map_free(uc.texture_file_map_view());
+    map_free(uc.anim_stack_map_view());
+    map_free(uc.fbx_attr_map_view());
+    map_free(uc.node_prop_set_view());
+    map_free(uc.dom_node_map_view());
+
+    buf_free(uc.tmp_view());
+    buf_free(uc.tmp_parse_view());
+    for i in 0..THREAD_GROUP_COUNT {
+        buf_free(uc.tmp_thread_parse_at(i));
+    }
+    buf_free(uc.tmp_stack_view());
+    buf_free(uc.tmp_connections_view());
+    buf_free(uc.tmp_node_ids_view());
+    buf_free(uc.tmp_elements_view());
+    buf_free(uc.tmp_element_offsets_view());
+    buf_free(uc.tmp_element_fbx_ids_view());
+    buf_free(uc.tmp_element_ptrs_view());
+    for i in 0..ELEMENT_TYPE_COUNT {
+        buf_free(uc.tmp_typed_element_offsets_at(i));
+    }
+    buf_free(uc.tmp_mesh_textures_view());
+    buf_free(uc.tmp_full_weights_view());
+    buf_free(uc.tmp_dom_nodes_view());
+    buf_free(uc.tmp_element_id_view());
+    buf_free(uc.tmp_ascii_spans_view());
+
+    // SAFETY: each pointer/capacity pair is one array of this context, only ever grown
+    // through its temp allocator and unused from here on; that allocator goes last,
+    // after everything that was allocated from it.
     unsafe {
-        buf_free(uc.warnings_view().tmp_stack_view());
-
-        map_free(uc.prop_type_map_view());
-        map_free(uc.fbx_id_map_view());
-        map_free(uc.ptr_fbx_id_map_view());
-        map_free(uc.texture_file_map_view());
-        map_free(uc.anim_stack_map_view());
-        map_free(uc.fbx_attr_map_view());
-        map_free(uc.node_prop_set_view());
-        map_free(uc.dom_node_map_view());
-
-        buf_free(uc.tmp_view());
-        buf_free(uc.tmp_parse_view());
-        for i in 0..THREAD_GROUP_COUNT {
-            buf_free(uc.tmp_thread_parse_at(i));
-        }
-        buf_free(uc.tmp_stack_view());
-        buf_free(uc.tmp_connections_view());
-        buf_free(uc.tmp_node_ids_view());
-        buf_free(uc.tmp_elements_view());
-        buf_free(uc.tmp_element_offsets_view());
-        buf_free(uc.tmp_element_fbx_ids_view());
-        buf_free(uc.tmp_element_ptrs_view());
-        for i in 0..ELEMENT_TYPE_COUNT {
-            buf_free(uc.tmp_typed_element_offsets_at(i));
-        }
-        buf_free(uc.tmp_mesh_textures_view());
-        buf_free(uc.tmp_full_weights_view());
-        buf_free(uc.tmp_dom_nodes_view());
-        buf_free(uc.tmp_element_id_view());
-        buf_free(uc.tmp_ascii_spans_view());
-
         free::<Node>(Some(uc.ator_tmp_view()), uc.top_nodes(), uc.top_nodes_cap());
         free::<*mut c_void>(
             Some(uc.ator_tmp_view()),
@@ -1260,11 +1128,8 @@ pub(crate) fn free_temp(uc: &Context) {
         free::<u8>(Some(uc.ator_tmp_view()), uc.swap_arr(), uc.swap_arr_size());
 
         obj_free(uc);
+        free_ator(uc.ator_tmp_view());
     }
-
-    // SAFETY: `uc.ator_tmp_view()` is the context's own temp allocator, live
-    // for the borrow, torn down exactly once here.
-    unsafe { free_ator(uc.ator_tmp_view()) };
 }
 
 // ufbx.c:25552-25558 `ufbxi_free_result`
@@ -1305,9 +1170,7 @@ pub(crate) unsafe fn load(
         unsafe { ptr::copy_nonoverlapping(user_opts, uc.opts_mut_ptr(), 1) };
     } else {
         // C: `memset(&uc->opts, 0, sizeof(uc->opts));`
-        // SAFETY: `uc.opts_mut_ptr()` addresses `uc`'s own `ufbx_load_opts`
-        // field, so exactly `size_of::<RawLoadOpts>()` bytes are writable there.
-        unsafe { ptr::write_bytes(uc.opts_mut_ptr() as *mut u8, 0, size_of::<RawLoadOpts>()) };
+        uc.opts_view().write_value(crate::native::zeroed::zeroed());
     }
 
     if uc.opts_view().file_size_estimate() != 0 {
@@ -1321,13 +1184,8 @@ pub(crate) unsafe fn load(
     }
 
     // C: `ufbx_inflate_retain inflate_retain; inflate_retain.initialized = false;`
-    // — only `initialized` is written before use.
+    // — only `initialized` is written before use, next to where it is published below.
     let mut inflate_retain = MaybeUninit::<InflateRetain>::uninit();
-    // SAFETY: the projection addresses the `initialized` field of the live local
-    // `MaybeUninit<InflateRetain>` storage, and the write initializes that field
-    // without reading any of the still-uninitialized bytes around it.
-    unsafe { (&raw mut (*inflate_retain.as_mut_ptr()).initialized).write(false) };
-
     // SAFETY: `uc`'s allocators report into `uc`'s own error slot, which lives
     // in the same context and so outlives every use of them.
     unsafe {
@@ -1388,38 +1246,29 @@ pub(crate) unsafe fn load(
 
     uc.set_synthetic_id_counter(SYNTHETIC_ID_START);
 
-    // SAFETY: the pool and error sink are fields of the same live, unmoved
-    // context; the error field remains write-capable for the pool's lifetime.
-    unsafe { uc.string_pool_view().set_error(uc.error_mut_ptr()) };
-    // SAFETY: the string map is still fresh and empty. `uc`'s initialized temp
-    // allocator remains live, unmoved, and write-capable until `free_temp()`
-    // releases this map through it; `map_cmp_string` reads no user data, so the
-    // null `cmp_user` meets its contract.
+    // SAFETY: the pool, its error sink and both allocators are fields of the same live,
+    // unmoved context. The empty map allocates from `ator_tmp` until `free_temp` releases
+    // it, its comparator reads no user data, and the empty buffer uses `ator_result`.
     unsafe {
+        uc.string_pool_view().set_error(uc.error_mut_ptr());
         map_init(
             uc.string_pool_view().map_view(),
             uc.ator_tmp_view(),
             map_cmp_string,
             ptr::null_mut(),
         );
-    }
-    // SAFETY: the empty string buffer is owned by `uc` and wired to its live,
-    // initialized result allocator; the allocator outlives all pool use and
-    // teardown, and all chunks are allocated through this stored pointer.
-    unsafe {
         uc.string_pool_view()
             .buf_view()
-            .set_ator(uc.ator_result_mut_ptr())
-    };
+            .set_ator(uc.ator_result_mut_ptr());
+    }
     uc.string_pool_view().buf_view().set_unordered(true);
     uc.string_pool_view().set_initial_size(1024);
     uc.string_pool_view()
         .set_error_handling(uc.opts_view().unicode_error_handling());
 
-    // SAFETY (every `map_init` below): these maps are still fresh and empty.
-    // `uc`'s initialized temp allocator remains live, unmoved, and
-    // write-capable until `free_temp()` releases every map through it. Each
-    // comparator reads no user data, so the null `cmp_user` meets its contract.
+    // SAFETY: these maps and buffers are empty fields of the live, unmoved load context,
+    // and use its two initialized allocators, which are torn down only after them
+    // (`free_temp`, `free_result`). The comparators read no user data.
     unsafe {
         map_init(
             uc.prop_type_map_view(),
@@ -1469,13 +1318,7 @@ pub(crate) unsafe fn load(
             map_cmp_uintptr,
             ptr::null_mut(),
         );
-    }
 
-    // SAFETY: every buffer below is an empty field of the live, unmoved load
-    // context. Scratch buffers use the initialized temp allocator and result
-    // uses the initialized result allocator; both sibling allocators outlive
-    // all buffer operations and are torn down only after their buffers.
-    unsafe {
         uc.tmp_view().set_ator(uc.ator_tmp_mut_ptr());
         uc.tmp_parse_view().set_ator(uc.ator_tmp_mut_ptr());
         uc.tmp_stack_view().set_ator(uc.ator_tmp_mut_ptr());
@@ -1511,23 +1354,16 @@ pub(crate) unsafe fn load(
     uc.tmp_parse_view().set_clearable(true);
     uc.result_view().set_unordered(true);
 
-    // SAFETY: the warning state, error sink, and result buffer are fields of
-    // the same live, unmoved context and remain write-capable while warnings
-    // are collected.
+    // SAFETY: the warning state, error sink, result buffer, temp allocator and string pool
+    // are fields of the same live, unmoved context.
     unsafe {
         uc.warnings_view().set_error(uc.error_mut_ptr());
         uc.warnings_view().set_result(uc.result_mut_ptr());
-    }
-    // SAFETY: the empty warning stack is owned by the same context and uses
-    // its live temp allocator until warning teardown.
-    unsafe {
         uc.warnings_view()
             .tmp_stack_view()
-            .set_ator(uc.ator_tmp_mut_ptr())
-    };
-    // SAFETY: the context-owned warnings sink stays live, unmoved, and
-    // write-capable for every later use of the context-owned string pool.
-    unsafe { uc.string_pool_view().set_warnings(uc.warnings_mut_ptr()) };
+            .set_ator(uc.ator_tmp_mut_ptr());
+        uc.string_pool_view().set_warnings(uc.warnings_mut_ptr());
+    }
 
     // Set zero size `swap_arr` to a non-NULL buffer so we can tell the difference between empty
     // array and an allocation failure.
@@ -1539,21 +1375,20 @@ pub(crate) unsafe fn load(
     // cppcheck-suppress autoVariables
     // SAFETY: `inflate_retain` is an allocated, aligned stack place reached
     // through its write-capable `MaybeUninit::as_mut_ptr`; its `initialized`
-    // leaf was written to the valid value `false` above. The local is not moved
+    // leaf is written here before anything reads it. The local is not moved
     // or dropped until after `load_imp` returns and `free_temp` has joined/freed
     // the thread pool, so synchronous inflation and every deferred task that
     // copies the pointer finish while the storage is live and unmoved.
-    unsafe { uc.set_inflate_retain(inflate_retain.as_mut_ptr()) };
+    unsafe {
+        (&raw mut (*inflate_retain.as_mut_ptr()).initialized).write(false);
+        uc.set_inflate_retain(inflate_retain.as_mut_ptr());
+    }
 
     // SAFETY: `load_imp` takes the same `&Context` this fn was handed, now fully
     // initialized by the setup above.
     let ok: bool = unsafe { load_imp(uc) }.is_ok();
 
-    if uc.close_fn().is_some() {
-        // SAFETY: `close_fn` is `Some` (checked just above) and is called with
-        // its paired `read_user`, per the C stream-callback contract.
-        unsafe { (uc.close_fn().unwrap())(uc.read_user()) };
-    }
+    uc.close_stream();
 
     free_temp(uc);
 
@@ -1683,7 +1518,7 @@ pub(crate) fn find_prop_override(
 pub(crate) fn find_element_prop_overrides(
     overrides: &View<List<PropOverride>, Const>,
     element_id: u32,
-) -> List<PropOverride> {
+) -> Run<'_, PropOverride, Const> {
     // C: `size_t begin = overrides->count, end = begin;` — the lower bound does
     // not write on a miss; `unwrap_or` reproduces the pre-init.
     let begin: usize = overrides
@@ -1696,15 +1531,7 @@ pub(crate) fn find_element_prop_overrides(
     let end: usize = overrides.upper_bound_eq(32, begin, |a| a.element_id() == element_id);
 
     // C: `ufbx_prop_override_list result = { overrides->data + begin, end - begin };`
-    // (`List<T>` carries a private `PhantomData` marker, so the aggregate
-    // initializer becomes a zeroed value with both public fields written.)
-    let mut result: List<PropOverride> = crate::native::zeroed::zeroed();
-    // C writes `data + begin` even for an empty range (`begin <= count`, so it
-    // is at most one past the end); the wrapping projection keeps the address
-    // without an in-bounds dereference claim.
-    result.data = overrides.data().wrapping_add(begin);
-    result.count = end - begin;
-    result
+    Run::from_list(overrides).subrun(begin, end - begin)
 }
 
 // ufbx.c:25769-25775 `ufbxi_anim_layer_combine_ctx`
@@ -1848,11 +1675,7 @@ fn combine_anim_layer_rec(
         // NOTE: Defaults to 0 (UFBX_ROTATION_XYZ) gracefully if property is not found
         if rp.value_int >= 0 && rp.value_int <= RotationOrder::Spheric as i64 {
             // C: `(ufbx_rotation_order)rp.value_int` — in-range by the guard.
-            // SAFETY: the guard bounds `value_int` to `0..=Spheric`, which are
-            // exactly the discriminants of the `repr(u32)` `ufbx_rotation_order`,
-            // so the transmuted value is a valid variant.
-            ctx.rotation_order =
-                unsafe { core::mem::transmute::<u32, RotationOrder>(rp.value_int as u32) };
+            ctx.rotation_order = enum_from_raw::<RotationOrder>(rp.value_int);
         } else {
             ctx.rotation_order = RotationOrder::Xyz;
         }
@@ -1948,42 +1771,31 @@ impl<M: Mode> View<AnimProp, M> {
 
 // ufbx.c:25847-25906 `ufbxi_evaluate_props`
 #[inline(never)]
-pub(crate) unsafe fn evaluate_props(
-    anim: *const Anim,
-    element: *const Element,
+pub(crate) fn evaluate_props(
+    anim: &View<Anim, Const>,
+    element: &View<Element, Const>,
     time: f64,
     props: Run<'_, Prop>,
     flags: u32,
 ) {
-    // SAFETY: `anim` is the caller's live `ufbx_anim` — the raw-pointer contract
-    // of this `unsafe fn` — and evaluation only reads it, so the frozen `Const`
-    // tag stays valid for the whole body.
-    let anim_view: &View<Anim, Const> = unsafe { View::<Anim, Const>::from_ptr(anim) };
-
-    // SAFETY: `element` is the caller's live `ufbx_element` (the same
-    // raw-pointer contract); evaluation reads the element and writes only the
-    // caller's separate `props` run, so the frozen `Const` tag stays valid for
-    // the whole body.
-    let element_view: &View<Element, Const> = unsafe { View::<Element, Const>::from_ptr(element) };
-
     // C: `ufbxi_anim_layer_combine_ctx combine_ctx = { anim, element, time };`
     let mut combine_ctx = AnimLayerCombineCtx {
-        anim: anim_view,
-        element: element_view,
+        anim,
+        element,
         time,
         rotation_order: RotationOrder::Xyz,
         has_rotation_order: false,
     };
 
-    let element_id: u32 = element_view.element_id();
-    let num_layers: usize = anim_view.layers_view().count();
+    let element_id: u32 = element.element_id();
+    let num_layers: usize = anim.layers_view().count();
     for layer_ix in 0..num_layers {
         // C: `ufbx_anim_layer *layer = anim->layers.data[layer_ix];` — loaded
         // as the STORED pointer out of the ref list (never re-derived from a
         // read-only view), so it keeps the scene's write-capable provenance
         // that the callees' non-const `ufbx_anim_layer *` parameters
         // (ufbx.c:19408, ufbx.c:25787) are entitled to.
-        let layer: Ref<AnimLayer> = anim_view.layers_view().ref_at(layer_ix);
+        let layer: Ref<AnimLayer> = anim.layers_view().ref_at(layer_ix);
         let layer_view: &View<AnimLayer> = layer.view();
         if !anim_layer_might_contain_id(layer_view, element_id) {
             continue;
@@ -1991,24 +1803,18 @@ pub(crate) unsafe fn evaluate_props(
 
         // Find the weight for the current layer
         // TODO: Should this be searched from multiple layers?
-        let mut weight: Real = if layer_ix < anim_view.override_layer_weights_view().count() {
-            anim_view.override_layer_weights_view().copy_at(layer_ix)
+        let mut weight: Real = if layer_ix < anim.override_layer_weights_view().count() {
+            anim.override_layer_weights_view().copy_at(layer_ix)
         } else {
             layer_view.weight()
         };
         if layer_view.weight_is_animated() && layer_view.blended() {
             // C: `ufbx_anim_prop *weight_aprop = ufbxi_find_anim_prop_start(layer, &layer->element);`
-            let weight_aprop: *mut AnimProp =
-                find_anim_prop_start(layer_view, layer_view.element());
-            if !weight_aprop.is_null() {
-                // SAFETY: `weight_aprop` is a non-null (checked above) anim prop
-                // of `layer` — live and unwritten during evaluation, the `Const`
-                // view mint's contract.
-                let weight_aprop_view: &View<AnimProp, Const> =
-                    unsafe { View::<AnimProp, Const>::from_ptr(weight_aprop) };
+            let weight_aprop = find_anim_prop_start(layer_view, layer_view.element());
+            if let Some(weight_aprop) = weight_aprop {
                 // C: `weight = ufbx_evaluate_anim_value_real_flags(...) / (ufbx_real)100.0;`
                 weight = evaluate_anim_value_real_flags(
-                    Some(weight_aprop_view.anim_value().view::<Const>()),
+                    Some(weight_aprop.at(0).anim_value().view::<Const>()),
                     time,
                     flags,
                 ) / (100.0 as Real);
@@ -2025,10 +1831,13 @@ pub(crate) unsafe fn evaluate_props(
             }
         }
 
-        let mut aprop: *mut AnimProp = find_anim_prop_start(layer_view, element_view);
-        if aprop.is_null() {
+        let Some(aprops) = find_anim_prop_start(layer_view, element) else {
             continue;
-        }
+        };
+        // C walks `aprop` up to the zeroed sentinel after the list, which matches no
+        // element and no name; past the end is that same non-match here.
+        let mut ix: usize = 0;
+        let aprop_at = |ix: usize| (ix < aprops.len()).then(|| aprops.at(ix));
 
         // C: `for (size_t i = 0; i < num_props; i++) { ufbx_prop *prop = &props[i]; ... }`
         for prop in props.iter() {
@@ -2038,52 +1847,37 @@ pub(crate) unsafe fn evaluate_props(
             }
 
             // Connections override animation by default
-            if (prop.flags().raw() & PropFlags::CONNECTED.raw()) != 0
-                && !anim_view.ignore_connections()
+            if (prop.flags().raw() & PropFlags::CONNECTED.raw()) != 0 && !anim.ignore_connections()
             {
                 continue;
             }
 
-            // Skip until we reach `aprop >= prop`
-            // NOTE: No need to check for end as `anim_props` is terminated with a NULL sentinel.
-            // SAFETY: `aprop` is inside `layer`'s sorted anim-prop run — live
-            // and unwritten during evaluation, the `Const` view mint's contract.
-            let mut aprop_view: &View<AnimProp, Const> =
-                unsafe { View::<AnimProp, Const>::from_ptr(aprop) };
-            while std::ptr::eq(aprop_view.element_target_ptr(), element)
-                && aprop_view._internal_key() < prop._internal_key()
-            {
-                // SAFETY: the condition just matched a non-sentinel entry of
-                // the run, so the next slot is still inside it; `aprop` carries
-                // the anim-prop run's own provenance.
-                aprop = unsafe { aprop.add(1) };
-                // SAFETY: as above — `aprop` addresses an entry of `layer`'s
-                // anim-prop run, live and unwritten during evaluation.
-                aprop_view = unsafe { View::<AnimProp, Const>::from_ptr(aprop) };
+            // C: `while (aprop->element == element && aprop->_internal_key < prop->_internal_key) aprop++;`
+            while aprop_at(ix).is_some_and(|aprop| {
+                std::ptr::eq(aprop.element_target_ptr(), element.as_ptr())
+                    && aprop._internal_key() < prop._internal_key()
+            }) {
+                ix += 1;
             }
-            if aprop_view.prop_name_view().data() != prop.name().data {
-                while std::ptr::eq(aprop_view.element_target_ptr(), element)
-                    && c_strcmp(
-                        aprop_view.prop_name_view().bytes(),
-                        prop.name_view().bytes(),
-                    ) < 0
-                {
-                    // SAFETY: the condition just matched a non-sentinel entry of
-                    // the run, so the next slot is still inside it; `aprop`
-                    // carries the anim-prop run's own provenance.
-                    aprop = unsafe { aprop.add(1) };
-                    // SAFETY: as above — `aprop` addresses an entry of `layer`'s
-                    // anim-prop run, live and unwritten during evaluation.
-                    aprop_view = unsafe { View::<AnimProp, Const>::from_ptr(aprop) };
+            // C: `if (aprop->prop_name.data != prop->name.data)`
+            //    `while (aprop->element == element && strcmp(aprop->prop_name.data, prop->name.data) < 0) aprop++;`
+            if aprop_at(ix).is_some_and(|aprop| aprop.prop_name_view().data() != prop.name().data) {
+                while aprop_at(ix).is_some_and(|aprop| {
+                    std::ptr::eq(aprop.element_target_ptr(), element.as_ptr())
+                        && c_strcmp(aprop.prop_name_view().bytes(), prop.name_view().bytes()) < 0
+                }) {
+                    ix += 1;
                 }
             }
 
             // TODO: Should we skip the blending for the first layer _per property_
             // This could be done by having `UFBX_PROP_FLAG_ANIMATION_EVALUATED`
             // that gets set for the first layer of animation that is applied.
-            if aprop_view.prop_name_view().data() == prop.name().data {
+            if let Some(aprop) =
+                aprop_at(ix).filter(|aprop| aprop.prop_name_view().data() == prop.name().data)
+            {
                 let v: Vec3 = evaluate_anim_value_vec3_flags(
-                    Some(aprop_view.anim_value().view::<Const>()),
+                    Some(aprop.anim_value().view::<Const>()),
                     time,
                     flags,
                 );
@@ -2126,34 +1920,14 @@ pub(crate) unsafe fn evaluate_props(
 // `ufbxi_recursive_function_void(..., 3, ...)` (ufbx.c:25911-25912): see
 // `combine_anim_layer` above for the guard shape.
 #[inline(never)]
-pub(crate) unsafe fn evaluate_connected_prop(
-    prop: *mut Prop,
-    anim: *const Anim,
-    element: *const Element,
-    name: *const u8,
+pub(crate) fn evaluate_connected_prop(
+    prop: &View<Prop, Mut>,
+    anim: &View<Anim, Const>,
+    element: &View<Element, Const>,
+    name: ConnectionPropKey<'_>,
     time: f64,
     flags: u32,
 ) {
-    // SAFETY (every mint below): `prop` is the caller's live `ufbx_prop`, reached
-    // through `*mut` (write-capable provenance for `Mut`); `anim`/`element` are
-    // the caller's live anim and element, read-only for the whole call (nothing
-    // below writes either), so they anchor frozen `Const` views. All three are
-    // this `unsafe fn`'s own raw-pointer contract. `name` is measured once
-    // below under this function's NUL-terminated-string contract.
-    let prop: &View<Prop, Mut> = unsafe { View::<Prop, Mut>::from_ptr(prop) };
-    let anim: &View<Anim, Const> = unsafe { View::<Anim, Const>::from_ptr(anim) };
-    let element: &View<Element, Const> = unsafe { View::<Element, Const>::from_ptr(element) };
-    // SAFETY: a non-null `name` is NUL-terminated by this unsafe function's
-    // caller contract. Forming the span directly preserves its base address
-    // for the connection lookup's interned-pointer identity check.
-    let name: ConnectionPropKey<'_> = if name.is_null() {
-        ConnectionPropKey::from_option(None)
-    } else {
-        ConnectionPropKey::from_option(Some(unsafe {
-            core::slice::from_raw_parts(name, strlen(name))
-        }))
-    };
-
     #[cfg(feature = "regression")]
     {
         std::thread_local! {
@@ -2234,346 +2008,185 @@ fn connection_src_prop_key<'a>(conn: &'a View<Connection, Const>) -> ConnectionP
 }
 
 // ufbx.c:25935-25939 `ufbxi_prop_iter`
-#[repr(C)]
-pub(crate) struct PropIter {
-    pub prop: *const Prop,
-    pub prop_end: *const Prop,
-    pub over: *const PropOverride,
-    pub over_end: *const PropOverride,
+// C's `prop`/`prop_end` and `over`/`over_end` pointer pairs are the runs of the
+// items that remain, so "`prop != prop_end`" is "`prop` is not empty".
+pub(crate) struct PropIter<'a> {
+    pub prop: Run<'a, Prop, Const>,
+    pub over: Run<'a, PropOverride, Const>,
     pub tmp: Prop,
 }
 
-impl View<PropIter, Mut> {
-    #[inline(always)]
-    pub(crate) fn prop(&self) -> *const Prop {
-        view_read!(self, prop)
-    }
-    #[inline(always)]
-    pub(crate) fn set_prop(&self, prop: *const Prop) {
-        view_write!(self, prop, prop)
-    }
-    #[inline(always)]
-    pub(crate) fn prop_end(&self) -> *const Prop {
-        view_read!(self, prop_end)
-    }
-    #[inline(always)]
-    pub(crate) fn over(&self) -> *const PropOverride {
-        view_read!(self, over)
-    }
-    #[inline(always)]
-    pub(crate) fn set_over(&self, over: *const PropOverride) {
-        view_write!(self, over, over)
-    }
-    #[inline(always)]
-    pub(crate) fn over_end(&self) -> *const PropOverride {
-        view_read!(self, over_end)
-    }
-    #[inline(always)]
-    pub(crate) fn tmp_view(&self) -> &View<Prop, Mut> {
-        view_project!(self, tmp)
-    }
+/// C: `iter->prop++` / `iter->over++`: the run without its first item.
+#[inline(always)]
+fn run_next<T>(run: Run<'_, T, Const>) -> Run<'_, T, Const> {
+    run.subrun(1, run.len() - 1)
 }
 
 // ufbx.c:25941-25952 `ufbxi_init_prop_iter_slow`
 #[inline(never)]
-pub(crate) unsafe fn init_prop_iter_slow(
-    iter: *mut PropIter,
-    anim: &View<Anim, Const>,
-    element: &View<Element, Const>,
+pub(crate) fn init_prop_iter_slow<'a>(
+    iter: &mut PropIter<'a>,
+    anim: &'a View<Anim, Const>,
+    element: &'a View<Element, Const>,
 ) {
-    // C: `iter->prop_end = element->props.props.data + element->props.props.count;`
-    // SAFETY (every `*iter` access in this fn): `iter` is the caller's live
-    // `PropIter` storage — the raw-pointer contract of this `unsafe fn`.
-    // `data`/`count` describe the element's own prop run, so the end pointer is
-    // one past its last element.
-    unsafe {
-        (*iter).prop = element.props().props().data;
-        (*iter).prop_end = element
-            .props()
-            .props()
-            .data
-            .add(element.props().props().count);
-    }
-
-    let over: List<PropOverride> =
-        find_element_prop_overrides(anim.prop_overrides_view(), element.element_id());
-    // SAFETY: as above for `iter`; `over` is a sub-run of the anim's override
-    // list, so `data + count` is one past its last element.
-    unsafe {
-        (*iter).over = over.data;
-        (*iter).over_end = over.data.add(over.count);
-    }
-    if over.count > 0 {
-        // C: `memset(&iter->tmp, 0, sizeof(ufbx_prop));`
-        // SAFETY: the projection addresses `iter`'s own `tmp` field, so exactly
-        // `size_of::<Prop>()` bytes are writable there.
-        unsafe { ptr::write_bytes(&raw mut (*iter).tmp as *mut u8, 0, size_of::<Prop>()) };
-    }
+    iter.prop = Run::from_list(element.props().props_view());
+    iter.over = find_element_prop_overrides(anim.prop_overrides_view(), element.element_id());
+    // C clears `iter->tmp` here when there are overrides; `init_prop_iter` already
+    // constructed it zeroed.
 }
 
 // ufbx.c:25954-25962 `ufbxi_init_prop_iter`
-// C: `ufbxi_forceinline`.
+// C fills an uninitialized `iter`; the iterator is returned by value instead.
 #[inline(always)]
-pub(crate) unsafe fn init_prop_iter(
-    iter: *mut PropIter,
-    anim: &View<Anim, Const>,
-    element: &View<Element, Const>,
-) {
-    // C: `iter->over = iter->over_end = NULL;`
-    // SAFETY (every `*iter` access in this fn): `iter` is the caller's live
-    // `PropIter` storage — the raw-pointer contract of this `unsafe fn`.
-    unsafe {
-        (*iter).prop = element.props().props().data;
-        (*iter).prop_end = add_ptr(
-            element.props().props().data as *mut Prop,
-            element.props().props().count,
-        );
-        (*iter).over = ptr::null();
-        (*iter).over_end = ptr::null();
-    }
+pub(crate) fn init_prop_iter<'a>(
+    anim: &'a View<Anim, Const>,
+    element: &'a View<Element, Const>,
+) -> PropIter<'a> {
+    let mut iter = PropIter {
+        prop: Run::from_list(element.props().props_view()),
+        over: Run::from_slice(&[]),
+        tmp: crate::native::zeroed::zeroed(),
+    };
     if anim.prop_overrides_view().count() > 0 {
-        // SAFETY: `iter` is forwarded unchanged from this fn's own parameter, so
-        // the callee inherits the caller's contract.
-        unsafe { init_prop_iter_slow(iter, anim, element) };
+        init_prop_iter_slow(&mut iter, anim, element);
     }
+    iter
 }
 
 // ufbx.c:25964-26002 `ufbxi_next_prop_slow`
-///
-/// # Safety
-/// `iter`'s cursors must be as `init_prop_iter` left them: its `prop`/`over`
-/// cursors sit inside the element's prop run and the anim's override run and
-/// stop at the matching `*_end`. This fn dereferences those raw run cursors, an
-/// obligation the `&View<PropIter, Mut>` type cannot carry.
+// The merged override lives in `iter.tmp`, which the next call rewrites: the
+// returned view borrows the iterator, so it cannot outlive that call.
 #[inline(never)]
-pub(crate) unsafe fn next_prop_slow(iter: &View<PropIter, Mut>) -> *const Prop {
-    let prop: *const Prop = iter.prop();
-    let over: *const PropOverride = iter.over();
-    if prop == iter.prop_end() && over == iter.over_end() {
-        return ptr::null();
+pub(crate) fn next_prop_slow<'b>(iter: &'b mut PropIter<'_>) -> Option<&'b View<Prop, Const>> {
+    let (prop, over) = (iter.prop, iter.over);
+    if prop.len() == 0 && over.len() == 0 {
+        return None;
     }
 
     // We can use `UINT32_MAX` as a terminating key (aka prefix) as prop names must
     // be valid UTF-8 and the byte sequence "\xff\xff\xff\xff" is not valid.
-    let prop_key: u32 = if prop != iter.prop_end() {
-        // SAFETY: `prop` is short of `prop_end`, so it addresses an element of
-        // the prop run.
-        unsafe { (*prop)._internal_key }
+    let prop_key: u32 = if prop.len() != 0 {
+        prop.at(0)._internal_key()
     } else {
         u32::MAX
     };
-    let over_key: u32 = if over != iter.over_end() {
-        // SAFETY: `over` is short of `over_end`, so it addresses an element of
-        // the override run.
-        unsafe { (*over)._internal_key }
+    let over_key: u32 = if over.len() != 0 {
+        over.at(0)._internal_key()
     } else {
         u32::MAX
     };
 
-    // C: `int cmp = 0;`
     let cmp: i32;
     if prop_key != over_key {
         cmp = if prop_key < over_key { -1 } else { 1 };
     } else {
-        // SAFETY: equal keys means neither cursor took the `UINT32_MAX`
-        // terminator above, so both address live elements of their runs;
-        // `prop.name` is a string-pool string and `over.prop_name` was interned
-        // NUL-terminated by `create_anim_imp` (STRINGS table or `push_anim_string`).
-        cmp = unsafe { strcmp((*prop).name.data, (*over).prop_name.data) };
+        cmp = c_strcmp(
+            prop.at(0).name_view().bytes(),
+            over.at(0).prop_name_view().bytes(),
+        );
     }
 
     if cmp >= 0 {
-        // C: `ufbx_prop *dst = &iter->tmp;`
-        let dst: &View<Prop, Mut> = iter.tmp_view();
-        // SAFETY: `over` addresses an element of the override run — `cmp >= 0`
-        // is only reachable when `over_key` was read from a live element, since
-        // a `UINT32_MAX` `over_key` with a live `prop` compares greater. The
-        // override run is scene memory that outlives this call, and this fn
-        // writes only `iter`'s own `tmp`, so the frozen tag stays valid.
-        let over_view: &View<PropOverride, Const> =
-            unsafe { View::<PropOverride, Const>::from_ptr(over) };
-        dst.set_name(over_view.prop_name());
-        dst.set_internal_key(over_view._internal_key());
-        dst.set_type(PropType::Unknown);
-        dst.set_flags(PropFlags::OVERRIDDEN);
-        dst.set_value_str(over_view.value_str());
-        // C: `dst->value_blob.data = dst->value_str.data;` + `.size = ....length;`
-        let mut blob = dst.value_blob();
-        blob.data = dst.value_str().data;
-        blob.size = dst.value_str().length;
-        dst.set_value_blob(blob);
-        dst.set_value_int(over_view.value_int());
-        dst.set_value_vec4(over_view.value());
-        // SAFETY: `over` is inside the override run, so `over + 1` is at most
-        // one past its end.
-        iter.set_over(unsafe { over.add(1) });
+        let over_view: &View<PropOverride, Const> = over.at(0);
+        let dst: &mut Prop = &mut iter.tmp;
+        dst.name = over_view.prop_name();
+        dst._internal_key = over_view._internal_key();
+        dst.type_ = PropType::Unknown;
+        dst.flags = PropFlags::OVERRIDDEN;
+        dst.value_str = over_view.value_str();
+        dst.value_blob.data = dst.value_str.data;
+        dst.value_blob.size = dst.value_str.length;
+        dst.value_int = over_view.value_int();
+        dst.value_vec4 = over_view.value();
+        iter.over = run_next(over);
         if cmp == 0 {
-            // SAFETY: `cmp == 0` came from comparing live names, so `prop` is
-            // inside the prop run and `prop + 1` is at most one past its end.
-            iter.set_prop(unsafe { prop.add(1) });
+            iter.prop = run_next(prop);
         }
-        dst.as_ptr()
+        Some(View::from_ref(&iter.tmp))
     } else {
-        // SAFETY: `cmp < 0` requires a `prop_key` read from a live element, so
-        // `prop` is inside the prop run and `prop + 1` is at most one past its
-        // end.
-        iter.set_prop(unsafe { prop.add(1) });
-        prop
+        iter.prop = run_next(prop);
+        Some(prop.at(0))
     }
 }
 
 // ufbx.c:26004-26012 `ufbxi_next_prop`
-// C: `ufbxi_forceinline`.
 #[inline(always)]
-pub(crate) unsafe fn next_prop(iter: *mut PropIter) -> *const Prop {
-    // SAFETY: `iter` is the caller's live `PropIter` — the raw-pointer contract
-    // of this `unsafe fn` — reached through `*mut`, so its provenance is
-    // write-capable.
-    let iter: &View<PropIter, Mut> = unsafe { View::<PropIter, Mut>::from_ptr(iter) };
-    if iter.over() == iter.over_end() {
-        if iter.prop() == iter.prop_end() {
-            return ptr::null();
+pub(crate) fn next_prop<'b>(iter: &'b mut PropIter<'_>) -> Option<&'b View<Prop, Const>> {
+    if iter.over.len() == 0 {
+        if iter.prop.len() == 0 {
+            return None;
         }
-        // C: `return iter->prop++;`
-        let prop: *const Prop = iter.prop();
-        // SAFETY: `prop` is short of `prop_end`, so it is inside the element's
-        // prop run and `prop + 1` is at most one past its end.
-        iter.set_prop(unsafe { prop.add(1) });
-        prop
+        let prop = iter.prop;
+        iter.prop = run_next(prop);
+        Some(prop.at(0))
     } else {
-        // SAFETY: `iter` is as `init_prop_iter` left it, so its `prop`/`over`
-        // cursors sit inside the element's prop run and the anim's override run
-        // and stop at the matching `*_end` — the run-bounds contract of
-        // `next_prop_slow`.
-        unsafe { next_prop_slow(iter) }
+        next_prop_slow(iter)
     }
 }
 
 // ufbx.c:26014-26062 `ufbxi_evaluate_selected_props`
 #[inline(never)]
-pub(crate) unsafe fn evaluate_selected_props(
-    anim: *const Anim,
-    element: *const Element,
+pub(crate) fn evaluate_selected_props(
+    anim: &View<Anim, Const>,
+    element: &View<Element, Const>,
     time: f64,
-    props: *mut Prop,
-    prop_names: *const *const u8,
-    max_props: usize,
+    props: Run<'_, Prop>,
+    prop_names: &[&'static [u8]],
     flags: u32,
 ) -> crate::generated::Props {
-    // C: `const char *name = prop_names[0];` — one vouch for the whole name
-    // table, then bounds-checked reads out of it.
-    // SAFETY: `prop_names` is the caller's `max_props`-element name table — the
-    // raw-pointer contract of this `unsafe fn`; both call sites
-    // (`ufbx_evaluate_transform_flags` and `ufbx_evaluate_blend_weight_flags` in
-    // `native::api`) pass a fixed non-empty `'static` table of interned
-    // NUL-terminated names, live and frozen for this call.
-    let names: Run<'_, *const u8, Const> =
-        unsafe { Run::from_const_raw_parts(prop_names, max_props) };
-    // Index 0 is in bounds of that non-empty table and is what `get_name_key_c`
-    // reads.
-    let mut name: *const u8 = names.copy_at(0);
-    // SAFETY: `name` is one of the table's interned NUL-terminated names.
-    let mut key: u32 = unsafe { get_name_key_c(name) };
+    let max_props: usize = prop_names.len();
+    // The names are interned NUL-terminated statics, compared by address below.
+    let mut name: &'static [u8] = prop_names[0];
+    let mut key: u32 = get_name_key_c(name);
     let mut num_props: usize = 0;
 
-    // C: `#if defined(UFBX_REGRESSION)` — sorted-names assert.
     #[cfg(feature = "regression")]
     {
         for i in 1..max_props {
-            // The two table reads are bounds-checked by the run itself.
-            // SAFETY: the table's entries are NUL-terminated interned names.
-            ufbx_assert!(unsafe { strcmp(names.copy_at(i - 1), names.copy_at(i)) } < 0);
+            ufbx_assert!(c_strcmp(prop_names[i - 1], prop_names[i]) < 0);
         }
     }
 
     let mut name_ix: usize = 0;
 
-    let mut iter = MaybeUninit::<PropIter>::uninit(); // ufbxi_uninit
-    let iter: *mut PropIter = iter.as_mut_ptr();
-    // Public-boundary roots: `anim`/`element` are caller-owned `*const` pointers
-    // whose provenance can be a read-only borrow, so mint read-only `Const`
-    // views; the iterator only reads through them and the frozen tags end with
-    // this call.
-    // SAFETY: `iter` addresses the live local `MaybeUninit<PropIter>` storage,
-    // which `init_prop_iter` only writes through; `anim`/`element` are the
-    // caller's live scene objects — the contract of this `unsafe fn`.
-    unsafe {
-        init_prop_iter(
-            iter,
-            View::<Anim, Const>::from_ptr(anim),
-            View::<Element, Const>::from_ptr(element),
-        )
-    };
+    let mut iter = init_prop_iter(anim, element);
     // C: `while ((prop = ufbxi_next_prop(&iter)) != NULL)`
-    loop {
-        // SAFETY: `iter` is the storage `init_prop_iter` initialized above.
-        let prop_ptr: *const Prop = unsafe { next_prop(iter) };
-        if prop_ptr.is_null() {
-            break;
-        }
-        // Read-only `Const` view over the yielded prop: it is reached through a
-        // `*const Prop` whose provenance can be a read-only `&Element`'s prop
-        // run, so `Mut` is not mintable here. The frozen tag is confined to one
-        // iteration, which is what the `Const` mode requires: when the anim
-        // carries overrides, `next_prop_slow` yields `&raw const (*iter).tmp` and the next
-        // call writes those exact bytes through `iter`, but this view's last use
-        // is inside this iteration's body — no read through the frozen tag
-        // outlives that write. Nothing in the body writes the viewed prop
-        // either: the copies land in the caller's separate `props` output
-        // buffer.
-        // SAFETY (every `prop` access in this loop): `next_prop` returns either
-        // an element of the element's own prop run or the iterator's `tmp` prop,
-        // both live here, and it is non-null (checked above).
-        let prop: &View<Prop, Const> = unsafe { View::<Prop, Const>::from_ptr(prop_ptr) };
+    while let Some(prop) = next_prop(&mut iter) {
         while name_ix < max_props {
             if key > prop._internal_key() {
                 break;
             }
-            if name == prop.name().data {
-                // SAFETY: `anim` is the caller's live anim.
+            if name.as_ptr() == prop.name().data {
                 if (prop.flags().raw() & PropFlags::CONNECTED.raw()) != 0
-                    && !unsafe { (*anim).ignore_connections }
+                    && !anim.ignore_connections()
                 {
                     // C: `ufbx_prop *dst = &props[num_props++];`
-                    // SAFETY: an append happens only on a match with the current
-                    // table name and `break`s the inner loop, and the iterator
-                    // yields each prop name once, so `num_props` stays below
-                    // `max_props` — the number of slots both call sites size
-                    // `props` for.
-                    let dst: *mut Prop = unsafe { props.add(num_props) };
+                    let dst: &View<Prop> = props.at(num_props);
                     num_props += 1;
-                    // SAFETY: `dst` is that in-bounds destination slot and
-                    // `prop` a live source prop; `ufbx_prop` is plain data, so
-                    // the copy duplicates no ownership. `dst` is then the prop
-                    // just written, `anim`/`element` are the caller's live scene
-                    // objects and `name` an entry of the caller's name table.
-                    unsafe {
-                        *dst = *prop.as_ptr();
-                        evaluate_connected_prop(dst, anim, element, name, time, flags);
-                    }
+                    dst.write_value(prop.copied());
+                    evaluate_connected_prop(
+                        dst,
+                        anim,
+                        element,
+                        ConnectionPropKey::from_option(Some(&name[..name.len() - 1])),
+                        time,
+                        flags,
+                    );
                 } else if (prop.flags().raw()
                     & (PropFlags::ANIMATED.raw() | PropFlags::OVERRIDDEN.raw()))
                     != 0
                 {
-                    // C: `props[num_props++] = *prop;`
-                    // SAFETY: as the `dst` write above — `num_props` is below
-                    // `max_props`, and `prop` is a live source prop.
-                    unsafe { *props.add(num_props) = *prop.as_ptr() };
+                    props.write_at(num_props, prop.copied());
                     num_props += 1;
                 }
                 break;
-            // SAFETY: `name` is an entry of the caller's name table and
-            // `prop.name` is either a string-pool string (element prop) or an
-            // override name interned by `create_anim_imp` — both NUL-terminated.
-            } else if unsafe { strcmp(name, prop.name().data) } < 0 {
+            } else if c_strcmp(name, prop.name_view().bytes()) < 0 {
                 name_ix += 1;
                 if name_ix < max_props {
                     // `name_ix < max_props` bounds the read inside the caller's
                     // name table, which the run re-checks.
-                    name = names.copy_at(name_ix);
-                    // SAFETY: `name` is one of that table's NUL-terminated
-                    // interned names.
-                    key = unsafe { get_name_key_c(name) };
+                    name = prop_names[name_ix];
+                    key = get_name_key_c(name);
                 }
             } else {
                 break;
@@ -2581,25 +2194,11 @@ pub(crate) unsafe fn evaluate_selected_props(
         }
     }
 
-    // The raw destination remains unviewed while it is filled above. At this
-    // checkpoint its first `num_props` slots are initialized and stay live and
-    // unmoved through both evaluation passes.
-    // SAFETY: `props` is the caller's write-capable `max_props`-slot output run,
-    // and the loops above initialized exactly its `num_props`-slot prefix;
-    // `anim`/`element` are the caller's live scene objects.
-    unsafe {
-        evaluate_props(
-            anim,
-            element,
-            time,
-            Run::from_raw_parts(props, num_props),
-            flags,
-        )
-    };
+    evaluate_props(anim, element, time, props.subrun(0, num_props), flags);
 
     // C: `ufbx_props prop_list;` — every field is written below.
     let mut prop_list: crate::generated::Props = crate::native::zeroed::zeroed();
-    prop_list.props.data = props;
+    prop_list.props.data = props.as_ptr();
     // C: `prop_list.props.count = prop_list.num_animated = num_props;`
     prop_list.props.count = num_props;
     prop_list.num_animated = num_props;
@@ -2610,7 +2209,7 @@ pub(crate) unsafe fn evaluate_selected_props(
     // `props` field.
     unsafe {
         *(&raw mut prop_list.defaults as *mut *const crate::generated::Props) =
-            &raw const (*element).props
+            element.props().as_ptr()
     };
     prop_list
 }
@@ -2678,10 +2277,7 @@ fn extrapolate_curve_rec(curve: &View<AnimCurve, Const>, real_time: f64, flags: 
 
     // Perform all operations in KTime ticks to be frame perfect
     let scene: Ref<Scene> = curve.element().scene();
-    // SAFETY: `element.scene` is the non-null owning-scene `Ref` of the live
-    // viewed curve (read just above per the mint's per-leaf discipline), so its
-    // address is that live `ufbx_scene`, whose metadata the deref reads.
-    let scale: f64 = unsafe { (*scene.ptr()).metadata.ktime_second } as f64;
+    let scale: f64 = scene.view::<Const>().metadata_view().ktime_second() as f64;
     let min_time: f64 = math::rint(curve.min_time() * scale);
     let max_time: f64 = math::rint(curve.max_time() * scale);
     let time: f64 = real_time * scale;
@@ -2813,8 +2409,8 @@ impl EvaluateOptsView {
     }
 
     #[inline(always)]
-    pub(crate) fn open_file_cb_ptr(&self) -> *const crate::generated::RawOpenFileCb {
-        view_raw_const!(self, open_file_cb)
+    pub(crate) fn open_file_cb_view(&self) -> &View<crate::generated::RawOpenFileCb> {
+        view_project_mut!(self, open_file_cb)
     }
 
     #[inline(always)]
@@ -2894,12 +2490,6 @@ impl EvalContext {
         view_raw_mut!(self, src_scene)
     }
 
-    // `scene` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn scene_mut_ptr(&self) -> *mut Scene {
-        view_raw_mut!(self, scene)
-    }
-
     // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn opts_mut_ptr(&self) -> *mut RawEvaluateOpts {
@@ -2941,12 +2531,6 @@ impl EvalContext {
     #[inline(always)]
     pub(crate) fn ator_result_view(&self) -> &crate::native::allocator::AllocatorView {
         view_project_mut!(self, ator_result)
-    }
-
-    // `anim` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn anim_mut_ptr(&self) -> *mut *mut Anim {
-        view_raw_mut!(self, anim)
     }
 
     // `scene_imp` — scalar value accessor.
@@ -3016,153 +2600,97 @@ impl EvalContext {
 }
 
 // ufbx.c:26158-26161 `ufbxi_translate_element`
-// C: `ufbxi_forceinline`.
+// C: `ufbxi_forceinline`. C goes through `void*`; a typed reference keeps its own
+// `T` on both sides. The offset is checked against the element buffer, so the only
+// trust left is the arena one: the matching slot of the destination buffer holds
+// (or will hold, before it is read) a copy of the same element.
 #[cfg(feature = "scene-eval")]
 #[inline(always)]
-pub(crate) unsafe fn translate_element(ec: &EvalContext, elem: *mut c_void) -> *mut Element {
-    // C: `elem ? (ufbx_element*)(ec->dst_element + ((char*)elem - ec->src_element)) : NULL`
-    if !elem.is_null() {
-        // SAFETY: this `unsafe fn` requires `elem` to be an element of the source
-        // scene's element buffer, whose base `ec.src_element()` is — so both lie
-        // in that one allocation and `offset_from` is well defined. The same
-        // offset lands inside the freshly pushed destination buffer, which
-        // `evaluate_imp` sizes from the source scene's `element_buffer_size` and
-        // whose base is `ec.dst_element()`.
-        unsafe {
-            ec.dst_element()
-                .offset((elem as *mut u8).offset_from(ec.src_element())) as *mut Element
-        }
-    } else {
-        ptr::null_mut()
-    }
+pub(crate) fn translate_ref<T>(ec: &EvalContext, elem: Ref<T>) -> Ref<T> {
+    // C: `(ufbx_element*)(ec->dst_element + ((char*)elem - ec->src_element))`
+    let offset = (elem.ptr() as usize).wrapping_sub(ec.src_element() as usize);
+    assert!(offset < ec.scene_view().metadata_view().element_buffer_size());
+    // SAFETY: `dst_element` is the base of a live result-buffer allocation of
+    // `element_buffer_size` bytes, so the offset stays inside it; the element there
+    // is a byte copy of the `T` at the same offset of the source buffer.
+    unsafe { Ref::from_ptr(ec.dst_element().add(offset) as *mut T) }
 }
 
-// `ufbxi_translate_element` at the type of the reference field it is applied to:
-// C's `x->field = (T*)ufbxi_translate_element(ec, x->field);` casts through
-// `void*`, while a typed field keeps its own `T` on both sides.
-//
-/// # Safety
-/// `elem` must name an element of `ec`'s source scene (C: the implicit
-/// precondition of `ufbxi_translate_element`).
+// `ufbxi_translate_element` for nullable fields: `elem ? ... : NULL`.
 #[cfg(feature = "scene-eval")]
 #[inline(always)]
-unsafe fn translate_ref<T>(ec: &EvalContext, elem: Ref<T>) -> Ref<T> {
-    // SAFETY: `elem` is a source-scene element (fn contract), so the result is
-    // the non-null matching slot of the destination element buffer, which holds
-    // the same element type at the same offset and lives as long as the
-    // evaluated scene.
-    unsafe { Ref::from_ptr(translate_element(ec, elem.ptr() as *mut c_void) as *mut T) }
-}
-
-// [`translate_ref`] for nullable fields (`elem ? ... : NULL`).
-//
-/// # Safety
-/// As for [`translate_ref`] when `elem` is non-null.
-#[cfg(feature = "scene-eval")]
-#[inline(always)]
-unsafe fn translate_opt<T>(ec: &EvalContext, elem: Option<Ref<T>>) -> Option<Ref<T>> {
-    // SAFETY: forwarded contract.
-    elem.map(|elem| unsafe { translate_ref(ec, elem) })
+fn translate_opt<T>(ec: &EvalContext, elem: Option<Ref<T>>) -> Option<Ref<T>> {
+    elem.map(|elem| translate_ref(ec, elem))
 }
 
 // ufbx.c:26163-26175 `ufbxi_translate_element_list`
 // C takes `void *p_list` to accept every `ufbx_*_list`; the typed list view
 // says the same without the cast.
-/// # Safety
-/// Every entry of `list` must name an element of `ec`'s source scene.
 #[cfg(feature = "scene-eval")]
 #[inline(never)]
-pub(crate) unsafe fn translate_element_list<T>(
+pub(crate) fn translate_element_list<T>(
     ec: &EvalContext,
-    list: &View<crate::prelude::RefList<T>>,
+    list: &crate::prelude::RefListView<T>,
 ) -> Result<(), Fail> {
     let count: usize = list.count();
-    let src: *const Ref<T> = list.data();
-    let dst: *mut Ref<T> = ec.result_view().push::<Ref<T>>(count);
-    ufbxi_check_err!(ec.error_view(), !dst.is_null(), "dst");
-    // SAFETY: `i < count`, so slot `i` is in bounds of both the list's element
-    // array and the `count`-element run just pushed into `dst`; the source slot
-    // holds a source-scene element (fn contract). `dst` is fully written before
-    // the list is read again.
-    unsafe {
-        list.set_data(dst);
-        for i in 0..count {
-            dst.add(i).write(translate_ref(ec, src.add(i).read()));
-        }
+    let src = list.as_run();
+    let dst = ec.result_view().push_run::<Ref<T>>(count);
+    ufbxi_check_err!(ec.error_view(), dst.is_some(), "dst");
+    let dst = dst.unwrap();
+    list.set_run(dst);
+    for i in 0..count {
+        dst.write_at(i, translate_ref(ec, src.copy_at(i)));
     }
     Ok(())
 }
 
 // ufbx.c:26177-26182 `ufbxi_translate_maps`
-// Stays `unsafe fn`: `Run` carries the initialized map slots, but not the
-// relational invariant that every stored texture belongs to `ec`'s source
-// scene, which is what `translate_element` requires.
 #[cfg(feature = "scene-eval")]
 #[inline(never)]
-pub(crate) unsafe fn translate_maps(ec: &EvalContext, maps: Run<'_, MaterialMap>) {
+pub(crate) fn translate_maps(ec: &EvalContext, maps: Run<'_, MaterialMap>) {
     // C: `ufbxi_nounroll ufbxi_for(ufbx_material_map, map, maps, count)`
     for map in maps.iter() {
-        // SAFETY: each map's `texture` belongs to the source scene, which is
-        // `translate_element`'s contract; a non-null result names the matching
-        // destination-scene texture, which is `opt_ref`'s contract.
-        unsafe {
-            map.set_texture(translate_opt(ec, map.texture()));
-        }
+        map.set_texture(translate_opt(ec, map.texture()));
     }
 }
 
 // ufbx.c:26184-26191 `ufbxi_translate_anim`
-// Stays `unsafe fn`: the slot type carries the slot's own liveness and write
-// capability, but not the one obligation the body leans on — that the
-// `ufbx_anim*` the slot HOLDS addresses a live source-scene `ufbx_anim`, which
-// `push_copy_raw` reads a whole struct through and which no pointer type
-// expresses.
-//
-// The slot type is C's `ufbx_anim **p_anim` verbatim, so callers whose field is
-// the niche-restricted `Ref<Anim>` (`#[repr(transparent)]` `NonNull<Anim>`) pun
-// its slot as `ScalarView<*mut Anim>`. Two obligations that pun creates, both
-// discharged here for every caller: the only value this fn ever stores is the
-// pushed copy, checked non-null before the store, so a punned `Ref` slot never
-// receives an invalid (null) value; and the shared `&ScalarView` (a `Cell`)
-// writes through the slot, so callers must hand over a slot in
-// context/arena-owned interior-mutable storage — i.e. one reached through a
-// `Mut` view, never a place whose declared type has no `UnsafeCell`.
+// C takes `ufbx_anim **p_anim` and replaces the pointer in place; here the anim
+// comes in as a view and the copy is returned for the caller to store.
 #[cfg(feature = "scene-eval")]
 #[inline(never)]
-pub(crate) unsafe fn translate_anim(
+pub(crate) fn translate_anim(
     ec: &EvalContext,
-    p_anim: &ScalarView<*mut Anim>,
-) -> Result<(), Fail> {
-    // SAFETY: the buf side is the eval context's own result buffer (the view
-    // invariant); the source run is the anim the slot holds, which this
-    // `unsafe fn` requires to be a live source-scene `ufbx_anim` — source-scene
-    // memory, disjoint from the result chunks the push writes.
-    let anim: *mut Anim = unsafe { ec.result_view().push_copy_raw::<Anim>(1, p_anim.get()) };
-    ufbxi_check_err!(ec.error_view(), !anim.is_null(), "anim");
-    // SAFETY: `anim` is the non-null (checked just above) freshly pushed copy, so
-    // its `layers` field is a live `ufbx_element_list` of source-scene layers —
-    // `translate_element_list`'s contract.
-    unsafe { translate_element_list(ec, View::<Anim>::from_ptr(anim).layers_view()) }?;
+    p_anim: &View<Anim, Const>,
+) -> Result<Ref<Anim>, Fail> {
+    let anim = ec.result_view().push_copy_run(p_anim.one_run());
+    ufbxi_check_err!(ec.error_view(), anim.is_some(), "anim");
+    let anim: &View<Anim> = anim.unwrap().at(0);
+    translate_element_list(ec, anim.layers_view())?;
     // C: `*p_anim = anim;`
-    p_anim.set(anim);
-    Ok(())
+    // SAFETY: `anim` lives in the result buffer, with the evaluated scene.
+    Ok(unsafe { anim.to_ref() })
+}
+
+// The rebasing C spells inline in `ufbxi_evaluate_imp`:
+// `list->data = dst->data + (list->data - src->data)`.
+#[cfg(feature = "scene-eval")]
+fn translate_connections(
+    list: &ListView<Connection>,
+    src: &ListView<Connection>,
+    dst: &ListView<Connection>,
+) {
+    let offset = (list.data() as usize).wrapping_sub(src.data() as usize);
+    list.set_sub_list(dst, offset / size_of::<Connection>(), list.count());
 }
 
 // ufbx.c:26193-26532 `ufbxi_evaluate_imp`
-// Stays `unsafe fn`: the body rebuilds a whole scene by *cross-allocation
-// provenance arithmetic*, rebasing every element's `connections_src/dst` with
-// `offset_from` between the source scene's run and the freshly pushed one, and
-// copying `ELEMENT_TYPE_SIZE[type]` bytes over a bump-allocated
-// `element_buffer_size` region whose layout only the source scene's metadata
-// describes. The blocks below all lean on one whole-function obligation they
-// cannot establish themselves, called the SOURCE-SCENE PREMISE below: `ec` holds
-// a self-consistent loaded `ufbx_scene` in `src_scene` — element list, per-type
-// lists, connection runs and `elements_by_name` sized and cross-indexed as
-// `ufbxi_load_scene` left them, every element living in the one
-// `element_buffer_size` byte run based at `src_scene.elements.data[0]`.
+// Rebuilds the scene in one byte copy of the element buffer: every element is copied
+// to the same offset of `element_data`, and every reference is then translated by
+// that offset, which `translate_ref` checks against the buffer size.
 #[cfg(feature = "scene-eval")]
 #[inline(never)]
-pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
+pub(crate) fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     // C: `ec->scene = ec->src_scene;` — struct assignment (memcpy).
     ec.scene_view().write_value(ec.src_scene_view().copied());
     let num_elements: usize = ec.scene_view().elements_view().count();
@@ -3174,21 +2702,16 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         as *mut u8;
     ufbxi_check_err!(ec.error_view(), !element_data.is_null(), "element_data");
 
-    // SAFETY: the list keeps the copied source count `num_elements`; the data
-    // is a fresh `num_elements`-slot push on `ec`'s result buffer (lives with
-    // the evaluated scene). A null push is rejected by the check below. The
-    // slots are uninitialized here; the element loop below writes every slot
-    // `0..num_elements` with a non-null element copy before the list is read.
-    unsafe {
-        ec.scene_view()
-            .elements_view()
-            .set_data(ec.result_view().push::<*mut Element>(num_elements) as *const Ref<Element>)
-    };
+    // The element loop below writes every slot before the list is read.
+    let elements_run = ec.result_view().push_run::<Ref<Element>>(num_elements);
     ufbxi_check_err!(
         ec.error_view(),
-        !ec.scene_view().elements_view().data().is_null(),
+        elements_run.is_some(),
         "ec->scene.elements.data"
     );
+    ec.scene_view()
+        .elements_view()
+        .set_run(elements_run.unwrap());
 
     // C: `ec->src_element = (char*)ec->src_scene.elements.data[0];` — read
     // through the source ref list's own bounds-checked slot accessor: per the
@@ -3198,70 +2721,38 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     ec.set_src_element(ec.src_scene_view().elements_view().at(0).get() as *mut u8);
     ec.set_dst_element(element_data);
 
-    // C indexes `ec->scene.elements_by_type[i]`, the `ufbx_element_list` array
-    // view of the `ufbx_scene` per-type list union (ufbx.h); the generated
-    // struct keeps only the named branch, whose first member (`unknowns`) is
-    // the array base (same treatment as `native::scene_process`).
-    let by_type: *mut crate::prelude::RefList<Element> =
-        ec.scene_view().unknowns_mut_ptr() as *mut crate::prelude::RefList<Element>;
-    // C: `for (size_t i = 0; i < UFBX_ELEMENT_TYPE_COUNT; i++)` — one vouch for
-    // the whole run, then a safe walk.
-    // SAFETY: `by_type` is the destination scene's `ELEMENT_TYPE_COUNT`-long
-    // per-type list array, a contiguous run of live `ufbx_element_list`s inside
-    // `ec`'s own scene struct, reached through `*mut` — write-capable
-    // provenance for `Mut`.
-    let by_type_run = unsafe {
-        SliceViewIter::<crate::prelude::RefList<Element>>::from_raw_parts(
-            by_type,
-            ELEMENT_TYPE_COUNT,
-        )
-    };
-    for list in by_type_run {
-        // Slot `i`'s count is read, then it is retargeted at the array just
-        // pushed for it.
-        // SAFETY: the list keeps its copied source count and the data is a
-        // fresh push of exactly that many slots on `ec`'s result buffer (lives
-        // with the evaluated scene); a null push is rejected by the check
-        // below. Per the source-scene premise every element is listed exactly
-        // once in its per-type list at `typed_id`, so the element loop below
-        // fills every slot with a non-null element copy before the list is
-        // read.
-        unsafe {
-            list.set_data(
-                ec.result_view().push::<*mut Element>(list.count()) as *const Ref<Element>
-            )
-        };
+    // Every element is listed once in its per-type list at `typed_id`, so the element
+    // loop below writes every slot before the lists are read.
+    for i in 0..ELEMENT_TYPE_COUNT {
+        let list = ec.scene_view().elements_by_type_at(i);
+        let elements_run = ec.result_view().push_run::<Ref<Element>>(list.count());
         ufbxi_check_err!(
             ec.error_view(),
-            !list.data().is_null(),
+            elements_run.is_some(),
             "ec->scene.elements_by_type[i].data"
         );
+        list.set_run(elements_run.unwrap());
     }
 
     let num_connections: usize = ec.scene_view().connections_dst_view().count();
-    // SAFETY: both lists keep their copied source counts, which per the
-    // source-scene premise both equal `num_connections`; each data is a fresh
-    // `num_connections`-element push on `ec`'s result buffer (lives with the
-    // evaluated scene). Null pushes are rejected by the two checks below, and
-    // the loop right after them writes every slot before the lists are read.
-    unsafe {
-        ec.scene_view()
-            .connections_src_view()
-            .set_data(ec.result_view().push::<Connection>(num_connections));
-        ec.scene_view()
-            .connections_dst_view()
-            .set_data(ec.result_view().push::<Connection>(num_connections));
-    }
+    let connections_src = ec.result_view().push_run::<Connection>(num_connections);
+    let connections_dst = ec.result_view().push_run::<Connection>(num_connections);
     ufbxi_check_err!(
         ec.error_view(),
-        !ec.scene_view().connections_src_view().data().is_null(),
+        connections_src.is_some(),
         "ec->scene.connections_src.data"
     );
     ufbxi_check_err!(
         ec.error_view(),
-        !ec.scene_view().connections_dst_view().data().is_null(),
+        connections_dst.is_some(),
         "ec->scene.connections_dst.data"
     );
+    ec.scene_view()
+        .connections_src_view()
+        .set_run(connections_src.unwrap());
+    ec.scene_view()
+        .connections_dst_view()
+        .set_run(connections_dst.unwrap());
     for i in 0..num_connections {
         // C: `ufbx_connection *src = &ec->scene.connections_src.data[i];` and
         // the `connections_dst` sibling — the destination slots as views: both
@@ -3279,148 +2770,63 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // separate allocation.
         src.write_value(ec.src_scene_view().connections_src_view().copy_at(i));
         dst.write_value(ec.src_scene_view().connections_dst_view().copy_at(i));
-        // SAFETY (these four stores): `src` and `dst` view live connection
-        // slots holding the copies made just above, whose `src`/`dst` are
-        // non-null `Ref`s to source-scene elements — `translate_element`'s
-        // contract — read by value and written back in place.
-        unsafe {
-            src.set_src(translate_ref(ec, src.src()));
-            src.set_dst(translate_ref(ec, src.dst()));
-            dst.set_src(translate_ref(ec, dst.src()));
-            dst.set_dst(translate_ref(ec, dst.dst()));
-        }
+        src.set_src(translate_ref(ec, src.src()));
+        src.set_dst(translate_ref(ec, src.dst()));
+        dst.set_src(translate_ref(ec, dst.src()));
+        dst.set_dst(translate_ref(ec, dst.dst()));
     }
 
-    // SAFETY: the list keeps its copied source count, which per the
-    // source-scene premise is `num_elements`; the data is a fresh
-    // `num_elements`-element push on `ec`'s result buffer (lives with the
-    // evaluated scene). A null push is rejected by the check below, and the
-    // element loop below writes every slot `0..num_elements` before the list
-    // is read.
-    unsafe {
-        ec.scene_view()
-            .elements_by_name_view()
-            .set_data(ec.result_view().push::<NameElement>(num_elements))
-    };
+    let elements_by_name = ec.result_view().push_run::<NameElement>(num_elements);
     ufbxi_check_err!(
         ec.error_view(),
-        !ec.scene_view().elements_by_name_view().data().is_null(),
+        elements_by_name.is_some(),
         "ec->scene.elements_by_name.data"
     );
+    ec.scene_view()
+        .elements_by_name_view()
+        .set_run(elements_by_name.unwrap());
 
-    // C: `ec->scene.root_node = (ufbx_node*)ufbxi_translate_element(ec, ec->scene.root_node);`
-    // SAFETY: `root_node` is a field of the destination scene struct inside `ec`,
-    // holding the non-null `Ref` copied from the source scene, which per the
-    // source-scene premise names a source-scene element — `translate_element`'s
-    // contract.
-    unsafe {
-        ec.scene_view()
-            .set_root_node(translate_ref(ec, ec.scene_view().root_node()));
-    }
-    // SAFETY: `anim` is a field of the destination scene struct inside `ec`,
-    // reached through a `Mut` view, so the pointer addresses a live,
-    // write-capable `ufbx_anim*` slot in context-owned interior-mutable storage
-    // — the storage the shared `&ScalarView` (`Cell`) writes through. The
-    // field's declared type is `Ref<Anim>`, so the pun widens a non-null slot
-    // into a nullable one; `translate_anim` only ever stores its non-null-
-    // checked push result, so the slot keeps a valid `Ref`. Per the
-    // source-scene premise its byte copy names the source scene's anim —
-    // `translate_anim`'s contract.
-    unsafe {
-        translate_anim(
-            ec,
-            &*(ec.scene_view().anim_mut_ptr() as *const ScalarView<*mut Anim>),
-        )
-    }?;
+    ec.scene_view()
+        .set_root_node(translate_ref(ec, ec.scene_view().root_node()));
+    // C: `ufbxi_translate_anim(ec, &ec->scene.anim)`, which asserts a non-NULL source.
+    let anim = translate_anim(ec, ec.scene_view().anim_opt().unwrap().view())?;
+    ec.scene_view().set_anim(anim);
 
     for i in 0..num_elements {
-        // The source element stays a RAW stored pointer: the whole-element
-        // `memcpy` below reads the full per-type struct, which a `View<Element>`
-        // mint would narrow to the `ufbx_element` header (the same reason the
-        // destination view is minted only after its copy).
-        let src: *mut Element = ec.src_scene_view().elements_view().ref_at(i).ptr();
-        // SAFETY: `src` is a source-scene element — `translate_element`'s
-        // contract — so `dst` is the matching slot of the destination element
-        // buffer.
-        let dst: *mut Element = unsafe { translate_element(ec, src as *mut c_void) };
-        // SAFETY: `src` is a live source-scene element, so its `type` tag is
-        // readable (and, being a valid `ufbx_element_type`, indexes the table).
-        let size: usize = ELEMENT_TYPE_SIZE[unsafe { (*src).type_ } as usize];
+        let src: Ref<Element> = ec.src_scene_view().elements_view().ref_at(i);
+        let dst: Ref<Element> = translate_ref(ec, src);
+        let type_: usize = src.type_() as usize;
+        let size: usize = ELEMENT_TYPE_SIZE[type_];
         ufbx_assert!(size > 0);
         // C: `memcpy(dst, src, size);`
-        // SAFETY: `size` is the byte size of `src`'s element type, so those bytes
-        // are readable at `src`; the destination buffer is a separate allocation
-        // sized from the source scene's `element_buffer_size`, which per the
-        // source-scene premise covers the same per-element layout at `dst`.
-        unsafe { ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, size) };
+        // SAFETY: `src` is a live element of the type whose size was just looked up,
+        // and `dst` is its slot in the destination element buffer, which is laid out
+        // identically and disjoint from the source.
+        unsafe { ptr::copy_nonoverlapping(src.ptr() as *const u8, dst.ptr() as *mut u8, size) };
 
-        // SAFETY: the destination element list was pushed with `num_elements`
-        // slots (non-null, checked above) and `i < num_elements`.
-        unsafe { *(ec.scene_view().elements_view().data() as *mut *mut Element).add(i) = dst };
-        // SAFETY: `src` is live, so its `type`/`typed_id` are readable; per the
-        // source-scene premise `typed_id` indexes the element's own per-type
-        // list, and the destination per-type array pushed above matches the
-        // source counts element for element.
-        unsafe {
-            *((*by_type.add((*src).type_ as usize)).data as *mut *mut Element)
-                .add((*src).typed_id as usize) = dst;
-        }
+        // C: `ec->scene.elements.data[i] = dst;`
+        ec.scene_view().elements_view().set_ref_at(i, dst);
+        // C: `ec->scene.elements_by_type[src->type].data[src->typed_id] = dst;`
+        ec.scene_view()
+            .elements_by_type_at(type_)
+            .set_ref_at(src.view::<Const>().typed_id() as usize, dst);
 
-        // The destination element copy as a view for the field work below. A
-        // view over an element covers the `ufbx_element` HEADER only — which is
-        // where every field touched from here on lives — so the whole-element
-        // `memcpy` above stays on the raw pointer.
-        // SAFETY: `dst` addresses the element copy written just above, reached
-        // through `*mut` from the freshly pushed destination buffer —
-        // write-capable provenance for `Mut`.
-        let dst_view: &View<Element> = unsafe { View::<Element>::from_ptr(dst) };
+        let dst_view: &View<Element> = dst.view();
 
-        // C: `dst->connections_src.data = ec->scene.connections_src.data + (dst->connections_src.data - ec->src_scene.connections_src.data);`
-        // SAFETY: `dst` holds the byte copy of `src` made above, so its
-        // `connections_src`/`connections_dst` data still points into the source
-        // scene's matching run — one allocation with the base being subtracted,
-        // making `offset_from` well defined — and the same index lands inside the
-        // equally sized destination run pushed above.
-        let connections_src_data: *const Connection = unsafe {
-            ec.scene_view().connections_src_view().data().offset(
-                dst_view
-                    .connections_src_view()
-                    .data()
-                    .offset_from(ec.src_scene_view().connections_src_view().data()),
-            )
-        };
-        // SAFETY: the element's `connections_src` count was byte-copied from
-        // the source element, whose run is a sub-run of the source scene's
-        // `connections_src`; rebasing by the same offset lands on the same
-        // sub-run of the destination `connections_src` run, which has the same
-        // length and was fully written by the connection loop above, and lives
-        // in `ec`'s result buffer.
-        unsafe {
-            dst_view
-                .connections_src_view()
-                .set_data(connections_src_data)
-        };
-        // SAFETY: as above, for the `connections_dst` runs.
-        let connections_dst_data: *const Connection = unsafe {
-            ec.scene_view().connections_dst_view().data().offset(
-                dst_view
-                    .connections_dst_view()
-                    .data()
-                    .offset_from(ec.src_scene_view().connections_dst_view().data()),
-            )
-        };
-        // SAFETY: as for `connections_src` above, for the `connections_dst`
-        // runs.
-        unsafe {
-            dst_view
-                .connections_dst_view()
-                .set_data(connections_dst_data)
-        };
+        // C: `dst->connections_src.data = ec->scene.connections_src.data +
+        // (dst->connections_src.data - ec->src_scene.connections_src.data);`
+        translate_connections(
+            dst_view.connections_src_view(),
+            ec.src_scene_view().connections_src_view(),
+            ec.scene_view().connections_src_view(),
+        );
+        translate_connections(
+            dst_view.connections_dst_view(),
+            ec.src_scene_view().connections_dst_view(),
+            ec.scene_view().connections_dst_view(),
+        );
         if dst_view.instances_view().count() > 0 {
-            // SAFETY: `instances` is the destination element copy's own
-            // `ufbx_element_list`, whose byte copy still lists source-scene
-            // elements — `translate_element_list`'s contract.
-            unsafe { translate_element_list(ec, dst_view.instances_view()) }?;
+            translate_element_list(ec, dst_view.instances_view())?;
         }
 
         // C: `ufbx_name_element named = ec->src_scene.elements_by_name.data[i];`
@@ -3437,13 +2843,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // views the matching slot of the freshly pushed destination array, a
         // separate allocation.
         named.write_value(ec.src_scene_view().elements_by_name_view().copy_at(i));
-        // SAFETY: `named` views the live entry copied just above, whose
-        // `element` is a non-null `Ref` to a source-scene element —
-        // `translate_element`'s contract — read by value and written back in
-        // place.
-        unsafe {
-            named.set_element(translate_ref(ec, named.element()));
-        }
+        named.set_element(translate_ref(ec, named.element()));
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_node, p_node, ec->scene.nodes)` — the walk is
@@ -3454,59 +2854,33 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     for i in 0..nodes.count() {
         // C: `ufbx_node *node = *p_node;`
         let node: &View<UfbxNode> = nodes.at(i);
-        // SAFETY (this store and the ones below it): each named field is
-        // `node`'s own nullable `Option<Ref<..>>`. The byte copy left every
-        // one of them still pointing at the source-scene element it named —
-        // `translate_element`'s contract — and the translated pointer is
-        // written back into the same field.
-        unsafe {
-            node.set_parent(translate_opt(ec, node.parent()));
-        }
-        // SAFETY: `children` is the node's own `ufbx_element_list`, still
-        // listing source-scene elements — `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, node.children_view()) }?;
+        node.set_parent(translate_opt(ec, node.parent()));
 
-        // SAFETY: as for `parent` above.
-        unsafe {
-            node.set_attrib(translate_opt(ec, node.attrib()));
-            node.set_mesh(translate_opt(ec, node.mesh()));
-            node.set_light(translate_opt(ec, node.light()));
-            node.set_camera(translate_opt(ec, node.camera()));
-            node.set_bone(translate_opt(ec, node.bone()));
-            node.set_inherit_scale_node(translate_opt(ec, node.inherit_scale_node()));
-            node.set_scale_helper(translate_opt(ec, node.scale_helper()));
-            node.set_bind_pose(translate_opt(ec, node.bind_pose()));
-        }
+        translate_element_list(ec, node.children_view())?;
+
+        node.set_attrib(translate_opt(ec, node.attrib()));
+        node.set_mesh(translate_opt(ec, node.mesh()));
+        node.set_light(translate_opt(ec, node.light()));
+        node.set_camera(translate_opt(ec, node.camera()));
+        node.set_bone(translate_opt(ec, node.bone()));
+        node.set_inherit_scale_node(translate_opt(ec, node.inherit_scale_node()));
+        node.set_scale_helper(translate_opt(ec, node.scale_helper()));
+        node.set_bind_pose(translate_opt(ec, node.bind_pose()));
 
         if node.all_attribs_view().count() > 1 {
-            // SAFETY: `all_attribs` is the node's own `ufbx_element_list`, still
-            // naming source-scene elements — `translate_element_list`'s
-            // contract.
-            unsafe { translate_element_list(ec, node.all_attribs_view()) }?;
+            translate_element_list(ec, node.all_attribs_view())?;
         } else if node.all_attribs_view().count() == 1 {
-            // C: `node->all_attribs.data = &node->attrib;` — the single-element
-            // list is retargeted at that node's own already translated `attrib`
-            // slot, addressed through the node's own view.
-            // SAFETY: the count stays 1 and the data is the node's own `attrib`
-            // field — one slot inside this destination node copy in `ec`'s
-            // result buffer, translated above. A node with one entry in
-            // `all_attribs` has that entry as its non-null `attrib` (the
-            // loaded scene sets them together), so the slot holds a live
-            // element of the destination scene.
+            // SAFETY: the one-element list is the node's own non-null `attrib` slot, set
+            // just above and living with the node.
             unsafe {
                 node.all_attribs_view()
                     .set_data(node.attrib_ptr() as *const Ref<Element>)
             };
         }
 
-        // SAFETY: as for `parent` above.
-        unsafe {
-            node.set_geometry_transform_helper(translate_opt(ec, node.geometry_transform_helper()));
-        }
+        node.set_geometry_transform_helper(translate_opt(ec, node.geometry_transform_helper()));
 
-        // SAFETY: `materials` is the node's own `ufbx_element_list`, still
-        // listing source-scene elements — `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, node.materials_view()) }?;
+        translate_element_list(ec, node.materials_view())?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_mesh, p_mesh, ec->scene.meshes)` — see the
@@ -3516,16 +2890,11 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // C: `ufbx_mesh *mesh = *p_mesh;`
         let mesh: &View<Mesh> = meshes.at(i);
 
-        // SAFETY (these five calls): each `*_raw` projection addresses the
-        // destination mesh's own `ufbx_element_list`, whose byte copy still
-        // lists source-scene elements — `translate_element_list`'s contract.
-        unsafe {
-            translate_element_list(ec, mesh.materials_view())?;
-            translate_element_list(ec, mesh.skin_deformers_view())?;
-            translate_element_list(ec, mesh.blend_deformers_view())?;
-            translate_element_list(ec, mesh.cache_deformers_view())?;
-            translate_element_list(ec, mesh.all_deformers_view())?;
-        }
+        translate_element_list(ec, mesh.materials_view())?;
+        translate_element_list(ec, mesh.skin_deformers_view())?;
+        translate_element_list(ec, mesh.blend_deformers_view())?;
+        translate_element_list(ec, mesh.cache_deformers_view())?;
+        translate_element_list(ec, mesh.all_deformers_view())?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_stereo_camera, p_stereo, ec->scene.stereo_cameras)`
@@ -3533,14 +2902,8 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     for i in 0..stereo_cameras.count() {
         // C: `ufbx_stereo_camera *stereo = *p_stereo;`
         let stereo: &View<StereoCamera> = stereo_cameras.at(i);
-        // SAFETY (both stores): `left`/`right` are the stereo camera's own
-        // nullable `Option<Ref<Camera>>` fields; the byte copy left them
-        // naming source-scene elements — `translate_element`'s contract — and
-        // the result is written back in place.
-        unsafe {
-            stereo.set_left(translate_opt(ec, stereo.left()));
-            stereo.set_right(translate_opt(ec, stereo.right()));
-        }
+        stereo.set_left(translate_opt(ec, stereo.left()));
+        stereo.set_right(translate_opt(ec, stereo.right()));
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_skin_deformer, p_skin, ec->scene.skin_deformers)`
@@ -3548,10 +2911,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     for i in 0..skin_deformers.count() {
         // C: `ufbx_skin_deformer *skin = *p_skin;`
         let skin: &View<SkinDeformer> = skin_deformers.at(i);
-        // SAFETY: `clusters` is that deformer's own `ufbx_element_list`, whose
-        // byte copy still lists source-scene elements —
-        // `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, skin.clusters_view()) }?;
+        translate_element_list(ec, skin.clusters_view())?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_skin_cluster, p_cluster, ec->scene.skin_clusters)`
@@ -3559,13 +2919,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     for i in 0..skin_clusters.count() {
         // C: `ufbx_skin_cluster *cluster = *p_cluster;`
         let cluster: &View<SkinCluster> = skin_clusters.at(i);
-        // SAFETY: `bone_node` is that cluster's own nullable
-        // `Option<Ref<UfbxNode>>` field; the byte copy left it naming a
-        // source-scene element — `translate_element`'s contract — and the
-        // result is written back in place.
-        unsafe {
-            cluster.set_bone_node(translate_opt(ec, cluster.bone_node()));
-        }
+        cluster.set_bone_node(translate_opt(ec, cluster.bone_node()));
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_blend_deformer, p_blend, ec->scene.blend_deformers)`
@@ -3573,10 +2927,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     for i in 0..blend_deformers.count() {
         // C: `ufbx_blend_deformer *blend = *p_blend;`
         let blend: &View<BlendDeformer> = blend_deformers.at(i);
-        // SAFETY: `channels` is that deformer's own `ufbx_element_list`, whose
-        // byte copy still lists source-scene elements —
-        // `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, blend.channels_view()) }?;
+        translate_element_list(ec, blend.channels_view())?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_blend_channel, p_chan, ec->scene.blend_channels)`
@@ -3591,35 +2942,18 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         let keys_run = ec.result_view().push_run::<BlendKeyframe>(count);
         ufbxi_check_err!(ec.error_view(), keys_run.is_some(), "keys");
         let keys_run = keys_run.unwrap();
-        let keys = keys_run.as_mut_ptr();
-        let keys_run = keys_run.iter();
 
         // C: `for (size_t i = 0; i < chan->keyframes.count; i++)`
-        for (i, key) in keys_run.enumerate() {
+        for (i, key) in keys_run.iter().enumerate() {
             // C: `keys[i] = chan->keyframes.data[i];` (struct assignment)
             // Slot `i` is read through the source list's bounds-checked accessor.
             key.write_value(chan.keyframes_view().copy_at(i));
-            // SAFETY: `keys[i]` holds the copy made just above, whose `shape`
-            // is a non-null `Ref` to a source-scene element —
-            // `translate_element`'s contract — read by value and written back
-            // in place.
-            unsafe {
-                key.set_shape(translate_ref(ec, key.shape()));
-            }
+            key.set_shape(translate_ref(ec, key.shape()));
         }
-        // SAFETY: all `count` slots were initialized and translated above; the
-        // result-buffer run remains stable with the evaluated scene.
-        let keys = unsafe { List::from_raw_parts(keys, count) };
         // C: `chan->keyframes.data = keys;` — the destination channel retargeted
         // at the translated keyframe array, retaining its inherited count.
-        chan.keyframes_view().set(keys);
-        // SAFETY: `target_shape` is that channel's own nullable
-        // `Option<Ref<BlendShape>>` field; the byte copy left it naming a
-        // source-scene element — `translate_element`'s contract — and the
-        // result is written back in place.
-        unsafe {
-            chan.set_target_shape(translate_opt(ec, chan.target_shape()));
-        }
+        chan.keyframes_view().set_run(keys_run);
+        chan.set_target_shape(translate_opt(ec, chan.target_shape()));
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_cache_deformer, p_deformer, ec->scene.cache_deformers)`
@@ -3627,13 +2961,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     for i in 0..cache_deformers.count() {
         // C: `ufbx_cache_deformer *deformer = *p_deformer;`
         let deformer: &View<CacheDeformer> = cache_deformers.at(i);
-        // SAFETY: `file` is that deformer's own nullable
-        // `Option<Ref<CacheFile>>` field; the byte copy left it naming a
-        // source-scene element — `translate_element`'s contract — and the
-        // result is written back in place.
-        unsafe {
-            deformer.set_file(translate_opt(ec, deformer.file()));
-        }
+        deformer.set_file(translate_opt(ec, deformer.file()));
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_material, p_material, ec->scene.materials)`
@@ -3642,36 +2970,10 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // C: `ufbx_material *material = *p_material;`
         let material: &View<Material> = materials.at(i_material);
 
-        // SAFETY: `shader` is that material's own nullable
-        // `Option<Ref<Shader>>` field; the byte copy left it naming a
-        // source-scene element — `translate_element`'s contract — and the
-        // result is written back in place.
-        unsafe {
-            material.set_shader(translate_opt(ec, material.shader()));
-        }
-        // C: `material->fbx.maps` / `material->pbr.maps` — the flat `maps[]`
-        // union view; the generated struct keeps only the named branch, whose
-        // base is the aggregate itself (layout pinned in `native::scene_process`).
-        // SAFETY: each aggregate is `MATERIAL_FBX_MAP_COUNT` /
-        // `MATERIAL_PBR_MAP_COUNT` live `MaterialMap`s of the destination
-        // material, still naming source-scene textures — `translate_maps`'
-        // contract.
-        unsafe {
-            translate_maps(
-                ec,
-                Run::from_raw_parts(
-                    material.fbx_raw() as *mut MaterialMap,
-                    MATERIAL_FBX_MAP_COUNT,
-                ),
-            );
-            translate_maps(
-                ec,
-                Run::from_raw_parts(
-                    material.pbr_raw() as *mut MaterialMap,
-                    MATERIAL_PBR_MAP_COUNT,
-                ),
-            );
-        }
+        material.set_shader(translate_opt(ec, material.shader()));
+
+        translate_maps(ec, material.fbx_maps_run());
+        translate_maps(ec, material.pbr_maps_run());
 
         // `textures` is that material's own list, whose byte copy still
         // describes the source scene's material-texture run.
@@ -3679,28 +2981,17 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         let textures_run = ec.result_view().push_run::<MaterialTexture>(count);
         ufbxi_check_err!(ec.error_view(), textures_run.is_some(), "textures");
         let textures_run = textures_run.unwrap();
-        let textures = textures_run.as_mut_ptr();
-        let textures_run = textures_run.iter();
 
         // C: `for (size_t i = 0; i < material->textures.count; i++)`
-        for (i, texture) in textures_run.enumerate() {
+        for (i, texture) in textures_run.iter().enumerate() {
             // C: `textures[i] = material->textures.data[i];` (struct assignment)
             // Slot `i` is read through the source list's bounds-checked accessor.
             texture.write_value(material.textures_view().copy_at(i));
-            // SAFETY: `textures[i]` holds the copy made just above, whose
-            // `texture` is a non-null `Ref` to a source-scene element —
-            // `translate_element`'s contract — read by value and written back
-            // in place.
-            unsafe {
-                texture.set_texture(translate_ref(ec, texture.texture()));
-            }
+            texture.set_texture(translate_ref(ec, texture.texture()));
         }
-        // SAFETY: all `count` slots were initialized and translated above; the
-        // result-buffer run remains stable with the evaluated scene.
-        let textures = unsafe { List::from_raw_parts(textures, count) };
         // C: `material->textures.data = textures;` — the destination material
         // retargeted at the translated texture array, retaining its count.
-        material.textures_view().set(textures);
+        material.textures_view().set_run(textures_run);
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_texture, p_texture, ec->scene.textures)`
@@ -3708,13 +2999,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     for i_texture in 0..textures.count() {
         // C: `ufbx_texture *texture = *p_texture;`
         let texture: &View<Texture> = textures.at(i_texture);
-        // SAFETY: `video` is that texture's own nullable `Option<Ref<Video>>`
-        // field; the byte copy left it naming a source-scene element —
-        // `translate_element`'s contract — and the result is written back in
-        // place.
-        unsafe {
-            texture.set_video(translate_opt(ec, texture.video()));
-        }
+        texture.set_video(translate_opt(ec, texture.video()));
 
         // `layers` is that texture's own list, whose byte copy still describes
         // the source scene's texture-layer run.
@@ -3722,70 +3007,38 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         let layers_run = ec.result_view().push_run::<TextureLayer>(count);
         ufbxi_check_err!(ec.error_view(), layers_run.is_some(), "layers");
         let layers_run = layers_run.unwrap();
-        let layers = layers_run.as_mut_ptr();
-        let layers_run = layers_run.iter();
 
         // C: `for (size_t i = 0; i < texture->layers.count; i++)`
-        for (i, layer) in layers_run.enumerate() {
+        for (i, layer) in layers_run.iter().enumerate() {
             // C: `layers[i] = texture->layers.data[i];` (struct assignment)
             // Slot `i` is read through the source list's bounds-checked accessor.
             layer.write_value(texture.layers_view().copy_at(i));
-            // SAFETY: `layers[i]` holds the copy made just above, whose
-            // `texture` is a non-null `Ref` to a source-scene element —
-            // `translate_element`'s contract — read by value and written back
-            // in place.
-            unsafe {
-                layer.set_texture(translate_ref(ec, layer.texture()));
-            }
+            layer.set_texture(translate_ref(ec, layer.texture()));
         }
-        // SAFETY: all `count` slots were initialized and translated above; the
-        // result-buffer run remains stable with the evaluated scene.
-        let layers = unsafe { List::from_raw_parts(layers, count) };
         // C: `texture->layers.data = layers;` — the destination texture
         // retargeted at the translated layer array, retaining its count.
-        texture.layers_view().set(layers);
+        texture.layers_view().set_run(layers_run);
 
-        // SAFETY: `file_textures` is that texture's own `ufbx_element_list`,
-        // whose byte copy still lists source-scene elements —
-        // `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, texture.file_textures_view()) }?;
+        translate_element_list(ec, texture.file_textures_view())?;
 
         // C: `if (texture->shader) { ... }` — the texture's own nullable
         // `Option<Ref<ShaderTexture>>` field, whose `Some` case carries the
         // source-scene shader texture's address.
         if let Some(shader_ref) = texture.shader() {
-            let mut shader: *mut ShaderTexture = shader_ref.ptr();
-            // SAFETY: `ec.result_mut_ptr()` is the eval context's own result
-            // buffer and `shader` is the address of the `Some` branch's
-            // non-null `Ref`, the source-scene shader texture `push_copy`
-            // copies.
-            shader = unsafe { ec.result_view().push_copy_raw::<ShaderTexture>(1, shader) };
-            ufbxi_check_err!(ec.error_view(), !shader.is_null(), "shader");
-            // SAFETY: `texture` views the destination texture, retargeted at the
-            // copy just pushed.
-            unsafe { *(texture.shader_raw() as *mut *mut ShaderTexture) = shader };
+            let shader = ec
+                .result_view()
+                .push_copy_run(shader_ref.view::<Const>().one_run());
+            ufbxi_check_err!(ec.error_view(), shader.is_some(), "shader");
+            let shader_view: &View<ShaderTexture> = shader.unwrap().at(0);
+            // C: `texture->shader = shader;`
+            // SAFETY: the copy lives in the result buffer, with the evaluated scene.
+            texture.set_shader(Some(unsafe { shader_view.to_ref() }));
 
-            // The pushed shader-texture copy as a view for the input work below.
-            // SAFETY: `shader` is the non-null (checked just above) copy pushed
-            // into the result buffer, reached through `*mut` — write-capable
-            // provenance for `Mut`.
-            let shader_view: &View<ShaderTexture> =
-                unsafe { View::<ShaderTexture>::from_ptr(shader) };
-            let count = shader_view.inputs_view().count();
-            // SAFETY: `shader_view` views that freshly pushed copy, so its
-            // `inputs` list still describes the source scene's initialized
-            // input run. The checked result-buffer copy remains stable with the
-            // evaluated scene.
-            let inputs = unsafe {
-                let data = ec
-                    .result_view()
-                    .push_copy_raw::<ShaderTextureInput>(count, shader_view.inputs_view().data());
-                ufbxi_check_err!(ec.error_view(), !data.is_null(), "inputs");
-                List::from_raw_parts(data, count)
-            };
-            // C: `shader->inputs.data = inputs;` — the pushed copy retargeted at
-            // the pushed input array, retaining its inherited count.
-            shader_view.inputs_view().set(inputs);
+            let inputs = ec
+                .result_view()
+                .push_copy_run(Run::from_list(shader_view.inputs_view()));
+            ufbxi_check_err!(ec.error_view(), inputs.is_some(), "inputs");
+            shader_view.inputs_view().set_run(inputs.unwrap());
         }
     }
 
@@ -3797,10 +3050,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     for i in 0..shaders.count() {
         // C: `ufbx_shader *shader = *p_shader;`
         let shader: &View<Shader> = shaders.at(i);
-        // SAFETY: `bindings` is that shader's own `ufbx_element_list`, whose byte
-        // copy still lists source-scene elements — `translate_element_list`'s
-        // contract.
-        unsafe { translate_element_list(ec, shader.bindings_view()) }?;
+        translate_element_list(ec, shader.bindings_view())?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_display_layer, p_layer, ec->scene.display_layers)`
@@ -3809,10 +3059,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // C: `ufbx_display_layer *layer = *p_layer;`
         let layer: &View<DisplayLayer> = display_layers.at(i);
 
-        // SAFETY: `nodes` is that layer's own `ufbx_element_list`, whose byte
-        // copy still lists source-scene elements — `translate_element_list`'s
-        // contract.
-        unsafe { translate_element_list(ec, layer.nodes_view()) }?;
+        translate_element_list(ec, layer.nodes_view())?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_selection_set, p_set, ec->scene.selection_sets)`
@@ -3821,10 +3068,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // C: `ufbx_selection_set *set = *p_set;`
         let set: &View<SelectionSet> = selection_sets.at(i);
 
-        // SAFETY: `nodes` is that set's own `ufbx_element_list`, whose byte copy
-        // still lists source-scene elements — `translate_element_list`'s
-        // contract.
-        unsafe { translate_element_list(ec, set.nodes_view()) }?;
+        translate_element_list(ec, set.nodes_view())?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_selection_node, p_node, ec->scene.selection_nodes)`
@@ -3833,14 +3077,8 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // C: `ufbx_selection_node *node = *p_node;`
         let node: &View<SelectionNode> = selection_nodes.at(i);
 
-        // SAFETY (both stores): each named field is that selection node's own
-        // nullable `Option<Ref<..>>`; the byte copy left it naming a
-        // source-scene element — `translate_element`'s contract — and the
-        // result is written back in place.
-        unsafe {
-            node.set_target_node(translate_opt(ec, node.target_node()));
-            node.set_target_mesh(translate_opt(ec, node.target_mesh()));
-        }
+        node.set_target_node(translate_opt(ec, node.target_node()));
+        node.set_target_mesh(translate_opt(ec, node.target_mesh()));
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_constraint, p_constraint, ec->scene.constraints)`
@@ -3849,49 +3087,26 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // C: `ufbx_constraint *constraint = *p_constraint;`
         let constraint: &View<Constraint> = constraints.at(i_constraint);
 
-        // SAFETY (these four stores): each named field is that constraint's
-        // own nullable `Option<Ref<UfbxNode>>`; the byte copy left it naming a
-        // source-scene element — `translate_element`'s contract — and the
-        // result is written back in place.
-        unsafe {
-            constraint.set_node(translate_opt(ec, constraint.node()));
-            constraint.set_aim_up_node(translate_opt(ec, constraint.aim_up_node()));
-            constraint.set_ik_effector(translate_opt(ec, constraint.ik_effector()));
-            constraint.set_ik_end_node(translate_opt(ec, constraint.ik_end_node()));
-        }
+        constraint.set_node(translate_opt(ec, constraint.node()));
+        constraint.set_aim_up_node(translate_opt(ec, constraint.aim_up_node()));
+        constraint.set_ik_effector(translate_opt(ec, constraint.ik_effector()));
+        constraint.set_ik_end_node(translate_opt(ec, constraint.ik_end_node()));
 
         // `targets` is that constraint's own list, whose byte copy still
         // describes the source scene's target run.
         let count = constraint.targets_view().count();
-        let targets: *mut ConstraintTarget = ec.result_view().push::<ConstraintTarget>(count);
-        ufbxi_check_err!(ec.error_view(), !targets.is_null(), "targets");
-        // C: `for (size_t i = 0; i < constraint->targets.count; i++)` — one vouch
-        // for the pushed run, then a safe walk.
-        // SAFETY: `targets` is the contiguous `targets.count`-element allocation
-        // just pushed (non-null, checked above), reached through `*mut` —
-        // write-capable provenance for `Mut`; `from_raw_parts` admits such a
-        // still-uninitialized run, and the loop below initializes every slot
-        // before reading it.
-        let targets_run =
-            unsafe { SliceViewIter::<ConstraintTarget>::from_raw_parts(targets, count) };
-        for (i, target) in targets_run.enumerate() {
+        let targets_run = ec.result_view().push_run::<ConstraintTarget>(count);
+        ufbxi_check_err!(ec.error_view(), targets_run.is_some(), "targets");
+        let targets_run = targets_run.unwrap();
+        for (i, target) in targets_run.iter().enumerate() {
             // C: `targets[i] = constraint->targets.data[i];` (struct assignment)
             // Slot `i` is read through the source list's bounds-checked accessor.
             target.write_value(constraint.targets_view().copy_at(i));
-            // SAFETY: `targets[i]` holds the copy made just above, whose
-            // `node` is a non-null `Ref` to a source-scene element —
-            // `translate_element`'s contract — read by value and written back
-            // in place.
-            unsafe {
-                target.set_node(translate_ref(ec, target.node()));
-            }
+            target.set_node(translate_ref(ec, target.node()));
         }
-        // SAFETY: all `count` slots were initialized and translated above; the
-        // result-buffer run remains stable with the evaluated scene.
-        let targets = unsafe { List::from_raw_parts(targets, count) };
         // C: `constraint->targets.data = targets;` — the destination constraint
         // retargeted at the translated target array, retaining its count.
-        constraint.targets_view().set(targets);
+        constraint.targets_view().set_run(targets_run);
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_audio_layer, p_layer, ec->scene.audio_layers)`
@@ -3900,10 +3115,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // C: `ufbx_audio_layer *layer = *p_layer;`
         let layer: &View<AudioLayer> = audio_layers.at(i);
 
-        // SAFETY: `clips` is that layer's own `ufbx_element_list`, whose byte
-        // copy still lists source-scene elements — `translate_element_list`'s
-        // contract.
-        unsafe { translate_element_list(ec, layer.clips_view()) }?;
+        translate_element_list(ec, layer.clips_view())?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_anim_stack, p_stack, ec->scene.anim_stacks)`
@@ -3912,19 +3124,8 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // C: `ufbx_anim_stack *stack = *p_stack;`
         let stack: &View<AnimStack> = anim_stacks.at(i);
 
-        // SAFETY: `layers` is that stack's own `ufbx_element_list`, whose byte
-        // copy still lists source-scene elements — `translate_element_list`'s
-        // contract.
-        unsafe { translate_element_list(ec, stack.layers_view()) }?;
-        // SAFETY: `anim` is that stack's own `ufbx_anim*` field, reached through
-        // a `Mut` view, so the pointer addresses a live, write-capable slot in
-        // arena-owned interior-mutable storage — the storage the shared
-        // `&ScalarView` (`Cell`) writes through. The field's declared type is
-        // `Ref<Anim>`, so the pun widens a non-null slot into a nullable one;
-        // `translate_anim` only ever stores its non-null-checked push result, so
-        // the slot keeps a valid `Ref`. Its byte copy still names the source
-        // scene's anim — `translate_anim`'s contract.
-        unsafe { translate_anim(ec, &*(stack.anim_raw() as *const ScalarView<*mut Anim>)) }?;
+        translate_element_list(ec, stack.layers_view())?;
+        stack.set_anim(translate_anim(ec, stack.anim().view())?);
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_anim_layer, p_layer, ec->scene.anim_layers)`
@@ -3933,49 +3134,27 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // C: `ufbx_anim_layer *layer = *p_layer;`
         let layer: &View<AnimLayer> = anim_layers.at(i_layer);
 
-        // SAFETY: `anim_values` is that layer's own `ufbx_element_list`, whose
-        // byte copy still lists source-scene elements —
-        // `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, layer.anim_values_view()) }?;
+        translate_element_list(ec, layer.anim_values_view())?;
         // `anim_props` is that layer's own list, whose byte copy still describes
         // the source scene's anim-prop run.
         let count = layer.anim_props_view().count();
-        let props: *mut AnimProp = ec.result_view().push::<AnimProp>(count + 1);
-        ufbxi_check_err!(ec.error_view(), !props.is_null(), "props");
-        // C: `for (size_t i = 0; i < layer->anim_props.count; i++)` — one vouch
-        // for the pushed run, then a safe walk over its first `count` slots.
-        // SAFETY: `props` is the contiguous `anim_props.count + 1`-element
-        // allocation just pushed (non-null, checked above), reached through
-        // `*mut` — write-capable provenance for `Mut`; `from_raw_parts` admits
-        // such a still-uninitialized run, and the loop below initializes every
-        // slot it walks before reading it.
-        let props_run = unsafe { SliceViewIter::<AnimProp>::from_raw_parts(props, count) };
-        for (i, prop) in props_run.enumerate() {
+        let props = ec.result_view().push_run::<AnimProp>(count + 1);
+        ufbxi_check_err!(ec.error_view(), props.is_some(), "props");
+        let props = props.unwrap();
+        for (i, prop) in props.subrun(0, count).iter().enumerate() {
             // C: `props[i] = layer->anim_props.data[i];` (struct assignment)
             // Slot `i` is read through the source list's bounds-checked accessor.
             prop.write_value(layer.anim_props_view().copy_at(i));
-            // SAFETY: `props[i]` holds the copy made just above, whose
-            // `element` and `anim_value` are non-null `Ref`s to source-scene
-            // elements — `translate_element`'s contract — read by value and
-            // written back in place.
-            unsafe {
-                prop.set_element(translate_ref(ec, prop.element()));
-                prop.set_anim_value(translate_ref(ec, prop.anim_value()));
-            }
+            prop.set_element(translate_ref(ec, prop.element()));
+            prop.set_anim_value(translate_ref(ec, prop.anim_value()));
         }
-        // Maintain NULL sentinel
-        // SAFETY: `props` is the base of that same pushed run of
-        // `anim_props.count + 1` elements, so the slot at index `count` is the
-        // spare one in bounds, and one `AnimProp` worth of bytes fits in it.
-        let props = unsafe {
-            ptr::write_bytes(props.add(count) as *mut u8, 0, size_of::<AnimProp>());
-            // The logical list excludes the zeroed trailing sentinel bytes.
-            List::from_raw_parts(props, count)
-        };
+        // SAFETY: slot `count` is the spare one of the pushed run. It stays outside
+        // the published list, so no `Ref` is ever read from its zero bytes.
+        unsafe { ptr::write_bytes(props.at(count).get(), 0, 1) };
         // C: `layer->anim_props.data = props;` — the destination layer retargeted
         // at the translated anim-prop array, retaining its count and trailing
         // sentinel.
-        layer.anim_props_view().set(props);
+        layer.anim_props_view().set_run(props.subrun(0, count));
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_pose, p_pose, ec->scene.poses)`
@@ -3990,83 +3169,43 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         let bones_run = ec.result_view().push_run::<BonePose>(count);
         ufbxi_check_err!(ec.error_view(), bones_run.is_some(), "bones");
         let bones_run = bones_run.unwrap();
-        let bones = bones_run.as_mut_ptr();
-        let bones_run = bones_run.iter();
 
         // C: `for (size_t i = 0; i < pose->bone_poses.count; i++)`
-        for (i, bone) in bones_run.enumerate() {
+        for (i, bone) in bones_run.iter().enumerate() {
             // C: `bones[i] = pose->bone_poses.data[i];` (struct assignment)
             // Slot `i` is read through the source list's bounds-checked accessor.
             bone.write_value(pose.bone_poses_view().copy_at(i));
-            // SAFETY: `bones[i]` holds the copy made just above, whose
-            // `bone_node` is a non-null `Ref` to a source-scene element —
-            // `translate_element`'s contract — read by value and written back
-            // in place.
-            unsafe {
-                bone.set_bone_node(translate_ref(ec, bone.bone_node()));
-            }
+            bone.set_bone_node(translate_ref(ec, bone.bone_node()));
         }
-        // SAFETY: all `count` slots were initialized and translated above; the
-        // result-buffer run remains stable with the evaluated scene.
-        let bones = unsafe { List::from_raw_parts(bones, count) };
         // C: `pose->bone_poses.data = bones;` — the destination pose retargeted
         // at the translated bone-pose array, retaining its count.
-        pose.bone_poses_view().set(bones);
+        pose.bone_poses_view().set_run(bones_run);
     }
 
-    // SAFETY: `anim` is a field of `ec`'s own live context struct, declared
-    // `*mut Anim` and reached through a `Mut` view, so the pointer addresses a
-    // live, write-capable `ufbx_anim*` slot in context-owned interior-mutable
-    // storage — the storage the shared `&ScalarView` (`Cell`) writes through,
-    // and a nullable slot already, so the reinterpret asserts no validity the
-    // field does not have. It holds the anim `evaluate_scene` resolved out of
-    // the source scene — `translate_anim`'s contract.
-    unsafe { translate_anim(ec, &*(ec.anim_mut_ptr() as *const ScalarView<*mut Anim>)) }?;
+    // C: `ufbxi_translate_anim(ec, &ec->anim)`
+    // SAFETY: the anim `evaluate_scene` was given, or the source scene's own; live for
+    // the call either way.
+    let ec_anim = unsafe { View::<Anim, Const>::from_ptr(ec.anim()) };
+    let ec_anim: &View<Anim> = translate_anim(ec, ec_anim)?.view();
+    ec.set_anim(ec_anim.get());
 
     // C: `ufbxi_for_ptr_list(ufbx_anim_value, p_value, ec->scene.anim_values)`
     let anim_values = ec.scene_view().anim_values_view();
     for i in 0..anim_values.count() {
         // C: `ufbx_anim_value *value = *p_value;`
         let value: &View<AnimValue> = anim_values.at(i);
-        // C: `value->curves[i] = (ufbx_anim_curve*)ufbxi_translate_element(...)`
-        // — the byte copy left each slot naming a source-scene element, and the
-        // translated pointer is stored back in place.
-        // SAFETY: `translate_element` maps each (nullable) source-scene element
-        // pointer to its destination copy under `ec`'s live context — its own
-        // contract; slot reads/writes go through the view accessors.
-        unsafe {
-            value.set_curve_ref(
-                0,
-                opt_ref(translate_element(ec, value.curve_ptr(0) as *mut c_void) as *mut AnimCurve),
-            );
-            value.set_curve_ref(
-                1,
-                opt_ref(translate_element(ec, value.curve_ptr(1) as *mut c_void) as *mut AnimCurve),
-            );
-            value.set_curve_ref(
-                2,
-                opt_ref(translate_element(ec, value.curve_ptr(2) as *mut c_void) as *mut AnimCurve),
-            );
+        for i in 0..3 {
+            value.set_curve_ref(i, translate_opt(ec, value.curve_ref(i)));
         }
     }
 
-    // C: `ufbx_anim anim = *ec->anim;` — local working copy (memcpy).
-    // SAFETY: `ec.anim()` is the anim `translate_anim` just retargeted at a copy
-    // pushed into the result buffer, so it addresses a live `ufbx_anim`; the read
-    // takes a bitwise copy the loop below only reads and re-points, leaving the
-    // pushed original as the sole owner of everything it names.
-    let mut anim: Anim = unsafe { ptr::read(ec.anim()) };
-    // C: `const ufbx_prop_override *over = anim.prop_overrides.data, *over_end
-    // = over + anim.prop_overrides.count;` — one vouch for the whole override
-    // run, then a bounds-checked walk over it by index, because the loop below
-    // re-points `anim.prop_overrides` itself at sub-runs of that same run.
-    // SAFETY: the header read just above names the override run of the anim
-    // `translate_anim` retargeted — `anim.prop_overrides.count` initialized
-    // `ufbx_prop_override`s living in `ec`'s result buffer, live and unmoved for
-    // the rest of this function and written by nothing here, which is the frozen
-    // `Const` contract.
+    // C: `ufbx_anim anim = *ec->anim;` — local working copy.
+    let mut anim: Anim = ec_anim.copied();
+    // C: `const ufbx_prop_override *over = anim.prop_overrides.data, *over_end = over +
+    // anim.prop_overrides.count;` — walked by index, because the loop below re-points
+    // `anim.prop_overrides` at sub-runs of the same run.
     let overrides: Run<'_, PropOverride, Const> =
-        unsafe { Run::from_const_raw_parts(anim.prop_overrides.data, anim.prop_overrides.count) };
+        Run::from_list(ec_anim.prop_overrides_view()).as_const();
     let over_end: usize = overrides.len();
     let mut over: usize = 0;
 
@@ -4099,70 +3238,37 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         anim.prop_overrides.data = overrides.subrun(over - num_override, num_override).as_ptr();
         anim.prop_overrides.count = num_override;
 
-        let props: *mut Prop = ec.result_view().push::<Prop>(num_animated);
-        ufbxi_check_err!(ec.error_view(), !props.is_null(), "props");
+        let props = ec.result_view().push_run::<Prop>(num_animated);
+        ufbxi_check_err!(ec.error_view(), props.is_some(), "props");
 
-        // C: `elem->props = ufbx_evaluate_props_flags(...)` — struct assignment.
-        // SAFETY: `elem` is the live destination element, `anim` names the
-        // override sub-run set just above, and `props` is the non-null (checked
-        // just above) `num_animated`-element scratch array the evaluation fills —
-        // `ufbx_evaluate_props_flags`' contract.
-        let new_props: crate::generated::Props = unsafe {
-            evaluate_props_flags(
-                &anim,
-                elem.as_ptr(),
-                ec.time(),
-                props,
-                num_animated,
-                ec.opts_view().evaluate_flags(),
-            )
-        };
-        elem.set_props(new_props);
+        // The evaluation only reads the element, and writes the separate `props` run.
+        let elem_const: &View<Element, Const> = elements.ref_at(i_elem).view();
+        elem.set_props(crate::native::api::evaluate_props_flags_run(
+            View::<Anim, Const>::from_ref(&anim),
+            elem_const,
+            ec.time(),
+            props.unwrap(),
+            ec.opts_view().evaluate_flags(),
+        ));
         // C: `elem->props.defaults = &ec->src_scene.elements.data[elem->element_id]->props;`
-        // Per the source-scene premise `elem`'s `element_id` indexes the source
-        // element list, whose slot holds the source-scene element this one was
-        // copied from — so its `props` field outlives the destination scene it is
-        // stored into.
-        // SAFETY: the store writes the source element's `props` address into
-        // `elem`'s own `defaults` slot, read back as the bare pointer bits the
-        // `Option<Ref<..>>` slot holds.
-        unsafe {
-            *(elem.props().defaults_raw() as *mut *const crate::generated::Props) = ec
-                .src_scene_view()
-                .elements_view()
-                .at(elem.element_id() as usize)
-                .props_ptr();
-        }
+        let src_elem = ec
+            .src_scene_view()
+            .elements_view()
+            .at(elem.element_id() as usize);
+        // SAFETY: the source scene is retained by the evaluated one, so its elements
+        // outlive every reader of this link.
+        elem.props()
+            .set_defaults(Some(unsafe { src_elem.props().to_ref() }));
     }
 
-    // Update all derived values
-    // SAFETY: `ec.scene_view()` is the destination scene inside `ec`, fully
-    // translated by the loops above, and the transform-override run is the
-    // count/data pair of the local `anim` copy — `update_scene`'s contract.
-    unsafe {
-        update_scene(
-            ec.scene_view(),
-            false,
-            anim.transform_overrides.data,
-            anim.transform_overrides.count,
-        );
-    }
+    update_scene(ec.scene_view(), false, &anim.transform_overrides);
 
     // Evaluate skinning if requested
     if ec.opts_view().evaluate_skinning() {
         // C: `ufbx_geometry_cache_data_opts cache_opts = { 0 };`
         let mut cache_opts: RawGeometryCacheDataOpts = crate::native::zeroed::zeroed();
         // C: `cache_opts.open_file_cb = ec->opts.open_file_cb;` (struct assignment)
-        // SAFETY: the source is the `open_file_cb` field of `ec`'s own live
-        // options struct and the destination is the field of the local
-        // `cache_opts` just initialized — two live, disjoint one-element regions.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                ec.opts_view().open_file_cb_ptr(),
-                &raw mut cache_opts.open_file_cb,
-                1,
-            );
-        }
+        cache_opts.open_file_cb = ec.opts_view().open_file_cb_view().copied();
         evaluate_skinning(
             ec.scene_view(),
             ec.error_view(),
@@ -4177,91 +3283,62 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
 
     // Retain the scene, this must be the final allocation as we copy
     // `ator_result` to `ufbx_scene_imp`
-    let imp: *mut SceneImp = ec.result_view().push_zero::<SceneImp>(1);
-    ufbxi_check_err!(ec.error_view(), !imp.is_null(), "imp");
+    let imp = ec.result_view().push_zero_one::<SceneImp>();
+    ufbxi_check_err!(ec.error_view(), imp.is_some(), "imp");
+    let imp_view: &View<SceneImp> = imp.unwrap();
 
     // Expose the wide allocation so `get_imp` can recover this header from a
     // (possibly narrowed) public `&Scene` pointer via exposed provenance.
-    (imp as *mut u8).expose_provenance();
+    (imp_view.get() as *mut u8).expose_provenance();
 
-    // SAFETY: `ec.src_imp()` is the source scene's own `ufbxi_scene_imp` header,
-    // kept alive by the reference this evaluation holds on it.
-    ufbx_assert!(unsafe { (*ec.src_imp()).magic } == SCENE_IMP_MAGIC);
-    // SAFETY: `imp` is the non-null (checked just above) zeroed header pushed
-    // into the result buffer, so its `refcount` is a live uninitialized field for
-    // `init_ref` to set up, and the parent is the live source header's own
-    // refcount.
+    // SAFETY: `src_imp` is the source scene's own live header, retained as the parent of
+    // the fresh one.
     unsafe {
+        ufbx_assert!((*ec.src_imp()).magic == SCENE_IMP_MAGIC);
         init_ref(
-            &raw mut (*imp).refcount,
+            imp_view.refcount_mut_ptr(),
             SCENE_IMP_MAGIC,
             &raw mut (*ec.src_imp()).refcount,
         );
     }
 
-    // SAFETY: `imp` is that live pushed header.
-    unsafe { (*imp).magic = SCENE_IMP_MAGIC };
+    imp_view.set_magic(SCENE_IMP_MAGIC);
     // C: `imp->scene = ec->scene;` (struct assignment)
-    // SAFETY: the source is the destination scene inside `ec`'s own context
-    // struct and `imp` is the live pushed header, two disjoint one-element
-    // `ufbx_scene` regions.
-    unsafe { ptr::copy_nonoverlapping(ec.scene_mut_ptr(), &raw mut (*imp).scene, 1) };
-    // SAFETY: `imp` is that live pushed header.
-    unsafe {
-        (*imp).refcount.ator = ec.ator_result();
-        (*imp).refcount.ator.error = ptr::null_mut();
-    }
+    imp_view.scene_view().write_value(ec.scene_view().copied());
+    imp_view.refcount_view().set_ator(ec.ator_result());
 
     // Copy retained buffers and translate the allocator struct to the one
     // contained within `ufbxi_scene_imp`
-    // SAFETY: as above — the buffer is retargeted at the allocator embedded in
-    // the same header, which the header keeps alive for as long as the buffer.
+    imp_view.refcount_view().set_buf(ec.take_result());
+    let imp_ator = imp_view.refcount_view().ator_view();
+    // SAFETY: the buffer allocates through the allocator that was just moved into the same
+    // imp, which now has no error slot to report to. The moved-from context buffer is
+    // only pointed back at its still-live sibling allocator and not used again.
     unsafe {
-        (*imp).refcount.buf = ec.take_result();
-        (*imp).refcount.buf.ator = &raw mut (*imp).refcount.ator;
+        imp_ator.set_error(ptr::null_mut());
+        imp_view.refcount_view().buf_view().set_ator(imp_ator.get());
+        ec.result_view().set_ator(ec.ator_result_mut_ptr());
     }
 
-    // SAFETY: `imp` is the live pushed header, whose `scene` and
-    // `refcount.ator` were filled in just above.
-    unsafe {
-        (*imp).scene.metadata.result_memory_used = (*imp).refcount.ator.current_size;
-        (*imp).scene.metadata.temp_memory_used = ec.ator_tmp_view().current_size();
-        (*imp).scene.metadata.result_allocs = (*imp).refcount.ator.num_allocs;
-        (*imp).scene.metadata.temp_allocs = ec.ator_tmp_view().num_allocs();
-    }
+    let metadata = imp_view.scene_view().metadata_view();
+    metadata.set_result_memory_used(imp_ator.current_size());
+    metadata.set_temp_memory_used(ec.ator_tmp_view().current_size());
+    metadata.set_result_allocs(imp_ator.num_allocs());
+    metadata.set_temp_allocs(ec.ator_tmp_view().num_allocs());
 
     // C: `ufbxi_for_ptr_list(ufbx_element, p_elem, imp->scene.elements)`
-    // SAFETY: `imp` is the live pushed header, so addressing its `scene` field is
-    // in bounds of that allocation (no read happens).
-    let imp_scene_ptr: *mut Scene = unsafe { &raw mut (*imp).scene };
-    // The header's own scene copy as a view for the element walk below.
-    // SAFETY: `imp` is the live pushed header holding the copy of the destination
-    // scene, reached through `*mut` into the result buffer — write-capable
-    // provenance for `Mut` — and its element list is the array pushed and filled
-    // in above.
-    let imp_scene: &crate::native::parse::SceneView =
-        unsafe { crate::native::view::View::<Scene>::from_ptr(imp_scene_ptr) };
-    let imp_elements = imp_scene.elements_view();
+    // SAFETY: the imp owns the element buffer, so it outlives these back links.
+    let imp_scene: Ref<Scene> = unsafe { imp_view.scene_view().to_ref() };
+    let imp_elements = imp_view.scene_view().elements_view();
     for i in 0..imp_elements.count() {
         // C: `(*p_elem)->scene = &imp->scene;`
-        let elem: &View<Element> = imp_elements.at(i);
-        // SAFETY: the store writes into that element's own `scene` slot, as the
-        // bare pointer bits the `Ref<Scene>` slot holds; the scene it is pointed
-        // at is the header's own copy, which owns that element buffer and so
-        // outlives it.
-        unsafe { *(elem.scene_raw() as *mut *mut Scene) = imp_scene_ptr };
+        imp_elements.at(i).set_scene(imp_scene);
     }
 
-    ec.set_scene_imp(imp);
-    // SAFETY: `result` has just been moved into the retained imp. This write
-    // only restores the moved-from context header's allocator back-pointer to
-    // its still-live sibling allocator; the moved-from buffer is not operated
-    // on or freed afterwards.
-    unsafe { ec.result_view().set_ator(ec.ator_result_mut_ptr()) };
+    ec.set_scene_imp(imp_view.get());
 
     Ok(())
 }
-
 // ufbx.c:26534-26571 `ufbxi_evaluate_scene`
 #[cfg(feature = "scene-eval")]
 #[inline(never)]
@@ -4280,39 +3357,29 @@ pub(crate) unsafe fn evaluate_scene(
         unsafe { ptr::copy_nonoverlapping(user_opts, ec.opts_mut_ptr(), 1) };
     } else {
         // C: `memset(&ec->opts, 0, sizeof(ec->opts));`
-        // SAFETY: `ec.opts_mut_ptr()` addresses `ec`'s own `opts` field, so the
-        // whole `RawEvaluateOpts` span it covers is writable.
-        unsafe {
-            ptr::write_bytes(
-                ec.opts_mut_ptr() as *mut u8,
-                0,
-                size_of::<RawEvaluateOpts>(),
-            )
-        };
+        ec.opts_view().write_value(crate::native::zeroed::zeroed());
     }
 
-    // SAFETY: `scene` is the caller's live scene payload behind a `SceneImp`
-    // handed out by this library (this `unsafe fn`'s contract), live for the
-    // whole evaluation.
-    ec.set_src_imp(unsafe { ImpHandle::<SceneImp>::from_payload(scene) }.as_ptr());
     // C: `ec->src_scene = *scene;` (struct assignment)
-    // SAFETY: `scene` is the caller's live `ufbx_scene` (this `unsafe fn`'s
-    // contract) and `ec.src_scene_mut_ptr()` is `ec`'s own `src_scene` field, a
-    // distinct non-overlapping allocation.
-    unsafe { ptr::copy_nonoverlapping(scene as *const Scene, ec.src_scene_mut_ptr(), 1) };
+    // SAFETY: `scene` is the caller's live scene, the payload of a `SceneImp` handed out by
+    // this library (fn contract), and not `ec`'s own copy of it.
+    unsafe {
+        ec.set_src_imp(ImpHandle::<SceneImp>::from_payload(scene).as_ptr());
+        ptr::copy_nonoverlapping(scene as *const Scene, ec.src_scene_mut_ptr(), 1);
+    }
     ec.set_anim(if !anim.is_null() {
         anim as *mut Anim
     } else {
-        // SAFETY: `scene` is the caller's live scene; its `anim` slot is read
-        // as bare pointer bits (`ref_ptr`), NOT as a `Ref`, because the
-        // unchecked default-anim push at load (`ufbxi_push_zero`, no
-        // `ufbxi_check`) can leave it NULL — C copies the NULL along here.
-        unsafe { ref_ptr(&raw const (*scene).anim) }
+        // The default anim can be NULL: its push is not checked at load. C copies the
+        // NULL along here.
+        ec.src_scene_view()
+            .anim_opt()
+            .map_or(ptr::null_mut(), |anim| anim.ptr())
     });
     ec.set_time(time);
 
-    // SAFETY: `ec`'s allocators report into `ec`'s own error slot, which lives
-    // in the same context and so outlives every use of them.
+    // SAFETY: the allocators report into the error slot of the same context, and its empty
+    // buffers use them; each allocator lives until its buffer is transferred or freed.
     unsafe {
         init_ator(
             ec.error_mut_ptr(),
@@ -4326,12 +3393,7 @@ pub(crate) unsafe fn evaluate_scene(
             Some(ec.opts_view().result_allocator_view()),
             c"result",
         );
-    }
 
-    // SAFETY: the empty evaluation buffers are context fields wired to their
-    // initialized sibling allocators. Each allocator remains live until its
-    // buffer is transferred or freed on the matching success/failure path.
-    unsafe {
         ec.result_view().set_ator(ec.ator_result_mut_ptr());
         ec.tmp_view().set_ator(ec.ator_tmp_mut_ptr());
     }
@@ -4339,19 +3401,15 @@ pub(crate) unsafe fn evaluate_scene(
     ec.result_view().set_unordered(true);
     ec.tmp_view().set_unordered(true);
 
-    // SAFETY: `evaluate_imp` takes the same `&EvalContext` this fn was handed,
-    // now fully initialized by the setup above.
-    if unsafe { evaluate_imp(ec) }.is_ok() {
+    if evaluate_imp(ec).is_ok() {
         buf_free(ec.tmp_view());
-        // SAFETY: `ec`'s temp allocator is its own field, live for the borrow,
-        // and this is the last use of it.
-        unsafe { free_ator(ec.ator_tmp_view()) };
-        // SAFETY: `evaluate_imp` succeeded, and its last act is storing the
-        // retained `ufbxi_scene_imp` into `ec`, so `scene_imp()` is the live
-        // result-buffer header whose own `scene` field is projected here.
-        // (The success-path `clear_error` of the caller's slot lives in the
-        // boundary shim — PORTING.md "Trailing `ufbx_error *error`".)
-        Ok(unsafe { &raw mut (*ec.scene_imp()).scene })
+        // SAFETY: this is the last use of the temp allocator, and `evaluate_imp` ended by
+        // storing the live retained imp, whose `scene` is projected here. (The success-path
+        // `clear_error` of the caller's slot lives in the boundary shim.)
+        unsafe {
+            free_ator(ec.ator_tmp_view());
+            Ok(&raw mut (*ec.scene_imp()).scene)
+        }
     } else {
         // C copies the fixed error into the caller's slot; the `Result` shape
         // carries it by value instead (the shim owns the slot writes).
@@ -4376,11 +3434,11 @@ pub(crate) unsafe fn evaluate_scene(
 
 // ufbx.c:26575-26584 `ufbxi_create_anim_context`
 #[repr(C)]
-pub(crate) struct InnerCreateAnimContext {
+pub(crate) struct InnerCreateAnimContext<'a> {
     pub error: Error,
     pub ator_result: Allocator,
     pub result: Buf,
-    pub scene: *const Scene,
+    pub scene: Option<&'a View<Scene, Const>>,
     pub opts: RawAnimOpts,
 
     pub anim: Anim,
@@ -4393,8 +3451,8 @@ pub(crate) struct InnerCreateAnimContext {
 // mutability every `&CreateAnimContext` site needs. Field is `pub(crate)` — the
 // sole construction site lives in `native::api`.
 #[repr(transparent)]
-pub(crate) struct CreateAnimContext(
-    pub(crate) core::cell::UnsafeCell<core::mem::MaybeUninit<InnerCreateAnimContext>>,
+pub(crate) struct CreateAnimContext<'a>(
+    pub(crate) core::cell::UnsafeCell<core::mem::MaybeUninit<InnerCreateAnimContext<'a>>>,
 );
 
 // Typed interior-mutable view over `CreateAnimContext.opts`. Non-Copy
@@ -4427,10 +3485,10 @@ impl AnimOptsView {
     }
 
     #[inline(always)]
-    pub(crate) fn prop_overrides_ptr(
+    pub(crate) fn prop_overrides_view(
         &self,
-    ) -> *const crate::prelude::RawList<crate::generated::RawPropOverrideDesc> {
-        view_raw_const!(self, prop_overrides)
+    ) -> &crate::prelude::RawListView<crate::generated::RawPropOverrideDesc> {
+        view_project_mut!(self, prop_overrides)
     }
 }
 
@@ -4444,9 +3502,9 @@ impl<M: crate::native::view::Mode> View<RawAnimOpts, M> {
     }
 }
 
-impl CreateAnimContext {
+impl<'a> CreateAnimContext<'a> {
     #[inline(always)]
-    pub(crate) fn get(&self) -> *mut InnerCreateAnimContext {
+    pub(crate) fn get(&self) -> *mut InnerCreateAnimContext<'a> {
         self.0.get().cast()
     }
 
@@ -4530,15 +3588,15 @@ impl CreateAnimContext {
         view_write!(self, imp, imp)
     }
 
-    // `scene` — scalar value accessor.
+    // `scene` — set before `ufbxi_create_anim_imp` runs.
     #[inline(always)]
-    pub(crate) fn scene(&self) -> *const Scene {
-        view_read!(self, scene)
+    pub(crate) fn scene_view(&self) -> &'a View<Scene, Const> {
+        view_read!(self, scene).unwrap()
     }
 
     #[inline(always)]
-    pub(crate) fn set_scene(&self, scene: *const Scene) {
-        view_write!(self, scene, scene)
+    pub(crate) fn set_scene(&self, scene: &'a View<Scene, Const>) {
+        view_write!(self, scene, Some(scene))
     }
 }
 
@@ -4553,16 +3611,16 @@ impl<M: Mode> View<RawPropOverrideDesc, M> {
         view_read_shared!(self, element_id)
     }
     #[inline(always)]
-    pub(crate) fn prop_name_ptr(&self) -> *const crate::prelude::RawString {
-        view_raw_shared!(self, prop_name)
+    pub(crate) fn prop_name_view(&self) -> &View<crate::prelude::RawString, M> {
+        view_project!(self, prop_name)
     }
     #[inline(always)]
     pub(crate) fn value(&self) -> Vec4 {
         view_read_shared!(self, value)
     }
     #[inline(always)]
-    pub(crate) fn value_str_ptr(&self) -> *const crate::prelude::RawString {
-        view_raw_shared!(self, value_str)
+    pub(crate) fn value_str_view(&self) -> &View<crate::prelude::RawString, M> {
+        view_project!(self, value_str)
     }
     #[inline(always)]
     pub(crate) fn value_int(&self) -> i64 {
@@ -4584,55 +3642,38 @@ pub(crate) unsafe fn check_string(
     dst: &StringView,
     src: &View<crate::prelude::RawString, Const>,
 ) -> Result<(), Fail> {
-    let length: usize = if src.length() != usize::MAX {
-        src.length()
-    } else {
-        // SAFETY: `strlen` requires the NUL-terminated buffer the `SIZE_MAX`
-        // sentinel promises — this `unsafe fn`'s contract.
-        unsafe { strlen(src.data()) }
+    // SAFETY: with a length, `data` is readable for it; without, it is NUL-terminated
+    // (fn contract).
+    let bytes: &[u8] = unsafe {
+        let length: usize = if src.length() != usize::MAX {
+            src.length()
+        } else {
+            strlen(src.data())
+        };
+        crate::prelude::slice_from_ptr(src.data(), length)
     };
+    let length: usize = bytes.len();
     let data: *const u8 = if length != 0 {
         src.data()
     } else {
         EMPTY_CHAR.as_ptr()
     };
     if length > 0 {
-        // SAFETY: `data` is the source string's own data pointer and `length` is
-        // that string's length (or its `strlen`), so the whole span is readable
-        // under either shape of this `unsafe fn`'s contract.
-        let data_bytes = unsafe { crate::prelude::slice_from_ptr(data, length) };
-        let valid_length: usize = utf8_valid_length(data_bytes);
+        let valid_length: usize = utf8_valid_length(bytes);
         ufbxi_check_err_msg!(error, valid_length == length, "Invalid UTF-8");
     }
-
-    // C: `dst->data = data; dst->length = length;` — publish the validated
-    // descriptor as one complete value.
-    // SAFETY: `data` is `length` readable bytes (fn contract; the shared NUL
-    // byte when empty), validated as UTF-8 above. The caller keeps the source
-    // alive for as long as `dst` is read.
+    // SAFETY: the validated caller string, or the static empty one.
     dst.set(unsafe { String::new_c(data, length) });
     Ok(())
 }
-
 // ufbx.c:26600-26614 `ufbxi_push_anim_string`
 #[inline(never)]
 pub(crate) fn push_anim_string(ac: &CreateAnimContext, str_: &StringView) -> Result<(), Fail> {
     let length: usize = str_.length();
     if length > 0 {
-        let copy: *mut u8 = ac.result_view().push::<u8>(length + 1);
-        ufbxi_check_err!(ac.error_view(), !copy.is_null(), "copy");
-        // C: `memcpy(copy, str->data, length);`
-        // SAFETY: `str_.data()` covers `length` readable bytes (the view's leaf
-        // discipline) and `copy` is the freshly pushed `length + 1` byte run, a
-        // distinct non-overlapping result-buffer allocation.
-        unsafe { ptr::copy_nonoverlapping(str_.data(), copy, length) };
-        // C: `copy[str->length] = '\0';`
-        // SAFETY: `str_.length()` is `length`, the last slot of the
-        // `length + 1` byte run just pushed.
-        unsafe { *copy.add(str_.length()) = b'\0' };
-        // SAFETY: `copy` is the fresh result-buffer run holding `length` bytes
-        // plus the NUL written above.
-        str_.set(unsafe { String::new_c(copy, length) });
+        let copy = ac.result_view().push_copy_string(str_);
+        ufbxi_check_err!(ac.error_view(), copy.is_some(), "copy");
+        str_.set(copy.unwrap());
     } else {
         ufbx_assert!(str_.data() == EMPTY_CHAR.as_ptr());
     }
@@ -4675,15 +3716,12 @@ pub(crate) fn transform_override_less(
 
 // ufbx.c:26640-26756 `ufbxi_create_anim_imp`
 #[inline(never)]
-pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<AnimImp>, Fail> {
-    let scene: *const Scene = ac.scene();
+pub(crate) unsafe fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<AnimImp>, Fail> {
+    let scene: &View<Scene, Const> = ac.scene_view();
     let anim: &View<Anim> = ac.anim_view();
 
-    // Initializing ac's own result allocator from ac's own error slot and ac's
-    // own opts allocator descriptor, named by a `'static` NUL-terminated
-    // literal.
-    // SAFETY: `ac`'s allocator reports into `ac`'s own error slot, which lives
-    // in the same context and so outlives every use of it.
+    // SAFETY: the allocator reports into the error slot of the same context, and the result
+    // buffer is its sibling field: both move together into the finished imp.
     unsafe {
         init_ator(
             ac.error_mut_ptr(),
@@ -4691,73 +3729,50 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
             Some(ac.opts_view().result_allocator_view()),
             c"result",
         );
+        ac.result_view().set_unordered(true);
+        ac.result_view().set_ator(ac.ator_result_mut_ptr());
     }
-    ac.result_view().set_unordered(true);
-    // SAFETY: this empty result buffer and its initialized allocator are
-    // sibling fields of the stable create-anim context; chunks and allocator
-    // state are transferred together into the finished imp.
-    unsafe { ac.result_view().set_ator(ac.ator_result_mut_ptr()) };
+
+    let opts = ac.opts_view();
+    // SAFETY: each option list is `count` caller values, live for this call (fn contract).
+    let (layer_ids, override_layer_weights, prop_overrides, transform_overrides) = unsafe {
+        (
+            opts.layer_ids_view().caller_run(),
+            opts.override_layer_weights_view().caller_run(),
+            opts.prop_overrides_view().caller_run(),
+            opts.transform_overrides_view().caller_run(),
+        )
+    };
 
     anim.set_ignore_connections(ac.opts_view().ignore_connections());
     anim.set_custom(true);
 
-    let num_layers: usize = ac.opts_view().layer_ids_view().count();
-    // SAFETY: the data is a fresh zeroed `num_layers`-slot push on ac's own
-    // result buffer (handed to the finished anim); a null push is rejected by
-    // the check below. The slots start null, and the layer loop below either
-    // fills every slot `0..num_layers` with a live scene `anim_layers` entry
-    // or fails the creation, so the list is never read with a null slot.
-    unsafe {
-        anim.layers_view().set_count(num_layers);
-        anim.layers_view().set_data(
-            ac.result_view().push_zero::<*mut AnimLayer>(num_layers) as *const Ref<AnimLayer>
-        );
-    }
-    ufbxi_check_err!(
-        ac.error_view(),
-        !anim.layers_view().data().is_null(),
-        "anim->layers.data"
-    );
+    let num_layers: usize = layer_ids.len();
+    // C zeroes the slots and publishes them here; `Ref`s are written first and then published.
+    let layers = ac.result_view().push_run::<Ref<AnimLayer>>(num_layers);
+    ufbxi_check_err!(ac.error_view(), layers.is_some(), "anim->layers.data");
+    let layers = layers.unwrap();
 
-    if ac.opts_view().override_layer_weights_view().count() > 0 {
+    if override_layer_weights.len() > 0 {
         ufbxi_check_err_msg!(
             ac.error_view(),
-            ac.opts_view().override_layer_weights_view().count() == num_layers,
+            override_layer_weights.len() == num_layers,
             "override_layer_weights[] count must match layer_ids[] count",
             "ac->opts.override_layer_weights.count == num_layers"
         );
-        // SAFETY: `override_layer_weights` was just checked to hold exactly
-        // `num_layers` entries, so the copy reads that whole caller run into a
-        // fresh push on ac's own result buf. After the non-null check, that run
-        // remains live with the finished animation.
-        let override_layer_weights = unsafe {
-            let data = ac.result_view().push_copy_raw::<Real>(
-                num_layers,
-                ac.opts_view().override_layer_weights_view().data(),
-            );
-            ufbxi_check_err!(
-                ac.error_view(),
-                !data.is_null(),
-                "anim->override_layer_weights.data"
-            );
-            List::from_raw_parts(data, num_layers)
-        };
-        anim.override_layer_weights_view()
-            .set(override_layer_weights);
+        let data = ac.result_view().push_copy_run(override_layer_weights);
+        ufbxi_check_err!(
+            ac.error_view(),
+            data.is_some(),
+            "anim->override_layer_weights.data"
+        );
+        anim.override_layer_weights_view().set_run(data.unwrap());
     }
 
-    // C: `scene->anim_layers` — the scene is the caller's finished, immutable
-    // scene, so the list field is read through a frozen view.
-    // SAFETY: `scene` points at the live scene this anim is created for (ac
-    // construction invariant); the projection covers only the `anim_layers`
-    // field, which nothing writes for the duration of this call.
-    let scene_anim_layers: &View<crate::prelude::RefList<AnimLayer>, Const> = unsafe {
-        View::<crate::prelude::RefList<AnimLayer>, Const>::from_ptr(&raw const (*scene).anim_layers)
-    };
+    let scene_anim_layers = scene.anim_layers_view();
 
     for i in 0..num_layers {
-        // SAFETY: `i < num_layers`, the length of the user's `layer_ids` run.
-        let index: u32 = unsafe { *ac.opts_view().layer_ids_view().data().add(i) };
+        let index: u32 = layer_ids.copy_at(i);
         ufbxi_check_err_msg!(
             ac.error_view(),
             (index as usize) < scene_anim_layers.count(),
@@ -4765,41 +3780,19 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
             "index < scene->anim_layers.count"
         );
         // C: `anim->layers.data[i] = ac->scene->anim_layers.data[index];`
-        anim.layers_view()
-            .set_ref_at(i, scene_anim_layers.ref_at(index as usize));
+        layers.write_at(i, scene_anim_layers.ref_at(index as usize));
     }
+    anim.layers_view().set_run(layers);
 
-    // C: `ufbx_const_prop_override_desc_list prop_overrides = ac->opts.prop_overrides;`
-    // SAFETY: reading the opts' own list header (pointer + count) by value.
-    let prop_overrides: crate::prelude::RawList<RawPropOverrideDesc> =
-        unsafe { ptr::read(ac.opts_view().prop_overrides_ptr()) };
-    if prop_overrides.count > 0 {
-        // SAFETY: the data is a fresh zeroed `prop_overrides.count`-element push
-        // on ac's own result buffer (handed to the finished anim), matching the
-        // count; a null push is rejected by the check below. The zeroed
-        // elements are valid `ufbx_prop_override`s and the loop below fills
-        // each one.
-        unsafe {
-            anim.prop_overrides_view().set_count(prop_overrides.count);
-            anim.prop_overrides_view().set_data(
-                ac.result_view()
-                    .push_zero::<PropOverride>(prop_overrides.count),
-            );
-        }
-        ufbxi_check_err!(
-            ac.error_view(),
-            !anim.prop_overrides_view().data().is_null(),
-            "anim->prop_overrides.data"
-        );
+    if prop_overrides.len() > 0 {
+        let data = ac
+            .result_view()
+            .push_zero_run::<PropOverride>(prop_overrides.len());
+        ufbxi_check_err!(ac.error_view(), data.is_some(), "anim->prop_overrides.data");
+        anim.prop_overrides_view().set_run(data.unwrap());
 
-        for i in 0..prop_overrides.count {
-            // C: `const ufbx_prop_override_desc *src = &prop_overrides.data[i];`
-            // SAFETY: `i < prop_overrides.count` indexes the caller's own
-            // override run from its list base; the frozen view covers that one
-            // descriptor, which nothing writes during this call.
-            let src: &View<RawPropOverrideDesc, Const> =
-                unsafe { View::<RawPropOverrideDesc, Const>::from_ptr(prop_overrides.data.add(i)) };
-            // C: `ufbx_prop_override *dst = &anim->prop_overrides.data[i];`
+        for i in 0..prop_overrides.len() {
+            let src: &View<RawPropOverrideDesc, Const> = prop_overrides.at(i);
             let dst: &View<PropOverride> = anim.prop_overrides_view().at(i);
 
             dst.set_element_id(src.element_id());
@@ -4830,16 +3823,8 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
             // `*const RawAnimOpts` contract passes through to the API caller,
             // exactly as the C does.
             unsafe {
-                check_string(
-                    ac.error_view(),
-                    dst.prop_name_view(),
-                    View::<crate::prelude::RawString, Const>::from_ptr(src.prop_name_ptr()),
-                )?;
-                check_string(
-                    ac.error_view(),
-                    dst.value_str_view(),
-                    View::<crate::prelude::RawString, Const>::from_ptr(src.value_str_ptr()),
-                )?;
+                check_string(ac.error_view(), dst.prop_name_view(), src.prop_name_view())?;
+                check_string(ac.error_view(), dst.value_str_view(), src.value_str_view())?;
             }
 
             dst.set_internal_key(get_name_key(dst.prop_name_view().bytes()));
@@ -4851,54 +3836,39 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
         );
 
         // C: `const ufbx_string *global_str = ufbxi_strings, *global_end = global_str + ufbxi_arraycount(ufbxi_strings);`
-        // The C cursor pair becomes an index pair over the table viewed as
-        // frozen strings.
-        // SAFETY: `STRINGS` is a `'static` table of valid `ufbx_string`s that
-        // nothing ever writes, so its whole run reinterprets in place as
-        // frozen string views.
-        let globals: &[View<String, Const>] = unsafe {
-            crate::prelude::slice_from_ptr(
-                STRINGS.0.as_ptr() as *const View<String, Const>,
-                STRINGS.0.len(),
-            )
-        };
+        let globals: Run<'_, String, Const> = Run::from_slice(&STRINGS.0);
         let mut global_str: usize = 0;
         let global_end: usize = globals.len();
         // C: `ufbx_string prev_name = { ufbxi_empty_char };`
         let mut prev_name: String = String::empty();
-        // C: `ufbxi_for_list(ufbx_prop_override, over, anim->prop_overrides)`
-        // SAFETY: the list run is the contiguous `push_zero` allocation checked
-        // above — fully initialized by the copy loop — live and unmoved on ac's
-        // own result buf, and write-capable as a result-buf allocation.
-        let overs = unsafe {
-            SliceViewIter::<PropOverride>::from_raw_parts(
-                anim.prop_overrides_view().data() as *mut PropOverride,
-                anim.prop_overrides_view().count(),
-            )
-        };
-        for over in overs {
+        for over in Run::from_list(anim.prop_overrides_view()).iter() {
             if over.value_str_view().length() > 0 {
                 // C: `ufbxi_check_err(&ac->error, ufbxi_push_anim_string(ac, &over->value_str));`
                 push_anim_string(ac, over.value_str_view())?;
             }
 
-            // SAFETY: `prev_name` is the empty-string literal or a `prop_name`
-            // interned earlier in this walk — live and unwritten here.
-            if str_equal(over.prop_name_view().bytes(), unsafe {
-                prev_name.as_bytes()
-            }) {
+            if str_equal(
+                over.prop_name_view().bytes(),
+                View::<String, Const>::from_ref(&prev_name).bytes(),
+            ) {
                 over.set_prop_name(prev_name);
                 continue;
             }
 
             while global_str != global_end
-                && str_less(globals[global_str].bytes(), over.prop_name_view().bytes())
+                && str_less(
+                    globals.at(global_str).bytes(),
+                    over.prop_name_view().bytes(),
+                )
             {
                 global_str += 1;
             }
 
             if global_str != global_end
-                && str_equal(globals[global_str].bytes(), over.prop_name_view().bytes())
+                && str_equal(
+                    globals.at(global_str).bytes(),
+                    over.prop_name_view().bytes(),
+                )
             {
                 over.set_prop_name(STRINGS.0[global_str]);
             } else {
@@ -4913,7 +3883,7 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
             prop_override_less,
         );
 
-        for i in 1..prop_overrides.count {
+        for i in 1..prop_overrides.len() {
             // C: `const ufbx_prop_override *prev/next = &anim->prop_overrides.data[i - 1 / i];`
             let prev: &View<PropOverride> = anim.prop_overrides_view().at(i - 1);
             let next: &View<PropOverride> = anim.prop_overrides_view().at(i);
@@ -4931,25 +3901,14 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
         }
     }
 
-    if ac.opts_view().transform_overrides_view().count() > 0 {
-        let count = ac.opts_view().transform_overrides_view().count();
-        // SAFETY: the copy reads exactly the caller's own transform-override
-        // run into a fresh push of the same length on ac's own result buf.
-        // After the non-null check, that run remains live with the finished
-        // animation.
-        let transform_overrides = unsafe {
-            let data = ac.result_view().push_copy_raw::<TransformOverride>(
-                count,
-                ac.opts_view().transform_overrides_view().data(),
-            );
-            ufbxi_check_err!(
-                ac.error_view(),
-                !data.is_null(),
-                "anim->transform_overrides.data"
-            );
-            List::from_raw_parts(data, count)
-        };
-        anim.transform_overrides_view().set(transform_overrides);
+    if transform_overrides.len() > 0 {
+        let data = ac.result_view().push_copy_run(transform_overrides);
+        ufbxi_check_err!(
+            ac.error_view(),
+            data.is_some(),
+            "anim->transform_overrides.data"
+        );
+        anim.transform_overrides_view().set_run(data.unwrap());
         unstable_sort_run(
             Run::from_list(anim.transform_overrides_view()),
             transform_override_less,
@@ -4971,7 +3930,7 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
     let finished_imp = unsafe {
         finish_imp(
             ac.imp(),
-            ImpHandle::<SceneImp>::from_payload(scene as *mut Scene).refcount_ptr(),
+            ImpHandle::<SceneImp>::from_payload(scene.as_ptr() as *mut Scene).refcount_ptr(),
             ac.anim_mut_ptr(),
             ac.ator_result(),
             ac.take_result(),
@@ -5033,58 +3992,10 @@ pub(crate) struct BakeTime {
 }
 
 // ufbx.c:26773 `UFBX_LIST_TYPE(ufbxi_bake_time_list, ufbxi_bake_time)`
-// An internal list over an internal element type, so it is hand-ported here
-// rather than taken from `prelude`; `data` stays `*mut` because
-// `ufbxi_finalize_bake_times` hands back an array its callers keep mutating.
+// The context's `layer_weight_times` is one; the lists `ufbxi_finalize_bake_times` hands
+// back are arrays its callers keep mutating, so those are `Run`s.
 #[cfg(feature = "baking")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct BakeTimeList {
-    pub data: *mut BakeTime,
-    pub count: usize,
-}
-
-#[cfg(feature = "baking")]
-crate::native::zeroed::zeroable_struct! {
-    BakeTimeList { data, count }
-}
-
-#[cfg(feature = "baking")]
-impl BakeTimeList {
-    /// Construct a complete mutable bake-time list descriptor.
-    ///
-    /// # Safety
-    /// When `count > 0`, `data` must address `count` contiguous, aligned, fully
-    /// initialized `BakeTime` values that remain live and unmoved for every use
-    /// of the returned descriptor. Null is permitted only when `count == 0`.
-    #[inline(always)]
-    pub(crate) const unsafe fn from_raw_parts(data: *mut BakeTime, count: usize) -> BakeTimeList {
-        debug_assert!(count == 0 || !data.is_null());
-        BakeTimeList { data, count }
-    }
-}
-
-// Typed interior-mutable VIEW over a `BakeTimeList` field, reinterpreted in place
-// (getters + complete-descriptor publication).
-#[cfg(feature = "baking")]
-pub(crate) type BakeTimeListView = crate::native::view::View<BakeTimeList>;
-
-#[cfg(feature = "baking")]
-#[cfg(feature = "baking")]
-impl BakeTimeListView {
-    #[inline(always)]
-    pub(crate) fn count(&self) -> usize {
-        view_read!(self, count)
-    }
-    #[inline(always)]
-    pub(crate) fn data(&self) -> *mut BakeTime {
-        view_read!(self, data)
-    }
-    #[inline(always)]
-    pub(crate) fn set(&self, value: BakeTimeList) {
-        self.write_value(value)
-    }
-}
+pub(crate) type BakeTimeList = List<BakeTime>;
 
 // Typed interior-mutable VIEW over one `BakeTime` element of such a run
 // (leaf getters + setters over the two Copy fields).
@@ -5130,7 +4041,7 @@ impl BakeTimeView {
 // ufbx.c:26775-26811 `ufbxi_bake_context`
 #[cfg(feature = "baking")]
 #[repr(C)]
-pub(crate) struct InnerBakeContext {
+pub(crate) struct InnerBakeContext<'a> {
     pub error: Error,
     pub ator_tmp: Allocator,
     pub ator_result: Allocator,
@@ -5147,15 +4058,17 @@ pub(crate) struct InnerBakeContext {
 
     pub layer_weight_times: BakeTimeList,
 
-    pub baked_nodes: *mut *mut BakedNode,
-    pub nodes_to_bake: *mut bool,
+    // C: `ufbx_baked_node **baked_nodes; bool *nodes_to_bake;`, each `scene->nodes.count`
+    // long, or NULL without node transforms.
+    pub baked_nodes: List<Option<Ref<BakedNode>>>,
+    pub nodes_to_bake: List<bool>,
 
     // C: `char *tmp_arr;` — the `ufbxi_macro_stable_sort` scratch.
     pub tmp_arr: *mut u8,
     pub tmp_arr_size: usize,
 
-    pub scene: *const Scene,
-    pub anim: *const Anim,
+    pub scene: Option<&'a View<Scene, Const>>,
+    pub anim: Option<&'a View<Anim, Const>>,
     pub opts: RawBakeOpts,
 
     pub ktime_offset: f64,
@@ -5312,8 +4225,8 @@ impl<M: crate::native::view::Mode> View<RawBakeOpts, M> {
 // lives in `native::api`.
 #[repr(transparent)]
 #[cfg(feature = "baking")]
-pub(crate) struct BakeContext(
-    pub(crate) core::cell::UnsafeCell<core::mem::MaybeUninit<InnerBakeContext>>,
+pub(crate) struct BakeContext<'a>(
+    pub(crate) core::cell::UnsafeCell<core::mem::MaybeUninit<InnerBakeContext<'a>>>,
 );
 
 // Typed interior-mutable VIEW over `BakedAnimMetadata` (non-Copy substruct).
@@ -5383,15 +4296,10 @@ impl BakedAnimView {
 }
 
 #[cfg(feature = "baking")]
-impl BakeContext {
+impl<'a> BakeContext<'a> {
     #[inline(always)]
-    pub(crate) fn get(&self) -> *mut InnerBakeContext {
+    pub(crate) fn get(&self) -> *mut InnerBakeContext<'a> {
         self.0.get().cast()
-    }
-
-    #[inline(always)]
-    pub(crate) fn bake_mut_ptr(&self) -> *mut BakedAnim {
-        view_raw_mut!(self, bake)
     }
 
     #[inline(always)]
@@ -5407,9 +4315,9 @@ impl BakeContext {
         view_read!(self, ator_result)
     }
 
-    // `layer_weight_times` (BakeTimeList) — typed VIEW handle (reinterpret-in-place).
+    // `layer_weight_times` — typed VIEW handle (reinterpret-in-place).
     #[inline(always)]
-    pub(crate) fn layer_weight_times_view(&self) -> &BakeTimeListView {
+    pub(crate) fn layer_weight_times_view(&self) -> &crate::prelude::ListView<BakeTime> {
         view_project_mut!(self, layer_weight_times)
     }
 
@@ -5560,26 +4468,26 @@ impl BakeContext {
         view_project_mut!(self, ator_result)
     }
 
-    // `scene` — scalar value accessor.
+    // `scene` — set before the first pass runs.
     #[inline(always)]
-    pub(crate) fn scene(&self) -> *const Scene {
-        view_read!(self, scene)
+    pub(crate) fn scene_view(&self) -> &'a View<Scene, Const> {
+        view_read!(self, scene).unwrap()
     }
 
     #[inline(always)]
-    pub(crate) fn set_scene(&self, scene: *const Scene) {
-        view_write!(self, scene, scene)
+    pub(crate) fn set_scene(&self, scene: &'a View<Scene, Const>) {
+        view_write!(self, scene, Some(scene))
     }
 
-    // `anim` — scalar value accessor.
+    // `anim` — set before the first pass runs.
     #[inline(always)]
-    pub(crate) fn anim(&self) -> *const Anim {
-        view_read!(self, anim)
+    pub(crate) fn anim_view(&self) -> &'a View<Anim, Const> {
+        view_read!(self, anim).unwrap()
     }
 
     #[inline(always)]
-    pub(crate) fn set_anim(&self, anim: *const Anim) {
-        view_write!(self, anim, anim)
+    pub(crate) fn set_anim(&self, anim: &'a View<Anim, Const>) {
+        view_write!(self, anim, Some(anim))
     }
 
     // `imp` — scalar value accessor.
@@ -5660,26 +4568,14 @@ impl BakeContext {
         view_read!(self, tmp_arr)
     }
 
-    // `nodes_to_bake` — scalar value accessor.
     #[inline(always)]
-    pub(crate) fn nodes_to_bake(&self) -> *mut bool {
-        view_read!(self, nodes_to_bake)
+    pub(crate) fn nodes_to_bake_view(&self) -> &crate::prelude::ListView<bool> {
+        view_project_mut!(self, nodes_to_bake)
     }
 
     #[inline(always)]
-    pub(crate) fn set_nodes_to_bake(&self, nodes_to_bake: *mut bool) {
-        view_write!(self, nodes_to_bake, nodes_to_bake)
-    }
-
-    // `baked_nodes` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn baked_nodes(&self) -> *mut *mut BakedNode {
-        view_read!(self, baked_nodes)
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_baked_nodes(&self, baked_nodes: *mut *mut BakedNode) {
-        view_write!(self, baked_nodes, baked_nodes)
+    pub(crate) fn baked_nodes_view(&self) -> &crate::prelude::ListView<Option<Ref<BakedNode>>> {
+        view_project_mut!(self, baked_nodes)
     }
 }
 
@@ -5687,45 +4583,37 @@ impl BakeContext {
 #[cfg(feature = "baking")]
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(crate) struct BakeProp {
+pub(crate) struct BakeProp<'a> {
     pub sort_id: u32,
     pub element_id: u32,
-    pub prop_name: *const u8,
-    pub anim_value: *mut AnimValue,
+    // C: `const char *prop_name;` — the anim prop's string, to have its length too.
+    pub prop_name: &'a View<String, Const>,
+    pub anim_value: Ref<AnimValue>,
 }
 
-// Rust-port infra (not a ufbx.c type): reinterpret-in-place VIEW over a
-// `BakeProp`. The C `ufbxi_for(ufbxi_bake_prop, prop, props, count)` loops walk a
-// contiguous `push_pop`-materialized `BakeProp` run; `Run<BakeProp>` carries
-// that pair through the baking pipeline and yields `&View<BakeProp>`, replacing
-// raw `prop.add(1)` navigation with safe indexing, sub-runs, and iteration
-// after one root construction vouch.
-// Mode-generic (`M: Mode`): the baking pipeline holds `Mut` runs, while
-// `ufbxi_bake_prop_less` compares two elements through frozen `Const` views
-// minted from the sort's `*const` operands — these accessors only read.
+// Rust-port infra (not a ufbx.c type): mode-generic because the pipeline holds `Mut`
+// runs while `ufbxi_bake_prop_less` compares `Const` elements; these only read.
 #[cfg(feature = "baking")]
-#[cfg(feature = "baking")]
-impl<M: Mode> View<BakeProp, M> {
+impl<'a, M: Mode> View<BakeProp<'a>, M> {
     #[inline(always)]
     pub(crate) fn sort_id(&self) -> u32 {
         view_read_shared!(self, sort_id)
     }
 
     #[inline(always)]
-    pub(crate) fn prop_name(&self) -> *const u8 {
+    pub(crate) fn prop_name_view(&self) -> &'a View<String, Const> {
         view_read_shared!(self, prop_name)
     }
 
+    /// C's `const char *`, for the identity compares of interned names.
     #[inline(always)]
-    pub(crate) fn anim_value(&self) -> *mut AnimValue {
-        view_read_shared!(self, anim_value)
+    pub(crate) fn prop_name(&self) -> *const u8 {
+        self.prop_name_view().data()
     }
+
     #[inline(always)]
     pub(crate) fn anim_value_view(&self) -> &View<AnimValue, Const> {
-        // SAFETY: `ufbxi_bake_anim` fills every record with the non-null
-        // `anim_value` of an anim prop of the baked scene, which stays live and
-        // frozen while baking.
-        unsafe { View::<AnimValue, Const>::from_ptr(self.anim_value()) }
+        view_read_shared!(self, anim_value).view()
     }
 
     #[inline(always)]
@@ -5745,8 +4633,7 @@ pub(crate) fn bake_prop_less(a: &View<BakeProp, Const>, b: &View<BakeProp, Const
     }
     // C compares the two `prop_name` pointers themselves before `strcmp`.
     if a.prop_name() != b.prop_name() {
-        // SAFETY: both names are interned NUL-terminated strings.
-        return unsafe { strcmp(a.prop_name(), b.prop_name()) } < 0;
+        return c_strcmp(a.prop_name_view().bytes(), b.prop_name_view().bytes()) < 0;
     }
     false
 }
@@ -5789,18 +4676,13 @@ pub(crate) fn cmp_bake_time(a: BakeTime, b: BakeTime) -> i32 {
 #[inline(always)]
 #[must_use]
 pub(crate) fn bake_push_time(bc: &BakeContext, time: f64, flags: u32) -> bool {
-    let p_key: *mut BakeTime = bc.tmp_times_view().push_fast::<BakeTime>(1);
-    if p_key.is_null() {
+    let Some(p_key) = bc.tmp_times_view().push_fast_one::<BakeTime>() else {
         return false;
-    }
-    // SAFETY: `p_key` is non-null (checked) and points to freshly-pushed storage.
-    unsafe {
-        (*p_key).time = time;
-        (*p_key).flags = flags;
-    }
+    };
+    p_key.set_time(time);
+    p_key.set_flags(flags);
     true
 }
-
 // ufbx.c:26853-26901 `ufbxi_bake_times`
 #[cfg(feature = "baking")]
 #[inline(never)]
@@ -5893,64 +4775,52 @@ pub(crate) fn bake_times(
     Ok(())
 }
 
-// The `ufbxi_transform_props` / `ufbxi_complex_*` tables below hold raw
-// pointers into the interned-string statics; the wrapper struct provides the
-// `Sync` the raw pointers lack (same treatment as `PropNameTable` in
-// `native::api` and `StringTable` in `native::string_pool`).
-#[cfg(feature = "baking")]
-#[repr(transparent)]
-struct BakePropNameTable<const N: usize>([*const u8; N]);
-#[cfg(feature = "baking")]
-unsafe impl<const N: usize> Sync for BakePropNameTable<N> {}
-
+// The name tables spell C's `const char*` entries as the interned strings, NUL included.
 // ufbx.c:26903-26906 `ufbxi_transform_props`
 #[cfg(feature = "baking")]
-static TRANSFORM_PROPS: BakePropNameTable<10> = BakePropNameTable([
-    sp::Lcl_Translation.as_ptr(),
-    sp::Lcl_Rotation.as_ptr(),
-    sp::Lcl_Scaling.as_ptr(),
-    sp::PreRotation.as_ptr(),
-    sp::PostRotation.as_ptr(),
-    sp::RotationOffset.as_ptr(),
-    sp::ScalingOffset.as_ptr(),
-    sp::RotationPivot.as_ptr(),
-    sp::ScalingPivot.as_ptr(),
-    sp::RotationOrder.as_ptr(),
-]);
+static TRANSFORM_PROPS: [&[u8]; 10] = [
+    &sp::Lcl_Translation,
+    &sp::Lcl_Rotation,
+    &sp::Lcl_Scaling,
+    &sp::PreRotation,
+    &sp::PostRotation,
+    &sp::RotationOffset,
+    &sp::ScalingOffset,
+    &sp::RotationPivot,
+    &sp::ScalingPivot,
+    &sp::RotationOrder,
+];
 
 // ufbx.c:26908-26910 `ufbxi_complex_translation_props`
 #[cfg(feature = "baking")]
-static COMPLEX_TRANSLATION_PROPS: BakePropNameTable<4> = BakePropNameTable([
-    sp::ScalingPivot.as_ptr(),
-    sp::RotationPivot.as_ptr(),
-    sp::RotationOffset.as_ptr(),
-    sp::ScalingOffset.as_ptr(),
-]);
+static COMPLEX_TRANSLATION_PROPS: [&[u8]; 4] = [
+    &sp::ScalingPivot,
+    &sp::RotationPivot,
+    &sp::RotationOffset,
+    &sp::ScalingOffset,
+];
 
 // ufbx.c:26912-26914 `ufbxi_complex_rotation_props`
 #[cfg(feature = "baking")]
-static COMPLEX_ROTATION_PROPS: BakePropNameTable<3> = BakePropNameTable([
-    sp::PreRotation.as_ptr(),
-    sp::PostRotation.as_ptr(),
-    sp::RotationOrder.as_ptr(),
-]);
+static COMPLEX_ROTATION_PROPS: [&[u8]; 3] =
+    [&sp::PreRotation, &sp::PostRotation, &sp::RotationOrder];
 
 // ufbx.c:26916-26918 `ufbxi_complex_rotation_sources`
 #[cfg(feature = "baking")]
-static COMPLEX_ROTATION_SOURCES: BakePropNameTable<4> = BakePropNameTable([
-    sp::Lcl_Rotation.as_ptr(),
-    sp::PreRotation.as_ptr(),
-    sp::PostRotation.as_ptr(),
-    sp::RotationOrder.as_ptr(),
-]);
+static COMPLEX_ROTATION_SOURCES: [&[u8]; 4] = [
+    &sp::Lcl_Rotation,
+    &sp::PreRotation,
+    &sp::PostRotation,
+    &sp::RotationOrder,
+];
 
 // ufbx.c:26920-26926 `ufbxi_in_list`
 #[cfg(feature = "baking")]
 #[inline(never)]
 #[must_use]
-pub(crate) fn in_list(items: &[*const u8], item: *const u8) -> bool {
+pub(crate) fn in_list(items: &[&[u8]], item: *const u8) -> bool {
     for &candidate in items {
-        if candidate == item {
+        if candidate.as_ptr() == item {
             return true;
         }
     }
@@ -5979,19 +4849,14 @@ pub(crate) fn sort_bake_times(bc: &BakeContext, times: Run<'_, BakeTime>) -> Res
 // ufbx.c:26935-27056 `ufbxi_finalize_bake_times`
 #[cfg(feature = "baking")]
 #[inline(never)]
-pub(crate) fn finalize_bake_times(bc: &BakeContext, p_dst: &mut BakeTimeList) -> Result<(), Fail> {
+pub(crate) fn finalize_bake_times<'a>(
+    bc: &'a BakeContext<'_>,
+    p_dst: &mut Run<'a, BakeTime>,
+) -> Result<(), Fail> {
     if bc.layer_weight_times_view().count() > 0 {
         ufbxi_check_err!(
             bc.error_view(),
-            // SAFETY: `bc.tmp_times` is `bc`'s own buffer, and
-            // `bc.layer_weight_times` is `bc`'s own list, whose base addresses
-            // exactly the `count` elements copied from.
-            !unsafe {
-                bc.tmp_times_view().push_copy_raw::<BakeTime>(bc.layer_weight_times_view().count(),
-                    bc.layer_weight_times_view().data(),
-                )
-            }
-            .is_null(),
+            bc.tmp_times_view().push_copy_run(Run::from_list(bc.layer_weight_times_view())).is_some(),
             "((ufbxi_bake_time*)ufbxi_push_size_copy((&bc->tmp_times), sizeof(ufbxi_bake_time), (bc->layer_weight_times.count), (bc->layer_weight_times.data)))"
         );
     }
@@ -6158,8 +5023,7 @@ pub(crate) fn finalize_bake_times(bc: &BakeContext, p_dst: &mut BakeTimeList) ->
         }
     }
 
-    p_dst.data = times.as_mut_ptr();
-    p_dst.count = num_times;
+    *p_dst = times.subrun(0, num_times);
 
     Ok(())
 }
@@ -6261,10 +5125,10 @@ pub(crate) fn postprocess_step(
 pub(crate) fn bake_postprocess_vec3(
     bc: &BakeContext,
     p_dst: &ListView<BakedVec3>,
-    p_constant: &ScalarView<bool>,
-    src: &mut [BakedVec3],
+    p_constant: &View<bool>,
+    src: Run<'_, BakedVec3>,
 ) -> Result<(), Fail> {
-    if src.is_empty() {
+    if src.len() == 0 {
         return Ok(());
     }
 
@@ -6272,27 +5136,22 @@ pub(crate) fn bake_postprocess_vec3(
 
     // Offset times
     if bc.ktime_offset() != 0.0 {
-        // SAFETY: `bc.scene()` is the source `ufbx_scene` `bake_anim_imp` stored
-        // into `bc`, live for the bake.
-        let scale: f64 = unsafe { (*bc.scene()).metadata.ktime_second } as f64;
+        let scale: f64 = bc.scene_view().metadata_view().ktime_second() as f64;
         let offset: f64 = bc.ktime_offset();
         for i in 0..count {
-            src[i].time = math::rint(src[i].time * scale + offset) / scale;
+            src.at(i)
+                .set_time(math::rint(src.at(i).time() * scale + offset) / scale);
         }
     }
 
     // Postprocess stepped tangents
     {
         let mut dst: usize = 0;
-        let mut prev_time: f64 = src[0].time;
+        let mut prev_time: f64 = src.at(0).time();
         for i in 0..count {
-            let mut cur = BakedVec3 {
-                time: src[i].time,
-                value: src[i].value,
-                flags: src[i].flags,
-            };
+            let mut cur = src.at(i).copied();
             let next_time: f64 = if i + 1 < count {
-                src[i + 1].time
+                src.at(i + 1).time()
             } else {
                 math::INFINITY
             };
@@ -6306,7 +5165,7 @@ pub(crate) fn bake_postprocess_vec3(
             if keep {
                 // C: `src.data[dst] = cur; dst++; prev_time = cur.time;`
                 let cur_time: f64 = cur.time;
-                src[dst] = cur;
+                src.write_at(dst, cur);
                 dst += 1;
                 prev_time = cur_time;
             }
@@ -6321,22 +5180,10 @@ pub(crate) fn bake_postprocess_vec3(
             let mut dst: usize = 1;
             let mut i: usize = 1;
             while i < count {
-                let prev = BakedVec3 {
-                    time: src[i - 1].time,
-                    value: src[i - 1].value,
-                    flags: src[i - 1].flags,
-                };
-                let cur = BakedVec3 {
-                    time: src[i].time,
-                    value: src[i].value,
-                    flags: src[i].flags,
-                };
+                let prev = src.at(i - 1).copied();
+                let cur = src.at(i).copied();
                 if i + 1 < count {
-                    let next = BakedVec3 {
-                        time: src[i + 1].time,
-                        value: src[i + 1].value,
-                        flags: src[i + 1].flags,
-                    };
+                    let next = src.at(i + 1).copied();
                     let delta: f64 = (cur.time - prev.time) / (next.time - prev.time);
                     let tmp: Vec3 = lerp3(prev.value, next.value, delta as Real);
                     let mut error: f64 = 0.0;
@@ -6347,7 +5194,7 @@ pub(crate) fn bake_postprocess_vec3(
                     error += (as_f64!(tmp.z) - as_f64!(cur.value.z))
                         * (as_f64!(tmp.z) - as_f64!(cur.value.z));
                     if error <= threshold {
-                        src[dst] = next;
+                        src.write_at(dst, next);
                         i += 1;
                         dst += 1;
                         // C: `continue` — the `for` increment still runs.
@@ -6356,7 +5203,7 @@ pub(crate) fn bake_postprocess_vec3(
                     }
                 }
 
-                src[dst] = cur;
+                src.write_at(dst, cur);
                 dst += 1;
                 i += 1;
             }
@@ -6368,22 +5215,19 @@ pub(crate) fn bake_postprocess_vec3(
     }
 
     let mut constant: bool = true;
-    let ref_: Vec3 = src[0].value;
+    let ref_: Vec3 = src.at(0).value();
     for i in 1..count {
-        let v: Vec3 = src[i].value;
+        let v: Vec3 = src.at(i).value();
         if v.x != ref_.x || v.y != ref_.y || v.z != ref_.z {
             constant = false;
             break;
         }
     }
-    p_constant.set(constant);
+    p_constant.write_value(constant);
 
-    let data = bc.result_view().push_copy_slice(&src[..count]);
-    ufbxi_check_err!(bc.error_view(), !data.is_null(), "p_dst->data");
-    // SAFETY: `data` is the fresh non-null result-buffer copy checked above and
-    // remains live with the finished baked animation.
-    let keys = unsafe { List::from_raw_parts(data, count) };
-    p_dst.set(keys);
+    let data = bc.result_view().push_copy_run(src.subrun(0, count));
+    ufbxi_check_err!(bc.error_view(), data.is_some(), "p_dst->data");
+    p_dst.set_run(data.unwrap());
 
     Ok(())
 }
@@ -6395,10 +5239,10 @@ pub(crate) fn bake_postprocess_vec3(
 pub(crate) fn bake_postprocess_quat(
     bc: &BakeContext,
     p_dst: &ListView<BakedQuat>,
-    p_constant: &ScalarView<bool>,
-    src: &mut [BakedQuat],
+    p_constant: &View<bool>,
+    src: Run<'_, BakedQuat>,
 ) -> Result<(), Fail> {
-    if src.is_empty() {
+    if src.len() == 0 {
         return Ok(());
     }
 
@@ -6406,27 +5250,22 @@ pub(crate) fn bake_postprocess_quat(
 
     // Offset times
     if bc.ktime_offset() != 0.0 {
-        // SAFETY: `bc.scene()` is the source `ufbx_scene` `bake_anim_imp` stored
-        // into `bc`, live for the bake.
-        let scale: f64 = unsafe { (*bc.scene()).metadata.ktime_second } as f64;
+        let scale: f64 = bc.scene_view().metadata_view().ktime_second() as f64;
         let offset: f64 = bc.ktime_offset();
         for i in 0..count {
-            src[i].time = math::rint(src[i].time * scale + offset) / scale;
+            src.at(i)
+                .set_time(math::rint(src.at(i).time() * scale + offset) / scale);
         }
     }
 
     // Postprocess stepped tangents
     {
         let mut dst: usize = 0;
-        let mut prev_time: f64 = src[0].time;
+        let mut prev_time: f64 = src.at(0).time();
         for i in 0..count {
-            let mut cur = BakedQuat {
-                time: src[i].time,
-                value: src[i].value,
-                flags: src[i].flags,
-            };
+            let mut cur = src.at(i).copied();
             let next_time: f64 = if i + 1 < count {
-                src[i + 1].time
+                src.at(i + 1).time()
             } else {
                 math::INFINITY
             };
@@ -6439,7 +5278,7 @@ pub(crate) fn bake_postprocess_quat(
             }
             if keep {
                 prev_time = cur.time;
-                src[dst] = cur;
+                src.write_at(dst, cur);
                 dst += 1;
             }
         }
@@ -6448,9 +5287,9 @@ pub(crate) fn bake_postprocess_quat(
 
     // Fix quaternion antipodality
     for i in 1..count {
-        let value = src[i].value;
-        let prev_value = src[i - 1].value;
-        src[i].value = quat_fix_antipodal(value, prev_value);
+        let value = src.at(i).value();
+        let prev_value = src.at(i - 1).value();
+        src.at(i).set_value(quat_fix_antipodal(value, prev_value));
     }
 
     if bc.opts_view().key_reduction_enabled() {
@@ -6460,22 +5299,10 @@ pub(crate) fn bake_postprocess_quat(
             let mut dst: usize = 1;
             let mut i: usize = 1;
             while i < count {
-                let prev = BakedQuat {
-                    time: src[i - 1].time,
-                    value: src[i - 1].value,
-                    flags: src[i - 1].flags,
-                };
-                let cur = BakedQuat {
-                    time: src[i].time,
-                    value: src[i].value,
-                    flags: src[i].flags,
-                };
+                let prev = src.at(i - 1).copied();
+                let cur = src.at(i).copied();
                 if i + 1 < count {
-                    let next = BakedQuat {
-                        time: src[i + 1].time,
-                        value: src[i + 1].value,
-                        flags: src[i + 1].flags,
-                    };
+                    let next = src.at(i + 1).copied();
                     let delta: f64 = (cur.time - prev.time) / (next.time - prev.time);
                     let mut error: f64 = 0.0;
 
@@ -6510,7 +5337,7 @@ pub(crate) fn bake_postprocess_quat(
                     }
 
                     if error <= threshold {
-                        src[dst] = next;
+                        src.write_at(dst, next);
                         i += 1;
                         dst += 1;
                         // C: `continue` — the `for` increment still runs.
@@ -6519,7 +5346,7 @@ pub(crate) fn bake_postprocess_quat(
                     }
                 }
 
-                src[dst] = cur;
+                src.write_at(dst, cur);
                 dst += 1;
                 i += 1;
             }
@@ -6531,22 +5358,19 @@ pub(crate) fn bake_postprocess_quat(
     }
 
     let mut constant: bool = true;
-    let ref_: Quat = src[0].value;
+    let ref_: Quat = src.at(0).value();
     for i in 1..count {
-        let v: Quat = src[i].value;
+        let v: Quat = src.at(i).value();
         if v.x != ref_.x || v.y != ref_.y || v.z != ref_.z || v.w != ref_.w {
             constant = false;
             break;
         }
     }
-    p_constant.set(constant);
+    p_constant.write_value(constant);
 
-    let data = bc.result_view().push_copy_slice(&src[..count]);
-    ufbxi_check_err!(bc.error_view(), !data.is_null(), "p_dst->data");
-    // SAFETY: `data` is the fresh non-null result-buffer copy checked above and
-    // remains live with the finished baked animation.
-    let keys = unsafe { List::from_raw_parts(data, count) };
-    p_dst.set(keys);
+    let data = bc.result_view().push_copy_run(src.subrun(0, count));
+    ufbxi_check_err!(bc.error_view(), data.is_some(), "p_dst->data");
+    p_dst.set_run(data.unwrap());
 
     Ok(())
 }
@@ -6580,8 +5404,9 @@ pub(crate) fn push_resampled_times<M: Mode>(
     // header collapses into the view; nothing writes the list while it is read.
     let keys: &View<List<BakedVec3>, M> = p_keys;
 
-    let times: *mut BakeTime = bc.tmp_times_view().push::<BakeTime>(keys.count());
-    ufbxi_check_err!(bc.error_view(), !times.is_null(), "times");
+    let times = bc.tmp_times_view().push_run::<BakeTime>(keys.count());
+    ufbxi_check_err!(bc.error_view(), times.is_some(), "times");
+    let times = times.unwrap();
     for i in 0..keys.count() {
         let flags: BakedKeyFlags = keys.at(i).flags();
         let mut time: f64 = keys.at(i).time();
@@ -6596,13 +5421,8 @@ pub(crate) fn push_resampled_times<M: Mode>(
         {
             time = keys.at(i - 1).time();
         }
-        // SAFETY: `times` is the non-null (checked) `keys.count`-element run just
-        // pushed onto `bc.tmp_times`, and `i < keys.count`; the pair of writes
-        // initializes that one element.
-        unsafe {
-            (*times.add(i)).time = time;
-            (*times.add(i)).flags = flags.raw() & 0x7;
-        }
+        times.at(i).set_time(time);
+        times.at(i).set_flags(flags.raw() & 0x7);
     }
 
     Ok(())
@@ -6618,6 +5438,10 @@ impl<M: Mode> View<BakedVec3, M> {
     #[inline(always)]
     pub(crate) fn time(&self) -> f64 {
         view_read_shared!(self, time)
+    }
+    #[inline(always)]
+    pub(crate) fn value(&self) -> Vec3 {
+        view_read_shared!(self, value)
     }
     #[inline(always)]
     pub(crate) fn flags(&self) -> BakedKeyFlags {
@@ -6644,6 +5468,14 @@ impl View<BakedVec3, Mut> {
 #[cfg(feature = "baking")]
 impl View<BakedQuat, Mut> {
     #[inline(always)]
+    pub(crate) fn time(&self) -> f64 {
+        view_read!(self, time)
+    }
+    #[inline(always)]
+    pub(crate) fn value(&self) -> Quat {
+        view_read!(self, value)
+    }
+    #[inline(always)]
     pub(crate) fn set_time(&self, time: f64) {
         view_write!(self, time, time)
     }
@@ -6657,68 +5489,74 @@ impl View<BakedQuat, Mut> {
     }
 }
 
+#[cfg(feature = "baking")]
+impl View<BakedNode> {
+    #[inline(always)]
+    pub(crate) fn constant_translation_view(&self) -> &View<bool> {
+        view_project_mut!(self, constant_translation)
+    }
+    #[inline(always)]
+    pub(crate) fn constant_rotation_view(&self) -> &View<bool> {
+        view_project_mut!(self, constant_rotation)
+    }
+    #[inline(always)]
+    pub(crate) fn constant_scale_view(&self) -> &View<bool> {
+        view_project_mut!(self, constant_scale)
+    }
+}
+
+#[cfg(feature = "baking")]
+impl View<BakedProp> {
+    #[inline(always)]
+    pub(crate) fn constant_value_view(&self) -> &View<bool> {
+        view_project_mut!(self, constant_value)
+    }
+}
+
+#[cfg(feature = "baking")]
+impl View<BakedAnimImp> {
+    #[inline(always)]
+    pub(crate) fn refcount_view(&self) -> &View<Refcount> {
+        view_project_mut!(self, refcount)
+    }
+    #[inline(always)]
+    pub(crate) fn set_magic(&self, magic: u32) {
+        view_write!(self, magic, magic)
+    }
+    #[inline(always)]
+    pub(crate) fn bake_view(&self) -> &BakedAnimView {
+        view_project_mut!(self, bake)
+    }
+}
+
 // ufbx.c:27321-27578 `ufbxi_bake_node_imp`
 #[cfg(feature = "baking")]
 #[inline(never)]
-pub(crate) unsafe fn bake_node_imp(
+pub(crate) fn bake_node_imp(
     bc: &BakeContext,
     element_id: u32,
     props: Run<'_, BakeProp>,
 ) -> Result<(), Fail> {
-    ufbx_assert!(!bc.baked_nodes().is_null() && !bc.nodes_to_bake().is_null());
-
-    // C: `ufbx_node *node = (ufbx_node*)bc->scene->elements.data[element_id];`,
-    // plus `bc->scene->nodes.count` — the length `ufbxi_bake_anim` sized both
-    // per-node arrays with, needed for the two runs minted below.
-    // SAFETY: `bc.scene()` is the source `ufbx_scene` `bake_anim_imp` stored into
-    // `bc`, live for the bake; this `unsafe fn` requires `element_id` to be one
-    // of that scene's element ids, so the slot is in bounds of `elements` and
-    // holds a live element pointer, which C downcasts to the `ufbx_node` that
-    // element header opens, and the same live scene supplies its own `nodes`
-    // count. The scene is not written during the bake, so the read-only tag
-    // holds for the whole body.
-    let (node, num_nodes): (&View<UfbxNode, Const>, usize) = unsafe {
-        (
-            View::<UfbxNode, Const>::from_ptr(
-                *((*bc.scene()).elements.data as *const *const UfbxNode).add(element_id as usize),
-            ),
-            (*bc.scene()).nodes.count,
-        )
-    };
+    let baked_nodes = bc.baked_nodes_view();
+    let nodes_to_bake = bc.nodes_to_bake_view();
+    ufbx_assert!(!baked_nodes.data().is_null() && !nodes_to_bake.data().is_null());
+    // C: `ufbx_node *node = (ufbx_node*)bc->scene->elements.data[element_id];`
+    let node: &View<UfbxNode, Const> = bc
+        .scene_view()
+        .elements_view()
+        .ref_at(element_id as usize)
+        .downcast::<UfbxNode>()
+        .unwrap()
+        .view();
     ufbxi_dev_assert!(node.element().type_() as u32 == ElementType::Node as u32);
-
-    // C: `bc->baked_nodes[typed_id]` / `bc->nodes_to_bake[typed_id]` — one vouch
-    // each for the whole array, then bounds-checked per-node slots. A live scene
-    // node's `typed_id` is below the scene's node count, so every index below is
-    // inside its run.
-    // SAFETY: `ufbxi_bake_anim` pushes both arrays onto `bc`'s own result buf
-    // with exactly `bc->scene->nodes.count` zero-initialized slots — non-null,
-    // asserted above — and that buffer keeps them live and unmoved for the whole
-    // bake; the pointers come from those arena pushes via `*mut`, so their
-    // provenance is write-capable, and `ScalarView` is `repr(transparent)` over
-    // the slot type it views.
-    let baked_nodes: &[ScalarView<*mut BakedNode>] = unsafe {
-        slice_from_ptr(
-            bc.baked_nodes() as *const ScalarView<*mut BakedNode>,
-            num_nodes,
-        )
-    };
-    // SAFETY: as for `baked_nodes` — the sibling `bool` array of the same length.
-    let nodes_to_bake: &[ScalarView<bool>] =
-        unsafe { slice_from_ptr(bc.nodes_to_bake() as *const ScalarView<bool>, num_nodes) };
 
     let mut complex_translation: bool = false;
     let mut complex_rotation: bool = false;
 
-    for i in 0..COMPLEX_TRANSLATION_PROPS.0.len() {
-        let name: *const u8 = COMPLEX_TRANSLATION_PROPS.0[i];
-        // `find_prop` matches on the interned run's ADDRESS, so borrow `name`'s
-        // own bytes: the table entries are NUL-terminated `sp::*` statics.
-        // SAFETY: `name` is one of those `'static` NUL-terminated interned
-        // string statics, so `strlen` stays inside it and the slice it measures
-        // borrows only those bytes.
-        let name_bytes: &[u8] = unsafe { core::slice::from_raw_parts(name, strlen(name)) };
-        let prop: Option<&View<Prop, Const>> = find_prop(node.element().props(), name_bytes);
+    for i in 0..COMPLEX_TRANSLATION_PROPS.len() {
+        let name: &[u8] = COMPLEX_TRANSLATION_PROPS[i];
+        let prop: Option<&View<Prop, Const>> =
+            find_prop(node.element().props(), &name[..name.len() - 1]);
         // C: `prop->value_vec3` — the `ufbx_prop` value union's 3-real view
         // over `value_vec4`.
         if prop.is_some_and(|prop| !is_vec3_zero(prop.value_vec3())) {
@@ -6726,16 +5564,16 @@ pub(crate) unsafe fn bake_node_imp(
         }
         // C: `ufbxi_for(ufbxi_bake_prop, bprop, props, count)`
         for bprop in props.iter() {
-            if bprop.prop_name() == name {
+            if bprop.prop_name() == name.as_ptr() {
                 complex_translation = true;
             }
         }
     }
 
-    for i in 0..COMPLEX_ROTATION_PROPS.0.len() {
-        let name: *const u8 = COMPLEX_ROTATION_PROPS.0[i];
+    for i in 0..COMPLEX_ROTATION_PROPS.len() {
+        let name: &[u8] = COMPLEX_ROTATION_PROPS[i];
         for bprop in props.iter() {
-            if bprop.prop_name() == name {
+            if bprop.prop_name() == name.as_ptr() {
                 complex_rotation = true;
             }
         }
@@ -6743,8 +5581,10 @@ pub(crate) unsafe fn bake_node_imp(
 
     // C: `ufbxi_bake_time_list times_t, times_r, times_s;` — each is filled in
     // by the `ufbxi_finalize_bake_times` call below.
-    let (mut times_t, mut times_r, mut times_s): (BakeTimeList, BakeTimeList, BakeTimeList) =
-        crate::native::zeroed::zeroed();
+    // C: `ufbxi_bake_time_list times_t, times_r, times_s;` + zero-fill
+    let mut times_t: Run<'_, BakeTime> = Run::empty();
+    let mut times_r: Run<'_, BakeTime> = Run::empty();
+    let mut times_s: Run<'_, BakeTime> = Run::empty();
 
     // Translation
     let mut resample_translation: bool = false;
@@ -6773,15 +5613,10 @@ pub(crate) unsafe fn bake_node_imp(
     if let Some(parent_scale_helper) = parent_scale_helper {
         // `parent_scale_helper` is a live scene node, so its `typed_id` is
         // inside the `baked_nodes` run vouched above.
-        let baked: *mut BakedNode =
-            baked_nodes[parent_scale_helper.element().typed_id() as usize].get();
-        scale_helper_t = if baked.is_null() {
-            None
-        } else {
-            // SAFETY: a non-null slot holds the `ufbx_baked_node` already baked
-            // for that helper, pushed onto `bc.tmp_nodes` and stable there.
-            Some(unsafe { View::<BakedNode>::from_ptr(baked) })
-        };
+        scale_helper_t = baked_nodes
+            .at(parent_scale_helper.element().typed_id() as usize)
+            .copied()
+            .map(|baked| baked.view());
         if let Some(scale_helper_t) = scale_helper_t {
             if !scale_helper_t.constant_scale() {
                 resample_translation = true;
@@ -6796,7 +5631,7 @@ pub(crate) unsafe fn bake_node_imp(
         // C: `ufbxi_for(ufbxi_bake_prop, prop, props, count)`
         for prop in props.iter() {
             // Literally any transform related property can affect complex translation
-            if in_list(&TRANSFORM_PROPS.0, prop.prop_name()) {
+            if in_list(&TRANSFORM_PROPS, prop.prop_name()) {
                 let resample_linear: bool =
                     resample_translation || prop.prop_name() != sp::Lcl_Translation.as_ptr();
                 let key_flag: u32 = if prop.prop_name() == sp::Lcl_Translation.as_ptr() {
@@ -6825,7 +5660,7 @@ pub(crate) unsafe fn bake_node_imp(
     // Rotation
     if complex_rotation {
         for prop in props.iter() {
-            if in_list(&COMPLEX_ROTATION_SOURCES.0, prop.prop_name()) {
+            if in_list(&COMPLEX_ROTATION_SOURCES, prop.prop_name()) {
                 let resample_linear: bool = !bc.opts_view().no_resample_rotation()
                     || prop.prop_name() != sp::Lcl_Rotation.as_ptr();
                 let key_flag: u32 = if prop.prop_name() == sp::Lcl_Rotation.as_ptr() {
@@ -6877,14 +5712,10 @@ pub(crate) unsafe fn bake_node_imp(
     if let Some(inherit_helper) = inherit_helper {
         // `inherit_helper` is a live scene node, so its `typed_id` is inside
         // the `baked_nodes` run vouched above.
-        let baked: *mut BakedNode = baked_nodes[inherit_helper.element().typed_id() as usize].get();
-        scale_helper_s = if baked.is_null() {
-            None
-        } else {
-            // SAFETY: a non-null slot holds the `ufbx_baked_node` already baked
-            // for that helper, pushed onto `bc.tmp_nodes` and stable there.
-            Some(unsafe { View::<BakedNode>::from_ptr(baked) })
-        };
+        scale_helper_s = baked_nodes
+            .at(inherit_helper.element().typed_id() as usize)
+            .copied()
+            .map(|baked| baked.view());
         if let Some(scale_helper_s) = scale_helper_s {
             if !scale_helper_s.constant_scale() {
                 resample_scale = true;
@@ -6909,51 +5740,23 @@ pub(crate) unsafe fn bake_node_imp(
     }
     finalize_bake_times(bc, &mut times_s)?;
 
-    // SAFETY: each finalized descriptor is an initialized prefix in the
-    // chunk-stable `tmp_prop` arena. The runs remain live and unmoved through
-    // the merge below, which indexes them only below their published counts.
-    let (times_t_run, times_r_run, times_s_run): (
-        Run<'_, BakeTime>,
-        Run<'_, BakeTime>,
-        Run<'_, BakeTime>,
-    ) = unsafe {
-        (
-            Run::from_raw_parts(times_t.data, times_t.count),
-            Run::from_raw_parts(times_r.data, times_r.count),
-            Run::from_raw_parts(times_s.data, times_s.count),
-        )
-    };
+    // The keys live in `tmp_prop`; every slot is written by the merge loop below.
+    let keys_t = bc.tmp_prop_view().push_run::<BakedVec3>(times_t.len());
+    ufbxi_check_err!(bc.error_view(), keys_t.is_some(), "keys_t.data");
+    let keys_t = keys_t.unwrap();
 
-    // C: `ufbx_baked_vec3_list keys_t; ufbx_baked_quat_list keys_r; ufbx_baked_vec3_list keys_s;`
-    let (mut keys_t, mut keys_r, mut keys_s): (List<BakedVec3>, List<BakedQuat>, List<BakedVec3>) =
-        crate::native::zeroed::zeroed();
+    let keys_r = bc.tmp_prop_view().push_run::<BakedQuat>(times_r.len());
+    ufbxi_check_err!(bc.error_view(), keys_r.is_some(), "keys_r.data");
+    let keys_r = keys_r.unwrap();
 
-    keys_t.count = times_t.count;
-    keys_t.data = bc.tmp_prop_view().push::<BakedVec3>(keys_t.count);
-    ufbxi_check_err!(bc.error_view(), !keys_t.data.is_null(), "keys_t.data");
-
-    keys_r.count = times_r.count;
-    keys_r.data = bc.tmp_prop_view().push::<BakedQuat>(keys_r.count);
-    ufbxi_check_err!(bc.error_view(), !keys_r.data.is_null(), "keys_r.data");
-
-    keys_s.count = times_s.count;
-    keys_s.data = bc.tmp_prop_view().push::<BakedVec3>(keys_s.count);
-    ufbxi_check_err!(bc.error_view(), !keys_s.data.is_null(), "keys_s.data");
-
-    // C indexes `keys_t.data[ix_t]` etc. below; each list view addresses its own
-    // local list, so `at(ix)` is the bounds-checked form of that indexing.
-    // Each list is a local `ufbx_baked_*_list` whose `data` is the non-null
-    // (checked) run of `count` slots just pushed onto `bc.tmp_prop`.
-    let (keys_t_view, keys_r_view, keys_s_view) = (
-        View::<List<BakedVec3>>::from_mut(&mut keys_t),
-        View::<List<BakedQuat>>::from_mut(&mut keys_r),
-        View::<List<BakedVec3>>::from_mut(&mut keys_s),
-    );
+    let keys_s = bc.tmp_prop_view().push_run::<BakedVec3>(times_s.len());
+    ufbxi_check_err!(bc.error_view(), keys_s.is_some(), "keys_s.data");
+    let keys_s = keys_s.unwrap();
 
     let mut ix_t: usize = 0;
     let mut ix_r: usize = 0;
     let mut ix_s: usize = 0;
-    while ix_t < times_t.count || ix_r < times_r.count || ix_s < times_s.count {
+    while ix_t < times_t.len() || ix_r < times_r.len() || ix_s < times_s.len() {
         // C: `ufbxi_bake_time bake_time = { UFBX_INFINITY };`
         let mut bake_time: BakeTime = BakeTime {
             time: math::INFINITY,
@@ -6964,14 +5767,14 @@ pub(crate) unsafe fn bake_node_imp(
         let mut flags_s: u32 = 0;
 
         let mut flags: u32 = 0;
-        if ix_r < times_r.count {
-            bake_time = times_r_run.at(ix_r).value();
+        if ix_r < times_r.len() {
+            bake_time = times_r.at(ix_r).value();
             flags_r = bake_time.flags;
             bake_time.flags &= 0x7;
             flags |= TransformFlags::INCLUDE_ROTATION.raw();
         }
-        if ix_t < times_t.count {
-            let t: BakeTime = times_t_run.at(ix_t).value();
+        if ix_t < times_t.len() {
+            let t: BakeTime = times_t.at(ix_t).value();
             let cmp: i32 = cmp_bake_time(t, bake_time);
             if cmp <= 0 {
                 if cmp < 0 {
@@ -6983,8 +5786,8 @@ pub(crate) unsafe fn bake_node_imp(
                 flags |= TransformFlags::INCLUDE_TRANSLATION.raw();
             }
         }
-        if ix_s < times_s.count {
-            let t: BakeTime = times_s_run.at(ix_s).value();
+        if ix_s < times_s.len() {
+            let t: BakeTime = times_s.at(ix_s).value();
             let cmp: i32 = cmp_bake_time(t, bake_time);
             if cmp <= 0 {
                 if cmp < 0 {
@@ -7005,16 +5808,8 @@ pub(crate) unsafe fn bake_node_imp(
         }
 
         let eval_time: f64 = bake_time_sample_time(bake_time);
-        // SAFETY: `bc.anim()` is the live anim stored into `bc`, and `node`
-        // views a live scene element. Both remain frozen for this evaluation.
-        let mut transform: Transform = unsafe {
-            evaluate_transform_flags(
-                Some(View::<Anim, Const>::from_ptr(bc.anim())),
-                Some(View::<UfbxNode, Const>::from_ptr(node.as_ptr())),
-                eval_time,
-                flags,
-            )
-        };
+        let mut transform: Transform =
+            evaluate_transform_flags(Some(bc.anim_view()), Some(node), eval_time, flags);
 
         if (flags & TransformFlags::INCLUDE_TRANSLATION.raw()) != 0 {
             if let Some(scale_helper_t) = scale_helper_t {
@@ -7030,8 +5825,8 @@ pub(crate) unsafe fn bake_node_imp(
             transform.translation.z *= constant_scale_t.z;
 
             // C: `keys_t.data[ix_t]` — `INCLUDE_TRANSLATION` is only set where
-            // `ix_t` was found below `times_t.count`, which is `keys_t.count`.
-            let key: &View<BakedVec3> = keys_t_view.at(ix_t);
+            // `ix_t` was found below `times_t.len()`, which is `keys_t.count`.
+            let key: &View<BakedVec3> = keys_t.at(ix_t);
             key.set_time(bake_time.time);
             key.set_value(transform.translation);
             key.set_flags(BakedKeyFlags::from_raw(bake_time.flags | flags_t));
@@ -7039,8 +5834,8 @@ pub(crate) unsafe fn bake_node_imp(
         }
         if (flags & TransformFlags::INCLUDE_ROTATION.raw()) != 0 {
             // C: `keys_r.data[ix_r]` — `INCLUDE_ROTATION` is only set where
-            // `ix_r` was found below `times_r.count`, which is `keys_r.count`.
-            let key: &View<BakedQuat> = keys_r_view.at(ix_r);
+            // `ix_r` was found below `times_r.len()`, which is `keys_r.count`.
+            let key: &View<BakedQuat> = keys_r.at(ix_r);
             key.set_time(bake_time.time);
             key.set_value(transform.rotation);
             key.set_flags(BakedKeyFlags::from_raw(bake_time.flags | flags_r));
@@ -7060,8 +5855,8 @@ pub(crate) unsafe fn bake_node_imp(
             transform.scale.z *= constant_scale_s.z;
 
             // C: `keys_s.data[ix_s]` — `INCLUDE_SCALE` is only set where `ix_s`
-            // was found below `times_s.count`, which is `keys_s.count`.
-            let key: &View<BakedVec3> = keys_s_view.at(ix_s);
+            // was found below `times_s.len()`, which is `keys_s.count`.
+            let key: &View<BakedVec3> = keys_s.at(ix_s);
             key.set_time(bake_time.time);
             key.set_value(transform.scale);
             key.set_flags(BakedKeyFlags::from_raw(bake_time.flags | flags_s));
@@ -7069,68 +5864,39 @@ pub(crate) unsafe fn bake_node_imp(
         }
     }
 
-    let baked_node_view = bc.tmp_nodes_view().push_zero_one::<BakedNode>();
-    ufbxi_check_err!(bc.error_view(), baked_node_view.is_some(), "baked_node");
-    let baked_node_view = baked_node_view.unwrap();
-    let baked_node = baked_node_view.get();
+    let baked_node = bc.tmp_nodes_view().push_zero_one::<BakedNode>();
+    ufbxi_check_err!(bc.error_view(), baked_node.is_some(), "baked_node");
+    let baked_node = baked_node.unwrap();
 
-    baked_node_view.set_element_id(node.element().element_id());
-    baked_node_view.set_typed_id(node.element().typed_id());
-    // SAFETY: the projection addresses the pushed baked node's own
-    // `constant_translation` field, reached through a `Mut` view, so it is a
-    // live write-capable `bool` slot in arena-owned interior-mutable storage —
-    // the storage the shared `&ScalarView` (`Cell`) writes through.
-    let constant_translation: &ScalarView<bool> =
-        unsafe { &*(baked_node_view.constant_translation_raw() as *const ScalarView<bool>) };
-    // SAFETY: as above, for the pushed baked node's own `constant_scale` field.
-    let constant_scale: &ScalarView<bool> =
-        unsafe { &*(baked_node_view.constant_scale_raw() as *const ScalarView<bool>) };
-    // SAFETY: `keys_t` describes a live run of `keys_t.count == ix_t`
-    // initialized keys pushed onto `bc.tmp_prop`; no other access to that run
-    // overlaps the mutable slice for the duration of the call.
-    unsafe {
-        let keys_t = core::slice::from_raw_parts_mut(keys_t.data as *mut BakedVec3, keys_t.count);
-        bake_postprocess_vec3(
-            bc,
-            baked_node_view.translation_keys_view(),
-            constant_translation,
-            keys_t,
-        )
-    }?;
-    // SAFETY: the projection addresses the pushed baked node's own
-    // `constant_rotation` field, reached through a `Mut` view, so it is a live
-    // write-capable `bool` slot in arena-owned interior-mutable storage — the
-    // storage the shared `&ScalarView` (`Cell`) writes through.
-    let constant_rotation: &ScalarView<bool> =
-        unsafe { &*(baked_node_view.constant_rotation_raw() as *const ScalarView<bool>) };
-    // SAFETY: `keys_r` describes a live run of `keys_r.count == ix_r`
-    // initialized keys pushed onto `bc.tmp_prop`; no other access to that run
-    // overlaps the mutable slice for the duration of the call.
-    unsafe {
-        let keys_r = core::slice::from_raw_parts_mut(keys_r.data as *mut BakedQuat, keys_r.count);
-        bake_postprocess_quat(
-            bc,
-            baked_node_view.rotation_keys_view(),
-            constant_rotation,
-            keys_r,
-        )
-    }?;
-    // SAFETY: `keys_s` describes a live run of `keys_s.count == ix_s`
-    // initialized keys pushed onto `bc.tmp_prop`; no other access to that run
-    // overlaps the mutable slice for the duration of the call.
-    unsafe {
-        let keys_s = core::slice::from_raw_parts_mut(keys_s.data as *mut BakedVec3, keys_s.count);
-        bake_postprocess_vec3(
-            bc,
-            baked_node_view.scale_keys_view(),
-            constant_scale,
-            keys_s,
-        )
-    }?;
+    baked_node.set_element_id(node.element().element_id());
+    baked_node.set_typed_id(node.element().typed_id());
+    // C: `ufbxi_check_err(&bc->error, ufbxi_bake_postprocess_vec3(bc, &baked_node->translation_keys, &baked_node->constant_translation, keys_t));`
+    bake_postprocess_vec3(
+        bc,
+        baked_node.translation_keys_view(),
+        baked_node.constant_translation_view(),
+        keys_t,
+    )?;
+    // C: `ufbxi_check_err(&bc->error, ufbxi_bake_postprocess_quat(bc, &baked_node->rotation_keys, &baked_node->constant_rotation, keys_r));`
+    bake_postprocess_quat(
+        bc,
+        baked_node.rotation_keys_view(),
+        baked_node.constant_rotation_view(),
+        keys_r,
+    )?;
+    // C: `ufbxi_check_err(&bc->error, ufbxi_bake_postprocess_vec3(bc, &baked_node->scale_keys, &baked_node->constant_scale, keys_s));`
+    bake_postprocess_vec3(
+        bc,
+        baked_node.scale_keys_view(),
+        baked_node.constant_scale_view(),
+        keys_s,
+    )?;
 
-    // C: `bc->baked_nodes[node->typed_id] = baked_node;` — `node` views a live
-    // scene node, so its `typed_id` is inside the `baked_nodes` run.
-    baked_nodes[node.element().typed_id() as usize].set(baked_node);
+    // SAFETY: the baked node stays in `tmp_nodes` until every node is baked.
+    let baked_node = unsafe { baked_node.to_ref() };
+    baked_nodes
+        .at(node.element().typed_id() as usize)
+        .write_value(Some(baked_node));
 
     buf_clear(bc.tmp_prop_view());
 
@@ -7150,8 +5916,13 @@ pub(crate) unsafe fn bake_node_imp(
                 }
                 // `child` is a live scene node, so its `typed_id` is inside the
                 // `nodes_to_bake` run vouched above.
-                if !nodes_to_bake[child.element().typed_id() as usize].get() {
-                    nodes_to_bake[child.element().typed_id() as usize].set(true);
+                if !nodes_to_bake
+                    .at(child.element().typed_id() as usize)
+                    .copied()
+                {
+                    nodes_to_bake
+                        .at(child.element().typed_id() as usize)
+                        .write_value(true);
                     ufbxi_check_err!(
                         bc.error_view(),
                         !bc.tmp_bake_stack_view()
@@ -7178,15 +5949,21 @@ pub(crate) unsafe fn bake_node_imp(
                     // `child_inherit_scale_helper` and `child_scale_helper` are
                     // live scene nodes, so their `typed_id`s are inside both
                     // equally sized runs vouched above.
-                    if nodes_to_bake[child_inherit_scale_helper.element().typed_id() as usize].get()
+                    if nodes_to_bake
+                        .at(child_inherit_scale_helper.element().typed_id() as usize)
+                        .copied()
                     {
-                        ufbx_assert!(!baked_nodes
-                            [child_inherit_scale_helper.element().typed_id() as usize]
-                            .get()
-                            .is_null());
-                        if !nodes_to_bake[child_scale_helper.element().typed_id() as usize].get() {
-                            nodes_to_bake[child_scale_helper.element().typed_id() as usize]
-                                .set(true);
+                        ufbx_assert!(baked_nodes
+                            .at(child_inherit_scale_helper.element().typed_id() as usize)
+                            .copied()
+                            .is_some());
+                        if !nodes_to_bake
+                            .at(child_scale_helper.element().typed_id() as usize)
+                            .copied()
+                        {
+                            nodes_to_bake
+                                .at(child_scale_helper.element().typed_id() as usize)
+                                .write_value(true);
                             ufbxi_check_err!(
                                 bc.error_view(),
                                 !bc.tmp_bake_stack_view()
@@ -7209,38 +5986,31 @@ pub(crate) unsafe fn bake_node_imp(
 // ufbx.c:27580-27593 `ufbxi_bake_node`
 #[cfg(feature = "baking")]
 #[inline(never)]
-pub(crate) unsafe fn bake_node(
+pub(crate) fn bake_node(
     bc: &BakeContext,
     element_id: u32,
     props: Run<'_, BakeProp>,
 ) -> Result<(), Fail> {
-    // SAFETY: `element_id` is this `unsafe fn`'s own scene-element parameter;
-    // `props` already carries the bake-prop run contract.
-    unsafe { bake_node_imp(bc, element_id, props) }?;
+    bake_node_imp(bc, element_id, props)?;
 
     // Baking a node may cause further nodes to be baked, so keep going
     // until all dependencies are baked.
+    // Bake nodes that were marked to be baked during baking
     while bc.tmp_bake_stack_view().num_items() > 0 {
-        let mut child_id: u32 = 0;
-        // SAFETY: `bc.tmp_bake_stack` is `bc`'s own buffer, holding at least one
-        // `uint32_t` (the loop condition), and `child_id` is a live local slot
-        // for the popped value.
-        unsafe { pop::<u32>(bc.tmp_bake_stack_view(), 1, &raw mut child_id) };
-        // SAFETY: `child_id` was pushed as a scene element id by
-        // `bake_node_imp`; this dependency has no explicit bake properties.
-        unsafe { bake_node_imp(bc, child_id, Run::empty()) }?;
+        let child_id: u32 = bc.tmp_bake_stack_view().pop_one::<u32>();
+        // C passes `NULL, 0`: the child has no baked props.
+        bake_node_imp(bc, child_id, Run::empty())?;
     }
 
     Ok(())
 }
-
 // ufbx.c:27595-27634 `ufbxi_bake_anim_prop`
 #[cfg(feature = "baking")]
 #[inline(never)]
-pub(crate) unsafe fn bake_anim_prop(
+pub(crate) fn bake_anim_prop(
     bc: &BakeContext,
-    element: *mut Element,
-    prop_name: *const u8,
+    element: &View<Element, Const>,
+    prop_name: &View<String, Const>,
     props: Run<'_, BakeProp>,
 ) -> Result<(), Fail> {
     // C: `ufbxi_for(ufbxi_bake_prop, prop, props, count)`
@@ -7253,118 +6023,81 @@ pub(crate) unsafe fn bake_anim_prop(
         )?;
     }
 
-    // C: `ufbxi_bake_time_list times;`
-    let mut times: BakeTimeList = crate::native::zeroed::zeroed();
+    let mut times: Run<'_, BakeTime> = Run::empty();
     finalize_bake_times(bc, &mut times)?;
 
-    // C: `ufbx_baked_vec3_list keys;`
-    let mut keys: List<BakedVec3> = crate::native::zeroed::zeroed();
-    keys.count = times.count;
-    keys.data = bc.tmp_prop_view().push::<BakedVec3>(keys.count);
-    ufbxi_check_err!(bc.error_view(), !keys.data.is_null(), "keys.data");
-    let keys_data: *mut BakedVec3 = keys.data as *mut BakedVec3;
+    let keys = bc.tmp_prop_view().push_run::<BakedVec3>(times.len());
+    ufbxi_check_err!(bc.error_view(), keys.is_some(), "keys.data");
+    let keys = keys.unwrap();
 
     // C: `ufbx_string name; name.data = prop_name; name.length = strlen(prop_name);`
-    // SAFETY: this `unsafe fn` requires `prop_name` to be a NUL-terminated
-    // interned property name, so `strlen` stays inside it and the string it
-    // builds describes exactly those bytes.
-    let name: String = unsafe { String::new_c(prop_name, strlen(prop_name)) };
+    let length: usize = prop_name
+        .bytes()
+        .iter()
+        .position(|&c| c == b'\0')
+        .unwrap_or(prop_name.length());
+    let name: String = prop_name.substr(0, length);
+    let name: &View<String, Const> = View::<String, Const>::from_ref(&name);
 
-    for i in 0..times.count {
-        // SAFETY: `times` is the run `finalize_bake_times` filled in, and
-        // `i < times.count`.
-        let bake_time: BakeTime = unsafe { *times.data.add(i) };
+    for i in 0..times.len() {
+        let bake_time: BakeTime = times.at(i).value();
         let eval_time: f64 = bake_time_sample_time(bake_time);
-        // SAFETY: `bc.anim()` is the `ufbx_anim` `bake_anim_imp` stored into
-        // `bc`, and `element` is the caller's live scene element (this
-        // `unsafe fn`'s contract). Both are read-only during evaluation.
-        let prop: Prop = unsafe {
-            evaluate_prop_flags_len_view(
-                View::<Anim, Const>::from_ptr(bc.anim()),
-                View::<Element, Const>::from_ptr(element),
-                EvalPropName::from_string(View::<String, Const>::from_ref(&name)),
-                eval_time,
-                bc.opts_view().evaluate_flags(),
-            )
-        };
-        // SAFETY: `keys_data` is the non-null (checked) run of
-        // `keys.count == times.count` slots pushed above and `i < times.count`;
-        // `value_vec4` is a live field of the local `prop`, whose leading three
-        // reals are the `ufbx_vec3` the union view reads.
-        unsafe {
-            (*keys_data.add(i)).time = bake_time.time;
-            // C: `prop.value_vec3` — the value union's 3-real view over `value_vec4`.
-            (*keys_data.add(i)).value = *(&raw const prop.value_vec4 as *const Vec3);
-            (*keys_data.add(i)).flags = BakedKeyFlags::from_raw(bake_time.flags);
-        }
+        let prop: Prop = evaluate_prop_flags_len_view(
+            bc.anim_view(),
+            element,
+            EvalPropName::from_string(name),
+            eval_time,
+            bc.opts_view().evaluate_flags(),
+        );
+        // C: `keys.data[i].value = prop.value_vec3;` (union member)
+        let value: Vec4 = prop.value_vec4;
+        keys.at(i).set_time(bake_time.time);
+        keys.at(i).set_value(Vec3 {
+            x: value.x,
+            y: value.y,
+            z: value.z,
+        });
+        keys.at(i)
+            .set_flags(BakedKeyFlags::from_raw(bake_time.flags));
     }
 
-    let baked_prop: *mut BakedProp = bc.tmp_props_view().push_zero::<BakedProp>(1);
-    ufbxi_check_err!(bc.error_view(), !baked_prop.is_null(), "baked_prop");
+    let baked_prop = bc.tmp_props_view().push_zero_one::<BakedProp>();
+    ufbxi_check_err!(bc.error_view(), baked_prop.is_some(), "baked_prop");
+    let baked_prop = baked_prop.unwrap();
 
-    // SAFETY: `baked_prop` is the non-null (checked) zeroed `ufbx_baked_prop`
-    // just pushed onto `bc.tmp_props`; `prop_name` is NUL-terminated, so
-    // `strlen` stays inside it and the `length + 1` bytes `push_copy` reads are
-    // its own bytes plus the terminator; `bc.result` is `bc`'s own buffer.
-    unsafe {
-        (*baked_prop).name.length = strlen(prop_name);
-        (*baked_prop).name.data = bc
-            .result_view()
-            .push_copy_raw::<u8>((*baked_prop).name.length + 1, prop_name);
-    }
-    ufbxi_check_err!(
-        bc.error_view(),
-        // SAFETY: `baked_prop` is the live pushed prop, just written.
-        !unsafe { (*baked_prop).name.data }.is_null(),
-        "baked_prop->name.data"
-    );
+    // C: `baked_prop->name.data = ufbxi_push_copy(&bc->result, char, name.length + 1, prop_name);`
+    let name = bc.result_view().push_copy_string(name);
+    ufbxi_check_err!(bc.error_view(), name.is_some(), "baked_prop->name.data");
+    baked_prop.set_name(name.unwrap());
 
-    // SAFETY: `baked_prop` is the non-null (checked) zeroed `ufbx_baked_prop`
-    // pushed onto `bc.tmp_props`, arena memory with write-capable provenance
-    // that stays put for the bake.
-    let baked_prop_view: &View<BakedProp> = unsafe { View::<BakedProp>::from_ptr(baked_prop) };
-    // SAFETY: the projection addresses the pushed baked prop's own
-    // `constant_value` field, reached through a `Mut` view, so it is a live
-    // write-capable `bool` slot in arena-owned interior-mutable storage — the
-    // storage the shared `&ScalarView` (`Cell`) writes through.
-    let constant_value: &ScalarView<bool> =
-        unsafe { &*(baked_prop_view.constant_value_raw() as *const ScalarView<bool>) };
-    // SAFETY: `keys` describes the exact initialized run written above; no
-    // other access to that run overlaps the mutable slice for the duration of
-    // the call.
-    unsafe {
-        let keys = core::slice::from_raw_parts_mut(keys.data as *mut BakedVec3, keys.count);
-        bake_postprocess_vec3(bc, baked_prop_view.keys_view(), constant_value, keys)
-    }?;
+    // C: `ufbxi_check_err(&bc->error, ufbxi_bake_postprocess_vec3(bc, &baked_prop->keys, &baked_prop->constant_value, keys));`
+    bake_postprocess_vec3(
+        bc,
+        baked_prop.keys_view(),
+        baked_prop.constant_value_view(),
+        keys,
+    )?;
 
     buf_clear(bc.tmp_prop_view());
 
     Ok(())
 }
-
 // ufbx.c:27636-27673 `ufbxi_bake_element`
 #[cfg(feature = "baking")]
 #[inline(never)]
-pub(crate) unsafe fn bake_element(
+pub(crate) fn bake_element(
     bc: &BakeContext,
     element_id: u32,
     props: Run<'_, BakeProp>,
 ) -> Result<(), Fail> {
-    // SAFETY: `bc.scene()` is the source `ufbx_scene` `bake_anim_imp` stored into
-    // `bc`, live for the bake; this `unsafe fn` requires `element_id` to be one
-    // of that scene's element ids, so the slot is in bounds of `elements` and
-    // holds a stored `*mut Element` into the scene's own element buffer, which
-    // carries write-capable provenance for a `Mut` view.
-    let element: &View<Element> = unsafe {
-        View::<Element>::from_ptr(
-            *((*bc.scene()).elements.data as *const *mut Element).add(element_id as usize),
-        )
-    };
+    let element: &View<Element, Const> = bc
+        .scene_view()
+        .elements_view()
+        .ref_at(element_id as usize)
+        .view();
     if element.type_() as u32 == ElementType::Node as u32 && !bc.opts_view().skip_node_transforms()
     {
-        // SAFETY: `element_id` is this fn's own scene-element parameter;
-        // `props` already carries the bake-prop run contract.
-        unsafe { bake_node(bc, element_id, props) }?;
+        bake_node(bc, element_id, props)?;
     }
 
     let mut begin: usize = 0;
@@ -7378,53 +6111,39 @@ pub(crate) unsafe fn bake_element(
         // Don't bake transform related props for nodes unless specifically requested
         if element.type_() as u32 == ElementType::Node as u32
             && !bc.opts_view().bake_transform_props()
-            && in_list(&TRANSFORM_PROPS.0, prop_name)
+            && in_list(&TRANSFORM_PROPS, prop_name)
         {
             begin = end;
             continue;
         }
 
-        // SAFETY: `element` is the live scene element and `prop_name` is one of
-        // its interned NUL-terminated property names. The bounded sub-run
-        // carries the former `props + begin, end - begin` contract.
-        unsafe {
-            bake_anim_prop(
-                bc,
-                element.get(),
-                prop_name,
-                props.subrun(begin, end - begin),
-            )
-        }?;
+        bake_anim_prop(
+            bc,
+            element,
+            props.at(begin).prop_name_view(),
+            props.subrun(begin, end - begin),
+        )?;
         begin = end;
     }
 
     let num_props: usize = bc.tmp_props_view().num_items();
     if num_props > 0 {
-        let baked_elem: *mut BakedElement = bc.tmp_elements_view().push_zero::<BakedElement>(1);
-        ufbxi_check_err!(bc.error_view(), !baked_elem.is_null(), "baked_elem");
+        let baked_elem = bc.tmp_elements_view().push_zero_one::<BakedElement>();
+        ufbxi_check_err!(bc.error_view(), baked_elem.is_some(), "baked_elem");
+        let baked_elem = baked_elem.unwrap();
 
-        // SAFETY: `baked_elem` is the non-null (checked) zeroed
-        // `ufbx_baked_element` just pushed onto `bc.tmp_elements`; `bc.tmp_props`
-        // holds `num_props` items (read just above), which is what the pop moves
-        // into `bc.result`.
-        unsafe {
-            (*baked_elem).element_id = element.element_id();
-            (*baked_elem).props.count = num_props;
-            (*baked_elem).props.data = bc
-                .result_view()
-                .push_pop::<BakedProp>(bc.tmp_props_view(), num_props);
-        }
+        baked_elem.set_element_id(element.element_id());
         ufbxi_check_err!(
             bc.error_view(),
-            // SAFETY: `baked_elem` is the live pushed element, just written.
-            !unsafe { (*baked_elem).props.data }.is_null(),
+            baked_elem
+                .props_view()
+                .push_pop(bc.result_view(), bc.tmp_props_view(), num_props),
             "baked_elem->props.data"
         );
     }
 
     Ok(())
 }
-
 // ufbx.c:27675-27680 `ufbxi_baked_node_less`
 #[cfg(feature = "baking")]
 #[inline(never)]
@@ -7446,75 +6165,53 @@ pub(crate) fn baked_element_less(
 #[cfg(feature = "baking")]
 #[inline(never)]
 pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
-    let anim: *const Anim = bc.anim();
-    // SAFETY: `bc.scene()` is the live scene the bake context was built around
-    // (bc construction invariant) — live and unmoved for the whole bake. The
-    // bake only READS the scene (C takes it as `const ufbx_scene *`), so the
-    // frozen `Const` tag its `*const` provenance admits is adequate.
-    let scene: &View<Scene, Const> = unsafe { View::<Scene, Const>::from_ptr(bc.scene()) };
+    let anim: &View<Anim, Const> = bc.anim_view();
+    let scene: &View<Scene, Const> = bc.scene_view();
 
     if !bc.opts_view().skip_node_transforms() {
-        // Both arrays hold one slot per scene node, so a node's `typed_id`
-        // indexes them.
-        bc.set_baked_nodes(
-            bc.result_view()
-                .push_zero::<*mut BakedNode>(scene.nodes().count),
-        );
+        // The slots start out zeroed: no node is baked (`None`) or to be baked.
+        let baked_nodes = bc
+            .result_view()
+            .push_zero_run::<Option<Ref<BakedNode>>>(scene.nodes().count);
+        ufbxi_check_err!(bc.error_view(), baked_nodes.is_some(), "bc->baked_nodes");
+        bc.baked_nodes_view().set_run(baked_nodes.unwrap());
+        let nodes_to_bake = bc.result_view().push_zero_run::<bool>(scene.nodes().count);
         ufbxi_check_err!(
             bc.error_view(),
-            !bc.baked_nodes().is_null(),
-            "bc->baked_nodes"
-        );
-        bc.set_nodes_to_bake(bc.result_view().push_zero::<bool>(scene.nodes().count));
-        ufbxi_check_err!(
-            bc.error_view(),
-            !bc.nodes_to_bake().is_null(),
+            nodes_to_bake.is_some(),
             "bc->nodes_to_bake"
         );
+        bc.nodes_to_bake_view().set_run(nodes_to_bake.unwrap());
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_anim_layer, p_layer, anim->layers)`
-    // SAFETY: `bc.anim()` is the live anim being baked (bc construction
-    // invariant), so its `layers` run and every layer's `anim_props` run are
-    // the scene's own contiguous lists. `prop` is a fresh non-null push onto
-    // bc's own tmp-bake-props stack. `nodes_to_bake` holds one slot per scene
-    // node, so a node element's `typed_id` is in bounds of it.
-    unsafe {
-        let mut p_layer: *mut *mut AnimLayer = (*anim).layers.data as *mut *mut AnimLayer;
-        let p_layer_end: *mut *mut AnimLayer = add_ptr(p_layer, (*anim).layers.count);
-        while p_layer != p_layer_end {
-            let layer: *mut AnimLayer = *p_layer;
+    let layers = anim.layers_view();
+    for layer_ix in 0..layers.count() {
+        let layer: &View<AnimLayer, Const> = layers.ref_at(layer_ix).view();
+        // C: `ufbxi_for_list(ufbx_anim_prop, anim_prop, layer->anim_props)`
+        for anim_prop in Run::from_list(layer.anim_props_view()).iter() {
+            let prop = bc.tmp_bake_props_view().push_one::<BakeProp>();
+            ufbxi_check_err!(bc.error_view(), prop.is_some(), "prop");
+            let prop = prop.unwrap();
 
-            // C: `ufbxi_for_list(ufbx_anim_prop, anim_prop, layer->anim_props)`
-            let mut anim_prop: *mut AnimProp = (*layer).anim_props.data as *mut AnimProp;
-            let anim_prop_end: *mut AnimProp = add_ptr(anim_prop, (*layer).anim_props.count);
-            while anim_prop != anim_prop_end {
-                let prop: *mut BakeProp = bc.tmp_bake_props_view().push::<BakeProp>(1);
-                ufbxi_check_err!(bc.error_view(), !prop.is_null(), "prop");
-
-                // The anim prop's `element` is a stored `Ref` into the scene's own
-                // element buffer, so it carries write-capable provenance.
-                let element: &View<Element> =
-                    ptr::read(&raw const (*anim_prop).element).view::<Mut>();
-
-                // Sort nodes by `typed_id` to make sure we process them in order.
-                if element.type_() as u32 == ElementType::Node as u32 {
-                    if !bc.nodes_to_bake().is_null() {
-                        *bc.nodes_to_bake().add(element.typed_id() as usize) = true;
-                    }
-                    (*prop).sort_id = element.typed_id();
-                } else {
-                    (*prop).sort_id = u32::MAX;
+            let element: &View<Element, Const> = anim_prop.element().view();
+            let sort_id: u32 = if element.type_() as u32 == ElementType::Node as u32 {
+                if !bc.nodes_to_bake_view().data().is_null() {
+                    bc.nodes_to_bake_view()
+                        .at(element.typed_id() as usize)
+                        .write_value(true);
                 }
+                element.typed_id()
+            } else {
+                u32::MAX
+            };
 
-                (*prop).element_id = element.element_id();
-                (*prop).prop_name = (*anim_prop).prop_name.data;
-                (*prop).anim_value = ptr::read(&raw const (*anim_prop).anim_value).ptr();
-
-                anim_prop = anim_prop.add(1);
-            }
-
-            p_layer = p_layer.add(1);
+            prop.write_value(BakeProp {
+                sort_id,
+                element_id: element.element_id(),
+                prop_name: anim_prop.prop_name_view(),
+                anim_value: anim_prop.anim_value(),
+            });
         }
     }
 
@@ -7533,46 +6230,34 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
     // Pre-bake layer weight times
     if !bc.opts_view().ignore_layer_weight_animation() {
         let mut has_weight_times: bool = false;
-        // C: `ufbxi_for(ufbxi_bake_prop, prop, props, num_props)`
-        // Each entry's `element_id` was copied from a live scene element, so it
-        // indexes the scene's own `elements` list.
-        unsafe {
-            for prop in props.iter() {
-                if prop.prop_name() != sp::Weight.as_ptr() {
-                    continue;
-                }
-                let element: &View<Element> = View::<Element>::from_ptr(
-                    *(scene.elements().data as *const *mut Element).add(prop.element_id() as usize),
-                );
-                if element.type_() as u32 == ElementType::AnimLayer as u32 {
-                    bake_times(bc, prop.anim_value_view(), true, 0)?;
-                    has_weight_times = true;
-                }
+        for prop in props.iter() {
+            if prop.prop_name() != sp::Weight.as_ptr() {
+                continue;
+            }
+            let element: &View<Element, Const> = scene
+                .elements_view()
+                .ref_at(prop.element_id() as usize)
+                .view();
+            if element.type_() as u32 == ElementType::AnimLayer as u32 {
+                // C: `ufbxi_check_err(&bc->error, ufbxi_bake_times(bc, prop->anim_value, true, 0));`
+                bake_times(bc, prop.anim_value_view(), true, 0)?;
+                has_weight_times = true;
             }
         }
 
         if has_weight_times {
             // C: `ufbxi_bake_time_list weight_times = { 0 };`
-            let mut weight_times: BakeTimeList = crate::native::zeroed::zeroed();
+            let mut weight_times: Run<'_, BakeTime> = Run::empty();
             finalize_bake_times(bc, &mut weight_times)?;
 
-            let count = weight_times.count;
-            // SAFETY: `finalize_bake_times` filled `weight_times` with a run of
-            // exactly `count` `ufbxi_bake_time` items live in bc's own
-            // `tmp_prop` buf. The checked copy is an initialized, stable run in
-            // bc's `tmp` buffer for every use of the published descriptor.
-            let layer_weight_times = unsafe {
-                let data = bc
-                    .tmp_view()
-                    .push_copy_raw::<BakeTime>(count, weight_times.data);
-                ufbxi_check_err!(
-                    bc.error_view(),
-                    !data.is_null(),
-                    "bc->layer_weight_times.data"
-                );
-                BakeTimeList::from_raw_parts(data, count)
-            };
-            bc.layer_weight_times_view().set(layer_weight_times);
+            let layer_weight_times = bc.tmp_view().push_copy_run(weight_times);
+            ufbxi_check_err!(
+                bc.error_view(),
+                layer_weight_times.is_some(),
+                "bc->layer_weight_times.data"
+            );
+            bc.layer_weight_times_view()
+                .set_run(layer_weight_times.unwrap());
 
             buf_clear(bc.tmp_prop_view());
         }
@@ -7585,9 +6270,7 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
         while end < props.len() && props.at(end).element_id() == element_id {
             end += 1;
         }
-        // SAFETY: `element_id` came from a live scene element while collecting
-        // this run; the bounded sub-run carries the property-span contract.
-        unsafe { bake_element(bc, element_id, props.subrun(begin, end - begin)) }?;
+        bake_element(bc, element_id, props.subrun(begin, end - begin))?;
         begin = end;
     }
 
@@ -7596,39 +6279,28 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
 
     // Pops bc's node stack into bc's result buf; `num_nodes` is that stack's
     // own item count, so the pop is exact.
-    let nodes = bc
-        .result_view()
-        .push_pop::<BakedNode>(bc.tmp_nodes_view(), num_nodes);
-    ufbxi_check_err!(bc.error_view(), !nodes.is_null(), "bc->bake.nodes.data");
-
-    // Pops bc's element stack into bc's result buf; `num_elements` is that
-    // stack's own item count, so the pop is exact.
-    let elements = bc
-        .result_view()
-        .push_pop::<BakedElement>(bc.tmp_elements_view(), num_elements);
     ufbxi_check_err!(
         bc.error_view(),
-        !elements.is_null(),
+        bc.bake_view()
+            .nodes_view()
+            .push_pop(bc.result_view(), bc.tmp_nodes_view(), num_nodes),
+        "bc->bake.nodes.data"
+    );
+    ufbxi_check_err!(
+        bc.error_view(),
+        bc.bake_view().elements_view().push_pop(
+            bc.result_view(),
+            bc.tmp_elements_view(),
+            num_elements
+        ),
         "bc->bake.elements.data"
     );
 
-    // SAFETY: both runs are the fresh non-null initialized pops just checked
-    // and remain stable in the result buffer for the finished baked animation.
-    // The sorts cover their respective complete published runs; neither
-    // comparator takes user data, so the null `user` is what they expect.
-    unsafe {
-        bc.bake_view()
-            .nodes_view()
-            .set(List::from_raw_parts(nodes, num_nodes));
-        bc.bake_view()
-            .elements_view()
-            .set(List::from_raw_parts(elements, num_elements));
-        unstable_sort_run(Run::from_list(bc.bake_view().nodes_view()), baked_node_less);
-        unstable_sort_run(
-            Run::from_list(bc.bake_view().elements_view()),
-            baked_element_less,
-        );
-    }
+    unstable_sort_run(Run::from_list(bc.bake_view().nodes_view()), baked_node_less);
+    unstable_sort_run(
+        Run::from_list(bc.bake_view().elements_view()),
+        baked_element_less,
+    );
 
     if bc.time_min() < bc.time_max() {
         bc.bake_view().set_key_time_min(bc.time_min());
@@ -7648,7 +6320,10 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
 // ufbx.c:27795-27853 `ufbxi_bake_anim_imp`
 #[cfg(feature = "baking")]
 #[inline(never)]
-pub(crate) unsafe fn bake_anim_imp(bc: &BakeContext, anim: *const Anim) -> Result<(), Fail> {
+pub(crate) fn bake_anim_imp<'a>(
+    bc: &BakeContext<'a>,
+    anim: &'a View<Anim, Const>,
+) -> Result<(), Fail> {
     if bc.opts_view().resample_rate() <= 0.0 {
         bc.opts_view().set_resample_rate(30.0);
     }
@@ -7665,16 +6340,9 @@ pub(crate) unsafe fn bake_anim_imp(bc: &BakeContext, anim: *const Anim) -> Resul
         bc.opts_view().set_key_reduction_passes(4);
     }
 
-    // SAFETY: `anim` is the caller's live `ufbx_anim` — this `unsafe fn`'s
-    // raw-pointer contract — and baking only reads it, so the frozen `Const`
-    // tag stays valid through its uses below.
-    let anim_view: &View<Anim, Const> = unsafe { View::<Anim, Const>::from_ptr(anim) };
-
-    if bc.opts_view().trim_start_time() && anim_view.time_begin() > 0.0 {
-        // SAFETY: `bc.scene()` is the source `ufbx_scene` the bake context was
-        // built around, live for the bake.
+    if bc.opts_view().trim_start_time() && anim.time_begin() > 0.0 {
         bc.set_ktime_offset(
-            -anim_view.time_begin() * unsafe { (*bc.scene()).metadata.ktime_second as f64 },
+            -anim.time_begin() * bc.scene_view().metadata_view().ktime_second() as f64,
         );
     }
 
@@ -7693,13 +6361,7 @@ pub(crate) unsafe fn bake_anim_imp(bc: &BakeContext, anim: *const Anim) -> Resul
             Some(bc.opts_view().result_allocator_view()),
             c"result",
         );
-    }
 
-    // SAFETY: all buffers below are empty fields of the stable bake context.
-    // `result` uses the initialized result allocator and every scratch buffer
-    // uses the initialized temp allocator; each allocator outlives buffer use
-    // and teardown, and result chunks move with allocator state into the imp.
-    unsafe {
         bc.result_view().set_unordered(true);
         bc.result_view().set_ator(bc.ator_result_mut_ptr());
 
@@ -7719,33 +6381,32 @@ pub(crate) unsafe fn bake_anim_imp(bc: &BakeContext, anim: *const Anim) -> Resul
     }
 
     bc.set_anim(anim);
-    if anim_view.time_begin() < anim_view.time_end() {
-        bc.set_time_begin(anim_view.time_begin());
-        bc.set_time_end(anim_view.time_end());
+    if anim.time_begin() < anim.time_end() {
+        bc.set_time_begin(anim.time_begin());
+        bc.set_time_end(anim.time_end());
     }
     bc.set_time_min(math::INFINITY);
     bc.set_time_max(-math::INFINITY);
 
-    bc.set_imp(bc.result_view().push::<BakedAnimImp>(1));
-    ufbxi_check_err!(bc.error_view(), !bc.imp().is_null(), "bc->imp");
+    let imp = bc.result_view().push_one::<BakedAnimImp>();
+    ufbxi_check_err!(bc.error_view(), imp.is_some(), "bc->imp");
+    let imp: &View<BakedAnimImp> = imp.unwrap();
+    bc.set_imp(imp.get());
+    // Expose the wide allocation so the `BakedAnim` refcount path can recover this header
+    // from a (possibly narrowed) public `&BakedAnim` pointer via exposed provenance.
+    (imp.get() as *mut u8).expose_provenance();
 
-    // Expose the wide allocation so `get_imp` can recover this header from a
-    // (possibly narrowed) public `&BakedAnim` pointer via exposed provenance.
-    (bc.imp() as *mut u8).expose_provenance();
-
+    // C: `ufbxi_check_err(&bc->error, ufbxi_bake_anim(bc));`
     bake_anim(bc)?;
 
-    // SAFETY (this fn's remaining `*bc.imp()` accesses): `bc.imp()` is the
-    // non-null (checked above) `ufbxi_baked_anim_imp` pushed into `bc`'s result
-    // buffer, so every projection below addresses that live allocation's own
-    // fields; `init_ref` sets up its `refcount` with no parent.
+    // SAFETY: the refcount is a field of the live header pushed above.
     unsafe {
         init_ref(
-            &raw mut (*bc.imp()).refcount,
+            imp.refcount_view().get(),
             BAKED_ANIM_IMP_MAGIC,
             ptr::null_mut(),
-        );
-    }
+        )
+    };
 
     bc.bake_view()
         .metadata_view()
@@ -7760,19 +6421,10 @@ pub(crate) unsafe fn bake_anim_imp(bc: &BakeContext, anim: *const Anim) -> Resul
         .metadata_view()
         .set_temp_allocs(bc.ator_tmp_view().num_allocs());
 
-    // SAFETY: as above — `bc.imp()` is the live pushed header.
-    unsafe { (*bc.imp()).magic = BAKED_ANIM_IMP_MAGIC };
-    // C: `bc->imp->bake = bc->bake;` (struct assignment)
-    // SAFETY: the copy source is `bc`'s own `bake` field (live for the borrow)
-    // and the destination is the pushed header's own `bake` field; the bake
-    // context and the pushed header are distinct allocations. The moved-out
-    // result allocator and buffer then take ownership in that header's refcount,
-    // which `init_ref` set up.
-    unsafe {
-        ptr::copy_nonoverlapping(bc.bake_mut_ptr(), &raw mut (*bc.imp()).bake, 1);
-        (*bc.imp()).refcount.ator = bc.ator_result();
-        (*bc.imp()).refcount.buf = bc.take_result();
-    }
+    imp.set_magic(BAKED_ANIM_IMP_MAGIC);
+    imp.bake_view().write_value(bc.bake_view().copied());
+    imp.refcount_view().set_ator(bc.ator_result());
+    imp.refcount_view().set_buf(bc.take_result());
 
     Ok(())
 }

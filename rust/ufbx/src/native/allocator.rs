@@ -17,7 +17,7 @@
 use core::ffi::{c_void, CStr};
 use core::mem::size_of;
 
-use crate::generated::{Error, RawAllocatorOpts};
+use crate::generated::{Error, RawAllocator, RawAllocatorOpts};
 use crate::native::error::{
     ufbxi_check_return_err, ufbxi_check_return_err_msg, ufbxi_fmt_err_info, ufbxi_report_err_msg,
 };
@@ -196,6 +196,17 @@ impl AllocatorView {
         view_read!(self, name)
     }
 
+    /// C: `ator->ator.allocator`, the user's callback table.
+    #[inline(always)]
+    fn callbacks(&self) -> RawAllocator {
+        view_read!(self, ator).allocator
+    }
+    /// C: `ator->name` as a `%s` argument.
+    fn name_arg(&self) -> crate::native::printf::PrintArg<'static> {
+        // SAFETY: `ufbxi_init_ator` stores a `'static` NUL-terminated string.
+        unsafe { crate::native::printf::PrintArg::c_str(self.name()) }
+    }
+
     /// Publish the error sink used by allocator failure paths.
     ///
     /// # Safety
@@ -269,22 +280,7 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
             "total <= ator->max_size - ator->current_size",
             "Memory limit exceeded"
         );
-        // SAFETY: `ator.error()` is the allocator's own error slot, non-null on
-        // any failing-allocation path, so this is a write-capable mint of it.
-        // C requires that too: the `ufbxi_report_err_msg!` just above bottoms
-        // out in `ufbxi_fail_imp_err`, which reads `err->description.data`
-        // unguarded (ufbx.c:3418). `ufbxi_init_ator` (ufbx.c:6934) only ever
-        // stores a real error slot; the `ator.error = NULL` stores
-        // (ufbx.c:25477, 26424) back retained, free-only refcount buffers
-        // whose allocator never allocates. `ator.name()` is its NUL-terminated
-        // allocator name, the `PrintArg::c_str` contract.
-        unsafe {
-            ufbxi_fmt_err_info!(
-                Some(ator.error_view()),
-                "%s",
-                crate::native::printf::PrintArg::c_str(ator.name())
-            )
-        };
+        ufbxi_fmt_err_info!(Some(ator.error_view()), "%s", ator.name_arg());
         return core::ptr::null_mut();
     }
     if !(ator.num_allocs() < ator.max_allocs()) {
@@ -293,68 +289,28 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
             "ator->num_allocs < ator->max_allocs",
             "Allocation limit exceeded"
         );
-        // SAFETY: `ator.error()` is the allocator's own error slot, non-null on
-        // any failing-allocation path, so this is a write-capable mint of it.
-        // C requires that too: the `ufbxi_report_err_msg!` just above bottoms
-        // out in `ufbxi_fail_imp_err`, which reads `err->description.data`
-        // unguarded (ufbx.c:3418). `ufbxi_init_ator` (ufbx.c:6934) only ever
-        // stores a real error slot; the `ator.error = NULL` stores
-        // (ufbx.c:25477, 26424) back retained, free-only refcount buffers
-        // whose allocator never allocates. `ator.name()` is its NUL-terminated
-        // allocator name, the `PrintArg::c_str` contract.
-        unsafe {
-            ufbxi_fmt_err_info!(
-                Some(ator.error_view()),
-                "%s",
-                crate::native::printf::PrintArg::c_str(ator.name())
-            )
-        };
+        ufbxi_fmt_err_info!(Some(ator.error_view()), "%s", ator.name_arg());
         return core::ptr::null_mut();
     }
     ator.set_num_allocs(ator.num_allocs() + 1);
 
     let ptr: *mut c_void;
-    // SAFETY (this dispatch chain): the view is minted over a live, unmoved
-    // `Allocator` (its `from_ptr` mint invariant); the callback and `user`
-    // slots are reached as raw field places through `get()` — no reference to
-    // the containing struct is formed.
-    if let Some(alloc_fn) = unsafe { (*ator.get()).ator.allocator.alloc_fn } {
+    let cb = ator.callbacks();
+    if let Some(alloc_fn) = cb.alloc_fn {
         // SAFETY: `alloc_fn` is invoked with the `user` pointer stored beside it
         // in the same `ufbx_allocator` — the user-callback pairing contract.
-        ptr = unsafe { alloc_fn((*ator.get()).ator.allocator.user, total) };
-    } else if let Some(realloc_fn) = unsafe { (*ator.get()).ator.allocator.realloc_fn } {
+        ptr = unsafe { alloc_fn(cb.user, total) };
+    } else if let Some(realloc_fn) = cb.realloc_fn {
         // SAFETY: `realloc_fn` paired with its own `user` pointer; a null old
         // block of size 0 is the allocate form of the realloc callback.
-        ptr = unsafe {
-            realloc_fn(
-                (*ator.get()).ator.allocator.user,
-                core::ptr::null_mut(),
-                0,
-                total,
-            )
-        };
+        ptr = unsafe { realloc_fn(cb.user, core::ptr::null_mut(), 0, total) };
     } else {
         ptr = ufbx_malloc(total);
     }
 
     if ptr.is_null() {
         ufbxi_report_err_msg!(ator.error_view(), "ptr", "Out of memory");
-        // SAFETY: `ator.error()` is the allocator's own error slot, non-null on
-        // any failing-allocation path, so this is a write-capable mint of it.
-        // C requires that too: the `ufbxi_report_err_msg!` just above bottoms
-        // out in `ufbxi_fail_imp_err`, which reads `err->description.data`
-        // unguarded (ufbx.c:3418). `ufbxi_init_ator` (ufbx.c:6934) only ever
-        // stores a real error slot; the `ator.error = NULL` stores
-        // (ufbx.c:25477, 26424) back retained, free-only refcount buffers
-        // whose allocator never allocates. `ator.name()` is its NUL-terminated
-        // allocator name, the `PrintArg::c_str` contract.
-        unsafe {
-            ufbxi_fmt_err_info!(
-                Some(ator.error_view()),
-                "%s",
-                crate::native::printf::PrintArg::c_str(ator.name())
-            )
-        };
+        ufbxi_fmt_err_info!(Some(ator.error_view()), "%s", ator.name_arg());
         return core::ptr::null_mut();
     }
     ufbx_assert!(is_aligned_mask(ptr, size_align_mask(total)));
@@ -447,40 +403,30 @@ pub(crate) unsafe fn realloc_size(
     ator.set_num_allocs(ator.num_allocs() + 1);
 
     let ptr: *mut c_void;
-    // SAFETY (this dispatch chain): the view is minted over a live, unmoved
-    // `Allocator` (its `from_ptr` mint invariant); every callback slot and
-    // `user` read is reached as a raw field place through `get()` — no
-    // reference to the containing struct is formed — and each callback is
-    // invoked with the `user` pointer stored beside it in the same
-    // `ufbx_allocator` (the user-callback pairing contract).
-    if let Some(realloc_fn) = unsafe { (*ator.get()).ator.allocator.realloc_fn } {
-        ptr = unsafe { realloc_fn((*ator.get()).ator.allocator.user, old_ptr, old_total, total) };
-    } else if let Some(alloc_fn) = unsafe { (*ator.get()).ator.allocator.alloc_fn } {
-        // Use user-provided alloc_fn() and free_fn()
-        ptr = unsafe { alloc_fn((*ator.get()).ator.allocator.user, total) };
-        if !ptr.is_null() {
-            // SAFETY: `old_ptr` is valid for reads of `old_total` bytes (a live
-            // block of this allocator, per this fn's `old_ptr`/`old_n`
-            // contract); `copy_nonoverlapping` is an untyped copy, so a
-            // partially-initialized old block is fine. `ptr` is a distinct
-            // fresh writable block of `total` bytes, with `total >= old_total`
-            // because the only live caller (`grow_array_size`) never shrinks —
-            // a shrinking call through this branch would copy past the new
-            // block, mirroring the same latent assumption of the C-parity
-            // `memcpy` (ufbx.c:3730). Two live allocations cannot overlap.
-            unsafe {
-                core::ptr::copy_nonoverlapping(old_ptr as *const u8, ptr as *mut u8, old_total)
-            };
+    let cb = ator.callbacks();
+    // SAFETY: each callback is invoked with the `user` pointer stored beside it
+    // in the same `ufbx_allocator`. `old_ptr` is a live block of `old_total` bytes
+    // that came from the same callbacks (or from libc without any), per this fn's
+    // contract, and is not used after its release. In the copy `ptr` is a distinct
+    // fresh block of `total` bytes, with `total >= old_total` because the only
+    // live caller (`grow_array_size`) never shrinks — a shrinking call through
+    // this branch would copy past the new block, mirroring the same latent
+    // assumption of the C-parity `memcpy` (ufbx.c:3730).
+    unsafe {
+        if let Some(realloc_fn) = cb.realloc_fn {
+            ptr = realloc_fn(cb.user, old_ptr, old_total, total);
+        } else if let Some(alloc_fn) = cb.alloc_fn {
+            // Use user-provided alloc_fn() and free_fn()
+            ptr = alloc_fn(cb.user, total);
+            if !ptr.is_null() {
+                core::ptr::copy_nonoverlapping(old_ptr as *const u8, ptr as *mut u8, old_total);
+            }
+            if let Some(free_fn) = cb.free_fn {
+                free_fn(cb.user, old_ptr, old_total);
+            }
+        } else {
+            ptr = ufbx_realloc(old_ptr, old_total, total);
         }
-        if let Some(free_fn) = unsafe { (*ator.get()).ator.allocator.free_fn } {
-            // SAFETY: `old_ptr`/`old_total` describe the live block being
-            // replaced, allocated through this same callback set.
-            unsafe { free_fn((*ator.get()).ator.allocator.user, old_ptr, old_total) };
-        }
-    } else {
-        // SAFETY: `old_ptr` is a live block from the default libc allocator
-        // (this branch is taken only when no user callbacks are installed).
-        ptr = unsafe { ufbx_realloc(old_ptr, old_total, total) };
     }
 
     ufbxi_check_return_err_msg!(
@@ -535,27 +481,22 @@ pub(crate) unsafe fn free_size(ator: &AllocatorView, size: usize, ptr: *mut c_vo
 
     ator.set_current_size(ator.current_size() - total);
 
-    // SAFETY (this dispatch chain): the view is minted over a live, unmoved
-    // `Allocator` (its `from_ptr` mint invariant); every callback slot and
-    // `user` read is reached as a raw field place through `get()` — no
-    // reference to the containing struct is formed — and each callback is
-    // invoked with the `user` pointer stored beside it in the same
-    // `ufbx_allocator` (the user-callback pairing contract). `ptr`/`total`
-    // describe the live block the caller hands over for release.
-    if unsafe {
-        (*ator.get()).ator.allocator.alloc_fn.is_some()
-            || (*ator.get()).ator.allocator.realloc_fn.is_some()
-    } {
-        // Don't call default free() if there is an user-provided `alloc_fn()`
-        if let Some(free_fn) = unsafe { (*ator.get()).ator.allocator.free_fn } {
-            unsafe { free_fn((*ator.get()).ator.allocator.user, ptr, total) };
-        } else if let Some(realloc_fn) = unsafe { (*ator.get()).ator.allocator.realloc_fn } {
-            unsafe { realloc_fn((*ator.get()).ator.allocator.user, ptr, total, 0) };
+    let cb = ator.callbacks();
+    // SAFETY: each callback is invoked with the `user` pointer stored beside it
+    // in the same `ufbx_allocator`, and `ptr`/`total` describe the live block the
+    // caller hands over for release, which came from the same callbacks, or from
+    // libc if there are none.
+    unsafe {
+        if cb.alloc_fn.is_some() || cb.realloc_fn.is_some() {
+            // Don't call default free() if there is an user-provided `alloc_fn()`
+            if let Some(free_fn) = cb.free_fn {
+                free_fn(cb.user, ptr, total);
+            } else if let Some(realloc_fn) = cb.realloc_fn {
+                realloc_fn(cb.user, ptr, total, 0);
+            }
+        } else {
+            ufbx_free(ptr, total);
         }
-    } else {
-        // SAFETY: with no user callbacks installed the block came from the
-        // default libc allocator.
-        unsafe { ufbx_free(ptr, total) };
     }
 }
 
@@ -597,31 +538,24 @@ pub(crate) unsafe fn grow_array_size(
         ator.set_num_allocs(ator.num_allocs() + 1);
     }
 
-    // SAFETY: `p_cap` points at the caller's live `usize` capacity slot — the
-    // raw-pointer contract of this `unsafe fn`.
-    if n <= unsafe { *p_cap } {
-        return true;
-    }
-    // SAFETY: `p_ptr` points at the caller's live `T *` slot (C: `void *p_ptr`
-    // read as `*(void**)p_ptr`), so it is readable as a `*mut c_void`.
-    let ptr: *mut c_void = unsafe { *(p_ptr as *mut *mut c_void) };
-    // SAFETY: `p_cap` as above.
-    let old_n = unsafe { *p_cap };
-    if old_n >= n {
-        return true;
-    }
-    let new_n = max_sz(old_n.wrapping_mul(2), n);
-    // SAFETY: `ptr`/`old_n` are the caller's pointer/capacity pair — either a
-    // live block of this allocator or `(null, 0)` for a fresh array, which
-    // `realloc_size` routes to plain allocation without reading `ptr` — which
-    // is exactly the `old_ptr`/`old_n` contract of `realloc_size`.
-    let new_ptr = unsafe { realloc_size(ator, size, ptr, old_n, new_n) };
-    if new_ptr.is_null() {
-        return false;
-    }
-    // SAFETY: `p_ptr`/`p_cap` are the caller's live slots, writable per the fn
-    // contract, and are updated together to keep pointer and capacity in sync.
+    // SAFETY: `p_ptr`/`p_cap` are the caller's live, writable slots (C: `void
+    // *p_ptr` accessed as `*(void**)p_ptr`). Their values are either a live block
+    // of this allocator or `(null, 0)`, which is the `old_ptr`/`old_n` contract of
+    // `realloc_size`, and they are updated together.
     unsafe {
+        if n <= *p_cap {
+            return true;
+        }
+        let ptr: *mut c_void = *(p_ptr as *mut *mut c_void);
+        let old_n = *p_cap;
+        if old_n >= n {
+            return true;
+        }
+        let new_n = max_sz(old_n.wrapping_mul(2), n);
+        let new_ptr = realloc_size(ator, size, ptr, old_n, new_n);
+        if new_ptr.is_null() {
+            return false;
+        }
         *(p_ptr as *mut *mut c_void) = new_ptr;
         *p_cap = new_n;
     }
@@ -648,17 +582,11 @@ pub(crate) unsafe fn grow_array_size(
 pub(crate) unsafe fn free_ator(ator: &AllocatorView) {
     ufbx_assert!(ator.current_size() == 0);
 
-    // SAFETY: the view is minted over a live, unmoved `Allocator` (its
-    // `from_ptr` mint invariant); the callback slot is reached as a raw field
-    // place through `get()` — no reference to the containing struct is formed.
-    let free_fn = unsafe { (*ator.get()).ator.allocator.free_allocator_fn };
-    if let Some(free_fn) = free_fn {
-        // SAFETY: same mint invariant; the `user` slot sits beside the callback
-        // in the same `ufbx_allocator`, reached as a raw field place.
-        let user = unsafe { (*ator.get()).ator.allocator.user };
+    let cb = ator.callbacks();
+    if let Some(free_fn) = cb.free_allocator_fn {
         // SAFETY: `free_allocator_fn` is invoked with the `user` pointer stored
         // beside it in the same `ufbx_allocator` — the callback pairing contract.
-        unsafe { free_fn(user) };
+        unsafe { free_fn(cb.user) };
     }
 }
 
@@ -818,56 +746,54 @@ pub(crate) unsafe fn init_ator<M: Mode>(
     name: &'static CStr,
 ) {
     // C: `ufbx_allocator_opts zero_opts;` + `memset` in the null branch only.
-    let mut zero_opts = core::mem::MaybeUninit::<RawAllocatorOpts>::uninit();
-    let opts: *const RawAllocatorOpts = match opts {
-        Some(opts) => opts.as_ptr(),
-        None => {
-            // SAFETY: `zero_opts` is a local `MaybeUninit<RawAllocatorOpts>`, so the
-            // destination is one properly aligned, writable `RawAllocatorOpts` slot.
-            unsafe { core::ptr::write_bytes(zero_opts.as_mut_ptr(), 0, 1) };
-            zero_opts.as_ptr()
-        }
+    let opts: RawAllocatorOpts = match opts {
+        Some(opts) => opts.copied(),
+        None => crate::native::zeroed::zeroed(),
     };
 
     // `opts` is either passed in or `zero_opts`.
     // cppcheck-suppress uninitvar
-    // C: `ator->ator = *opts` — struct assignment (memcpy; `RawAllocatorOpts` is `Copy`).
-    let a = ator.get();
-    // SAFETY: `a` addresses the live, unmoved `Allocator` the view was minted
-    // over, with write-capable provenance (the `View::from_ptr` mint
-    // invariant); every write below lands in ONE field of it reached as a raw
-    // place, so no reference to the containing struct is formed and no
-    // whole-value validity is asserted. The reads through `opts` touch the
-    // caller's `RawAllocatorOpts`, live for the view's lifetime and
-    // initialized by whoever built it (the per-leaf read discipline), or the
-    // `zero_opts` local zero-filled above.
-    unsafe {
-        (*a).ator = *opts;
-        (*a).error = error;
-        (*a).max_size = if (*opts).memory_limit != 0 {
-            (*opts).memory_limit
+    view_write!(ator, ator, opts);
+    view_write!(ator, error, error);
+    view_write!(
+        ator,
+        max_size,
+        if opts.memory_limit != 0 {
+            opts.memory_limit
         } else {
             usize::MAX
-        };
-        (*a).max_allocs = if (*opts).allocation_limit != 0 {
-            (*opts).allocation_limit
+        }
+    );
+    view_write!(
+        ator,
+        max_allocs,
+        if opts.allocation_limit != 0 {
+            opts.allocation_limit
         } else {
             usize::MAX
-        };
-        (*a).huge_size = if (*opts).huge_threshold != 0 {
-            (*opts).huge_threshold
+        }
+    );
+    view_write!(
+        ator,
+        huge_size,
+        if opts.huge_threshold != 0 {
+            opts.huge_threshold
         } else {
             0x100000
-        };
-        (*a).chunk_max = if (*opts).max_chunk_size != 0 {
-            (*opts).max_chunk_size
+        }
+    );
+    view_write!(
+        ator,
+        chunk_max,
+        if opts.max_chunk_size != 0 {
+            opts.max_chunk_size
         } else {
             0x1000000
-        };
-        // The `%s` reads in `alloc_size`/`realloc_size` walk to the literal's
-        // terminating NUL, which `&'static CStr` guarantees by construction.
-        (*a).name = name.as_ptr().cast::<u8>();
-    }
+        }
+    );
+    // The `%s` reads in `alloc_size`/`realloc_size` walk to the literal's
+    // terminating NUL, which `&'static CStr` guarantees by construction.
+    view_write!(ator, name, name.as_ptr().cast::<u8>());
 }
 
 #[cfg(test)]

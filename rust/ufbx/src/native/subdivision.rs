@@ -12,7 +12,7 @@
 use crate::generated::{
     Edge, Error, Face, Mesh, MeshPart, RawSubdivideOpts, SkinDeformer, SubdivisionBoundary,
     SubdivisionResult, SubdivisionWeight, SubdivisionWeightRange, TopoEdge, TopoFlags,
-    VertexAttrib, VertexReal, VertexVec3,
+    VertexAttrib, VertexReal,
 };
 #[cfg(not(feature = "subdivision"))]
 use crate::generated::{Error, Mesh, RawSubdivideOpts};
@@ -22,13 +22,13 @@ use crate::generated::{Vec2, Vec3, Vec4};
 use crate::native::allocator::{does_overflow, free, free_ator, grow_array, init_ator, Allocator};
 #[cfg(feature = "subdivision")]
 use crate::native::api::{
-    catch_topo_next_vertex_edge_run, catch_topo_prev_vertex_edge_run, compute_normals,
-    compute_topology, generate_normal_mapping, get_vertex_real, ZERO_VEC3,
+    catch_topo_next_vertex_edge_run, catch_topo_prev_vertex_edge_run, compute_normals_run,
+    generate_normal_mapping_run, get_vertex_real, ZERO_VEC3,
 };
 #[cfg(feature = "subdivision")]
-use crate::native::buf::{buf_free, push_size, Buf};
+use crate::native::buf::{buf_free, push_size, Buf, BufView};
 #[cfg(feature = "subdivision")]
-use crate::native::error::{fix_error_type, memcmp, ufbxi_check_err, ufbxi_check_return_err};
+use crate::native::error::{fix_error_type, memcmp_run, ufbxi_check_err, ufbxi_check_return_err};
 #[cfg(not(feature = "subdivision"))]
 use crate::native::error::{ufbxi_fmt_err_info, ufbxi_report_err_msg};
 #[cfg(feature = "subdivision")]
@@ -43,6 +43,8 @@ use crate::native::read::{finalize_mesh, patch_mesh_reals, ref_ptr, update_face_
 use crate::native::scene_process::finalize_mesh_material;
 #[cfg(feature = "subdivision")]
 use crate::native::string_pool::slow_normalize3;
+#[cfg(feature = "subdivision")]
+use crate::native::topology::compute_topology;
 use crate::native::view::view_project_mut;
 #[cfg(feature = "subdivision")]
 use crate::native::view::view_raw_mut;
@@ -56,7 +58,7 @@ use crate::prelude::{List, ListView, Real};
 #[cfg(feature = "subdivision")]
 use core::ffi::c_void;
 #[cfg(feature = "subdivision")]
-use core::mem::{size_of, MaybeUninit};
+use core::mem::size_of;
 
 // -- Subdivision
 
@@ -85,6 +87,11 @@ impl<M: Mode> View<SubdivideInput, M> {
 #[cfg(feature = "subdivision")]
 impl View<SubdivideInput> {
     #[inline(always)]
+    pub(crate) fn set_data(&self, data: *const c_void) {
+        view_write!(self, data, data)
+    }
+
+    #[inline(always)]
     pub(crate) fn set_weight(&self, weight: Real) {
         view_write!(self, weight, weight)
     }
@@ -106,17 +113,20 @@ pub(crate) type SubdivideSumFn = unsafe extern "C" fn(
 
 // ufbx.c:28930-28944 `ufbxi_subdivide_layer_input`
 // C: `sum_fn` is a possibly-NULL function pointer (`ufbxi_real_sum_fns[0]`),
-// hence `Option<...>` — the niche makes the layout identical.
+// hence `Option<...>`. The value buffer (C `const void *values`) and the corner
+// indices are runs, so every index into them is bounds-checked.
+//
+// Invariant: `values` holds elements of the type `sum_fn` reads and writes,
+// `stride` bytes each, and `sum_user` is what `sum_fn` expects as its `user`.
 #[cfg(feature = "subdivision")]
-#[repr(C)]
-pub(crate) struct SubdivideLayerInput {
+pub(crate) struct SubdivideLayerInput<'a> {
     pub sum_fn: Option<SubdivideSumFn>,
     pub sum_user: *mut c_void,
 
-    pub values: *const c_void,
+    pub values: Run<'a, u8, Const>,
     pub stride: usize,
 
-    pub indices: *const u32,
+    pub indices: Run<'a, u32, Const>,
 
     pub check_split_data: bool,
     pub ignore_indices: bool,
@@ -124,96 +134,41 @@ pub(crate) struct SubdivideLayerInput {
     pub boundary: SubdivisionBoundary,
 }
 
-// Mode-generic read accessors over a `SubdivideLayerInput` view: the struct is
-// read-only for the whole of `ufbxi_subdivide_layer`, so a `Const`-rooted view
-// serves every consumer.
 #[cfg(feature = "subdivision")]
-impl<M: Mode> View<SubdivideLayerInput, M> {
+impl<'a> SubdivideLayerInput<'a> {
+    /// C: `(const char*)input->values + index * stride`, with its `stride` bytes.
     #[inline(always)]
-    pub(crate) fn values(&self) -> *const c_void {
-        view_read_shared!(self, values)
+    pub(crate) fn value(&self, index: u32) -> Run<'a, u8, Const> {
+        value_at(self.values, index, self.stride)
     }
+}
 
-    #[inline(always)]
-    pub(crate) fn stride(&self) -> usize {
-        view_read_shared!(self, stride)
-    }
-
-    #[inline(always)]
-    pub(crate) fn indices(&self) -> *const u32 {
-        view_read_shared!(self, indices)
-    }
-
-    #[inline(always)]
-    pub(crate) fn check_split_data(&self) -> bool {
-        view_read_shared!(self, check_split_data)
-    }
-
-    #[inline(always)]
-    pub(crate) fn ignore_indices(&self) -> bool {
-        view_read_shared!(self, ignore_indices)
-    }
-
-    #[inline(always)]
-    pub(crate) fn boundary(&self) -> SubdivisionBoundary {
-        view_read_shared!(self, boundary)
-    }
-
-    #[inline(always)]
-    pub(crate) fn sum_fn(&self) -> Option<SubdivideSumFn> {
-        view_read_shared!(self, sum_fn)
-    }
-
-    #[inline(always)]
-    pub(crate) fn sum_user(&self) -> *mut c_void {
-        view_read_shared!(self, sum_user)
-    }
+/// C: `(char*)values + index * stride`, with its `stride` bytes.
+#[cfg(feature = "subdivision")]
+#[inline(always)]
+fn value_at<M: Mode>(values: Run<'_, u8, M>, index: u32, stride: usize) -> Run<'_, u8, M> {
+    values.subrun((index as usize).wrapping_mul(stride), stride)
 }
 
 // ufbx.c:28946-28952 `ufbxi_subdivide_layer_output`
 #[cfg(feature = "subdivision")]
-#[repr(C)]
-pub(crate) struct SubdivideLayerOutput {
-    pub values: *mut c_void,
+pub(crate) struct SubdivideLayerOutput<'a> {
+    pub values: Run<'a, u8>,
     pub num_values: usize,
-    pub indices: *mut u32,
+    pub indices: Run<'a, u32>,
+    // Written for C parity; `indices` carries its own count here.
+    #[allow(dead_code)]
     pub num_indices: usize,
+    #[allow(dead_code)] // never read upstream either
     pub unique_per_vertex: bool,
-}
-
-// Checked read surface over the subdivision layer out-struct. Callers read
-// these fields only after `subdivide_layer()` publishes the complete record on
-// successful initialization.
-#[cfg(feature = "subdivision")]
-impl<M: Mode> View<SubdivideLayerOutput, M> {
-    #[inline(always)]
-    pub(crate) fn values(&self) -> *mut c_void {
-        view_read_shared!(self, values)
-    }
-
-    #[inline(always)]
-    pub(crate) fn num_values(&self) -> usize {
-        view_read_shared!(self, num_values)
-    }
-
-    #[inline(always)]
-    pub(crate) fn indices(&self) -> *mut u32 {
-        view_read_shared!(self, indices)
-    }
-
-    #[inline(always)]
-    pub(crate) fn num_indices(&self) -> usize {
-        view_read_shared!(self, num_indices)
-    }
 }
 
 // ufbx.c:28954-28957 `ufbxi_subdivision_vertex_weights`
 #[cfg(feature = "subdivision")]
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub(crate) struct SubdivisionVertexWeights {
-    pub weights: *mut SubdivisionWeight,
-    pub num_weights: usize,
+    // C: `ufbx_subdivision_weight *weights; size_t num_weights;`
+    pub weights: List<SubdivisionWeight>,
 }
 
 // Checked read/write surfaces for the subdivision-only weight carriers.
@@ -257,15 +212,10 @@ impl View<SubdivisionWeight> {
 }
 
 #[cfg(feature = "subdivision")]
-impl View<SubdivisionVertexWeights> {
+impl<M: Mode> View<SubdivisionVertexWeights, M> {
     #[inline(always)]
-    pub(crate) fn set_weights(&self, weights: *mut SubdivisionWeight) {
-        view_write!(self, weights, weights)
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_num_weights(&self, num_weights: usize) {
-        view_write!(self, num_weights, num_weights)
+    pub(crate) fn weights_view(&self) -> &View<List<SubdivisionWeight>, M> {
+        view_project!(self, weights)
     }
 }
 
@@ -280,8 +230,8 @@ pub(crate) struct InnerSubdivideContext {
     pub src_mesh_ptr: *mut Mesh,
     pub src_mesh: Mesh,
     pub dst_mesh: Mesh,
-    pub topo: *mut TopoEdge,
-    pub num_topo: usize,
+    // C: `ufbx_topo_edge *topo; size_t num_topo;`
+    pub topo: List<TopoEdge>,
 
     pub opts: RawSubdivideOpts,
 
@@ -295,8 +245,8 @@ pub(crate) struct InnerSubdivideContext {
     pub inputs: *mut SubdivideInput,
     pub inputs_cap: usize,
 
-    pub tmp_vertex_weights: *mut Real,
-    pub tmp_weights: *mut SubdivisionWeight,
+    pub tmp_vertex_weights: List<Real>,
+    pub tmp_weights: List<SubdivisionWeight>,
     pub total_weights: usize,
     pub max_vertex_weights: usize,
 }
@@ -487,12 +437,6 @@ impl SubdivideContext {
         view_raw_mut!(self, src_mesh)
     }
 
-    // `result` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn result_mut_ptr(&self) -> *mut Buf {
-        view_raw_mut!(self, result)
-    }
-
     // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn opts_mut_ptr(&self) -> *mut RawSubdivideOpts {
@@ -587,26 +531,16 @@ impl SubdivideContext {
         view_write!(self, total_weights, total_weights)
     }
 
-    // `tmp_weights` — scalar value accessor.
+    // `tmp_weights` — typed VIEW handle over the list slot.
     #[inline(always)]
-    pub(crate) fn tmp_weights(&self) -> *mut SubdivisionWeight {
-        view_read!(self, tmp_weights)
+    pub(crate) fn tmp_weights_view(&self) -> &ListView<SubdivisionWeight> {
+        view_project_mut!(self, tmp_weights)
     }
 
+    // `tmp_vertex_weights` — typed VIEW handle over the list slot.
     #[inline(always)]
-    pub(crate) fn set_tmp_weights(&self, tmp_weights: *mut SubdivisionWeight) {
-        view_write!(self, tmp_weights, tmp_weights)
-    }
-
-    // `tmp_vertex_weights` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn tmp_vertex_weights(&self) -> *mut Real {
-        view_read!(self, tmp_vertex_weights)
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_tmp_vertex_weights(&self, tmp_vertex_weights: *mut Real) {
-        view_write!(self, tmp_vertex_weights, tmp_vertex_weights)
+    pub(crate) fn tmp_vertex_weights_view(&self) -> &ListView<Real> {
+        view_project_mut!(self, tmp_vertex_weights)
     }
 
     // `inputs_cap` — scalar value accessor.
@@ -621,26 +555,10 @@ impl SubdivideContext {
         view_read!(self, inputs)
     }
 
-    // `num_topo` — scalar value accessor.
+    // `topo` — typed VIEW handle over the list slot.
     #[inline(always)]
-    pub(crate) fn num_topo(&self) -> usize {
-        view_read!(self, num_topo)
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_num_topo(&self, num_topo: usize) {
-        view_write!(self, num_topo, num_topo)
-    }
-
-    // `topo` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn topo(&self) -> *mut TopoEdge {
-        view_read!(self, topo)
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_topo(&self, topo: *mut TopoEdge) {
-        view_write!(self, topo, topo)
+    pub(crate) fn topo_view(&self) -> &ListView<TopoEdge> {
+        view_project_mut!(self, topo)
     }
 
     // `src_mesh_ptr` — scalar value accessor.
@@ -690,15 +608,11 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vec2(
     let mut i: usize = 0;
     while i != num_inputs {
         let input = inputs.at(i);
-        let src_ptr = input.data().cast::<Vec2>();
         let weight = input.weight();
         // SAFETY: each type-erased data pointer addresses one initialized,
         // aligned `Vec2` that stays stable and frozen through this scoped copy
         // because this is the registered Vec2 sum callback.
-        let src = {
-            let src = unsafe { Run::<Vec2, Const>::from_const_raw_parts(src_ptr, 1) };
-            src.copy_at(0)
-        };
+        let src: Vec2 = unsafe { *input.data().cast::<Vec2>() };
         dst.x += src.x * weight;
         dst.y += src.y * weight;
         i += 1;
@@ -736,15 +650,11 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vec3(
     let mut i: usize = 0;
     while i != num_inputs {
         let input = inputs.at(i);
-        let src_ptr = input.data().cast::<Vec3>();
         let weight = input.weight();
         // SAFETY: each type-erased data pointer addresses one initialized,
         // aligned `Vec3` that stays stable and frozen through this scoped copy
         // because this is the registered Vec3 sum callback.
-        let src = {
-            let src = unsafe { Run::<Vec3, Const>::from_const_raw_parts(src_ptr, 1) };
-            src.copy_at(0)
-        };
+        let src: Vec3 = unsafe { *input.data().cast::<Vec3>() };
         dst.x += src.x * weight;
         dst.y += src.y * weight;
         dst.z += src.z * weight;
@@ -784,15 +694,11 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vec4(
     let mut i: usize = 0;
     while i != num_inputs {
         let input = inputs.at(i);
-        let src_ptr = input.data().cast::<Vec4>();
         let weight = input.weight();
         // SAFETY: each type-erased data pointer addresses one initialized,
         // aligned `Vec4` that stays stable and frozen through this scoped copy
         // because this is the registered Vec4 sum callback.
-        let src = {
-            let src = unsafe { Run::<Vec4, Const>::from_const_raw_parts(src_ptr, 1) };
-            src.copy_at(0)
-        };
+        let src: Vec4 = unsafe { *input.data().cast::<Vec4>() };
         dst.x += src.x * weight;
         dst.y += src.y * weight;
         dst.z += src.z * weight;
@@ -826,48 +732,37 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
     inputs: *const SubdivideInput,
     num_inputs: usize,
 ) -> i32 {
-    // SAFETY: the callback contract supplies a live `SubdivideContext` and
-    // `num_inputs` initialized, aligned input records that stay stable and
-    // frozen through the walk. This callback is registered only after the
-    // context's checked zero-push allocates one initialized accumulator per
-    // source vertex; tmp-arena allocations stay stable during the callback.
-    let (sc, inputs, vertex_weights) = unsafe {
-        let sc = &*(user as *const SubdivideContext);
-        let inputs = Run::<SubdivideInput, Const>::from_const_raw_parts(inputs, num_inputs);
-        let vertex_weights =
-            Run::<Real>::from_raw_parts(sc.tmp_vertex_weights(), sc.src_mesh_view().num_vertices());
-        (sc, inputs, vertex_weights)
+    // SAFETY: the callback contract supplies a live `SubdivideContext` as `user`,
+    // `num_inputs` initialized input records that stay frozen through the walk, and
+    // one writable output slot distinct from them.
+    let (sc, inputs, output) = unsafe {
+        (
+            &*(user as *const SubdivideContext),
+            Run::<SubdivideInput, Const>::from_const_raw_parts(inputs, num_inputs),
+            View::<SubdivisionVertexWeights>::from_ptr(output.cast::<SubdivisionVertexWeights>()),
+        )
     };
+    let vertex_weights = Run::from_list(sc.tmp_vertex_weights_view());
 
-    let tmp_weights: *mut SubdivisionWeight = sc.tmp_weights();
+    let tmp_weights = Run::from_list(sc.tmp_weights_view());
     let mut num_weights: usize = 0;
 
     // C: `ufbxi_nounroll for (size_t input_ix = 0; input_ix != num_inputs; input_ix++)`
     let mut input_ix: usize = 0;
     while input_ix != num_inputs {
         let input = inputs.at(input_ix);
-        // SAFETY: this callback's type-erased input data addresses one
-        // initialized, aligned `SubdivisionVertexWeights` record that stays
-        // stable and frozen through this scoped copy.
-        let src = {
-            let src = unsafe {
-                Run::<SubdivisionVertexWeights, Const>::from_const_raw_parts(
-                    input.data().cast::<SubdivisionVertexWeights>(),
-                    1,
-                )
-            };
-            src.copy_at(0)
+        // SAFETY: this callback's untyped input data addresses one initialized,
+        // aligned `SubdivisionVertexWeights` that stays frozen for the call.
+        let src = unsafe {
+            View::<SubdivisionVertexWeights, Const>::from_ptr(
+                input.data().cast::<SubdivisionVertexWeights>(),
+            )
         };
         let input_weight = input.weight();
-        // SAFETY: the source record describes an initialized, aligned weight
-        // run that stays stable and frozen for this input's accumulation. It
-        // does not overlap the mutable callback scratch or output slot.
-        let src_weights = unsafe {
-            Run::<SubdivisionWeight, Const>::from_const_raw_parts(src.weights, src.num_weights)
-        };
+        let src_weights = src.weights_view();
 
         let mut weight_ix: usize = 0;
-        while weight_ix < src.num_weights {
+        while weight_ix < src_weights.count() {
             let src_weight = src_weights.at(weight_ix);
             let weight: Real = input_weight * src_weight.weight();
             // C: `if (weight < 1.175494351e-38f) continue;` — a `float` literal
@@ -883,12 +778,7 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
             let prev: Real = vertex_weights.at(vx as usize).copied();
             vertex_weights.write_at(vx as usize, prev + weight);
             if prev == 0.0 {
-                // SAFETY: at most one entry is pushed per distinct index, and
-                // the distinct indices of each path (source vertices or skin
-                // clusters) are bounded by the corresponding count folded into
-                // the `max_weights` sizing of `tmp_weights`, keeping
-                // `.add(num_weights)` in-bounds.
-                unsafe { (*tmp_weights.add(num_weights)).index = vx };
+                tmp_weights.at(num_weights).set_index(vx);
                 num_weights += 1;
             }
             weight_ix += 1;
@@ -896,19 +786,10 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
         input_ix += 1;
     }
 
-    // Every appended record has an initialized index leaf; weight leaves are
-    // initialized by the following loop. Distinct accepted indices are bounded
-    // by the active source-vertex or skin-cluster domain used to size the
-    // `tmp_weights` allocation.
-    // SAFETY: the callback accumulation above appended exactly `num_weights`
-    // dense entries within that stable, write-capable scratch allocation.
-    let tmp_weights_write =
-        unsafe { Run::<SubdivisionWeight>::from_raw_parts(tmp_weights, num_weights) };
-
     // C: `ufbxi_nounroll for (size_t i = 0; i != num_weights; i++)`
     let mut i: usize = 0;
     while i != num_weights {
-        let tmp_weight = tmp_weights_write.at(i);
+        let tmp_weight = tmp_weights.at(i);
         let vx = tmp_weight.index();
         let weight = vertex_weights.at(vx as usize).copied();
         tmp_weight.set_weight(weight);
@@ -916,14 +797,11 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
         i += 1;
     }
 
-    unstable_sort_run(
-        tmp_weights_write.subrun(0, num_weights),
-        subdivision_weight_less,
-    );
+    unstable_sort_run(tmp_weights.subrun(0, num_weights), subdivision_weight_less);
 
     if sc.max_vertex_weights() != usize::MAX {
         num_weights = min_sz(sc.max_vertex_weights(), num_weights);
-        let retained_weights = tmp_weights_write.subrun(0, num_weights);
+        let retained_weights = tmp_weights.subrun(0, num_weights);
 
         // Normalize weights
         let mut prefix_weight: Real = 0.0;
@@ -941,30 +819,14 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
         }
     }
 
-    let retained_weights = tmp_weights_write.subrun(0, num_weights);
+    let retained_weights = tmp_weights.subrun(0, num_weights);
     sc.set_total_weights(sc.total_weights().wrapping_add(num_weights));
-    // SAFETY: `tmp_view()` is `sc`'s own live scratch `Buf`; `tmp_weights`
-    // holds the checked, fully initialized retained prefix to copy from.
-    let weights: *mut SubdivisionWeight = unsafe {
-        sc.tmp_view()
-            .push_copy_raw::<SubdivisionWeight>(num_weights, retained_weights.as_ptr())
-    };
+    let weights = sc.tmp_view().push_copy_run(retained_weights);
     // C: `ufbxi_check_err(&sc->error, weights);` — this function returns `int`,
     // so the C macro's `return 0` is a plain 0 here.
-    ufbxi_check_return_err!(sc.error_view(), !weights.is_null(), 0, "weights");
+    ufbxi_check_return_err!(sc.error_view(), weights.is_some(), 0, "weights");
 
-    // SAFETY: after the fallible allocation succeeds, the callback contract
-    // supplies one stable, aligned, write-capable output slot. It is distinct
-    // from the input records, source weight runs and callback scratch.
-    let output = unsafe {
-        Run::<SubdivisionVertexWeights>::from_raw_parts(
-            output.cast::<SubdivisionVertexWeights>(),
-            1,
-        )
-    };
-    let dst = output.at(0);
-    dst.set_weights(weights);
-    dst.set_num_weights(num_weights);
+    output.weights_view().set_run(weights.unwrap());
 
     1
 }
@@ -981,57 +843,28 @@ pub(crate) static REAL_SUM_FNS: [Option<SubdivideSumFn>; 4] = [
 // ufbx.c:29112-29132 `ufbxi_is_edge_split`
 #[cfg(feature = "subdivision")]
 #[inline(never)]
-/// # Safety
-/// Each index stored in `input_indices` addresses a `stride`-byte value in
-/// `input.values`. That value-buffer length is a caller promise the parameter
-/// types cannot carry.
-pub(crate) unsafe fn is_edge_split(
-    input: &View<SubdivideLayerInput, Const>,
-    input_indices: Run<'_, u32, Const>,
+pub(crate) fn is_edge_split(
+    input: &SubdivideLayerInput<'_>,
     topo: Run<'_, TopoEdge, Const>,
     index: u32,
 ) -> bool {
     let topo_edge = topo.at(index as usize);
     let twin = topo_edge.twin();
     if twin != NO_INDEX {
-        let a0 = input_indices.copy_at(index as usize);
-        let a1 = input_indices.copy_at(topo_edge.next() as usize);
+        let a0 = input.indices.copy_at(index as usize);
+        let a1 = input.indices.copy_at(topo_edge.next() as usize);
         let twin_topo = topo.at(twin as usize);
-        let b0 = input_indices.copy_at(twin_topo.next() as usize);
-        let b1 = input_indices.copy_at(twin as usize);
+        let b0 = input.indices.copy_at(twin_topo.next() as usize);
+        let b1 = input.indices.copy_at(twin as usize);
         if a0 == b0 && a1 == b1 {
             return false;
         }
-        if !input.check_split_data() {
+        if !input.check_split_data {
             return true;
         }
-        let stride: usize = input.stride();
-        // SAFETY: `input.values()` is a byte-addressed attribute buffer holding
-        // `stride` bytes per value; `a0`/`a1`/`b0`/`b1` come from `input_indices`,
-        // which maps corners to indices into that value array (not to mesh
-        // vertices), so every `.add(ix*stride)` byte offset stays within the buffer.
-        let (da0, da1, db0, db1) = unsafe {
-            let values = input.values() as *const u8;
-            (
-                crate::prelude::slice_from_ptr(
-                    values.add((a0 as usize).wrapping_mul(stride)),
-                    stride,
-                ),
-                crate::prelude::slice_from_ptr(
-                    values.add((a1 as usize).wrapping_mul(stride)),
-                    stride,
-                ),
-                crate::prelude::slice_from_ptr(
-                    values.add((b0 as usize).wrapping_mul(stride)),
-                    stride,
-                ),
-                crate::prelude::slice_from_ptr(
-                    values.add((b1 as usize).wrapping_mul(stride)),
-                    stride,
-                ),
-            )
-        };
-        if memcmp(da0, db0) == 0 && memcmp(da1, db1) == 0 {
+        let (da0, da1) = (input.value(a0), input.value(a1));
+        let (db0, db1) = (input.value(b0), input.value(b1));
+        if memcmp_run(da0, db0) == 0 && memcmp_run(da1, db1) == 0 {
             return false;
         }
         return true;
@@ -1064,74 +897,60 @@ pub(crate) fn edge_crease(
     0.0
 }
 
+/// C: `ufbxi_push_size(buf, stride, n)` as a byte run; `None` if the allocation failed.
+#[cfg(feature = "subdivision")]
+fn push_value_bytes(buf: &BufView, stride: usize, n: usize) -> Option<Run<'_, u8>> {
+    let data = push_size(buf, stride, n) as *mut u8;
+    // SAFETY: a non-null result is `stride * n` contiguous, writable, arena-stable
+    // bytes (the product was checked for overflow by the push).
+    (!data.is_null()).then(|| unsafe { Run::from_raw_parts(data, stride * n) })
+}
+
 // ufbx.c:29142-29560 `ufbxi_subdivide_layer`
-// Safe `fn`: the layer input/output arrive as views and checked runs carry the
-// topology, corner-index and initialized face-value reads. Residual raw ops
-// address owned arena pushes, dynamically grown scratch inputs, uncounted value
-// buffers and callbacks — each vouched at its own block.
+// The layer's values are untyped bytes: checked runs carry every access, `slots`
+// is the scratch input array and `sum` the callback.
 #[cfg(feature = "subdivision")]
 #[inline(never)]
-pub(crate) fn subdivide_layer(
-    sc: &SubdivideContext,
-    output: &View<SubdivideLayerOutput>,
-    input: &View<SubdivideLayerInput, Const>,
+pub(crate) fn subdivide_layer<'a>(
+    sc: &'a SubdivideContext,
+    output: &mut SubdivideLayerOutput<'a>,
+    input: &SubdivideLayerInput<'_>,
 ) -> Result<(), crate::native::error::Fail> {
-    let boundary: SubdivisionBoundary = input.boundary();
+    let boundary: SubdivisionBoundary = input.boundary;
 
     let mesh: &MeshView = sc.src_mesh_view();
-    let topo: *const TopoEdge = sc.topo();
-    let num_topo: usize = sc.num_topo();
-    // SAFETY: `sc` owns an initialized `num_topo`-element topology run that is
-    // read-only and stable throughout layer subdivision.
-    let topo_view = unsafe { Run::<TopoEdge, Const>::from_const_raw_parts(topo, num_topo) };
-    // SAFETY: `input.indices` is an initialized `mesh.num_indices()`
-    // source-corner run, stable and frozen throughout layer subdivision.
-    let input_indices =
-        unsafe { Run::<u32, Const>::from_const_raw_parts(input.indices(), mesh.num_indices()) };
+    let topo_view: Run<'_, TopoEdge, Const> = Run::from_list(sc.topo_view()).as_const();
 
-    let edge_indices: *mut u32 = sc.result_view().push::<u32>(mesh.num_indices());
-    ufbxi_check_err!(sc.error_view(), !edge_indices.is_null(), "edge_indices");
+    let edge_indices = sc.result_view().push_run::<u32>(mesh.num_indices());
+    ufbxi_check_err!(sc.error_view(), edge_indices.is_some(), "edge_indices");
+    let edge_indices = edge_indices.unwrap();
 
     let mut num_edge_values: usize = 0;
     {
-        // SAFETY: the checked result-arena push owns `num_indices` stable,
-        // write-capable slots. This phase progressively initializes them.
-        let edge_indices_write =
-            unsafe { Run::<u32>::from_raw_parts(edge_indices, mesh.num_indices()) };
         // C: `for (uint32_t ix = 0; ix < (uint32_t)mesh->num_indices; ix++)` — the
         // bound is truncated to `uint32_t` here (unlike the edge-point loop below).
         let mut ix: u32 = 0;
         while ix < mesh.num_indices() as u32 {
             let twin = topo_view.at(ix as usize).twin();
-            // SAFETY: every stored index in this topology neighborhood addresses a
-            // live `stride`-byte value in the input buffer.
-            if twin < ix && !unsafe { is_edge_split(input, input_indices, topo_view, ix) } {
-                let twin_index = edge_indices_write.at(twin as usize).copied();
-                edge_indices_write.write_at(ix as usize, twin_index);
+            if twin < ix && !is_edge_split(input, topo_view, ix) {
+                let twin_index = edge_indices.at(twin as usize).copied();
+                edge_indices.write_at(ix as usize, twin_index);
             } else {
-                edge_indices_write.write_at(ix as usize, num_edge_values as u32);
+                edge_indices.write_at(ix as usize, num_edge_values as u32);
                 num_edge_values += 1;
             }
             ix += 1;
         }
     }
-    // C initializes exactly the u32-truncated prefix in the loop above. No
-    // later stage writes edge indices, so that prefix is frozen for checked
-    // reads. Checked reads stop at the initialized-prefix boundary.
-    let num_edge_indices = (mesh.num_indices() as u32) as usize;
-    // SAFETY: the sequential loop initialized this full prefix, which stays
-    // stable and frozen for the rest of layer subdivision.
-    let edge_indices_read =
-        unsafe { Run::<u32, Const>::from_const_raw_parts(edge_indices, num_edge_indices) };
 
-    let stride: usize = input.stride();
+    let stride: usize = input.stride;
     let num_initial_values: usize = num_edge_values
         .wrapping_add(mesh.num_faces())
         .wrapping_add(mesh.num_indices());
-    let values: *mut u8 = push_size(sc.tmp_view(), stride, num_initial_values) as *mut u8;
-    ufbxi_check_err!(sc.error_view(), !values.is_null(), "values");
+    let values = push_value_bytes(sc.tmp_view(), stride, num_initial_values);
+    ufbxi_check_err!(sc.error_view(), values.is_some(), "values");
+    let value_bytes = values.unwrap();
 
-    let num_value_bytes = num_initial_values.wrapping_mul(stride);
     let num_face_value_bytes = mesh.num_faces().wrapping_mul(stride);
     let num_edge_value_bytes = num_edge_values.wrapping_mul(stride);
     let num_vertex_value_bytes = mesh.num_indices().wrapping_mul(stride);
@@ -1150,12 +969,6 @@ pub(crate) fn subdivide_layer(
         mesh.num_indices(),
         stride,
     ));
-    // SAFETY: the checked tmp-arena push owns exactly
-    // `num_initial_values*stride` stable, write-capable bytes. `push_size`
-    // rejects multiplication overflow and supplies the alignment selected for
-    // `stride`; registered sum callbacks use an output type of this size whose
-    // alignment divides that stride.
-    let value_bytes = unsafe { Run::<u8>::from_raw_parts(values, num_value_bytes) };
     let face_values_write = value_bytes.subrun(0, num_face_value_bytes);
     let remaining_value_bytes = value_bytes.subrun(
         num_face_value_bytes,
@@ -1178,7 +991,6 @@ pub(crate) fn subdivide_layer(
         "vertex_indices"
     );
     let vertex_indices_write = vertex_indices_write.unwrap();
-    let vertex_indices = vertex_indices_write.as_mut_ptr();
 
     let min_inputs: usize = max_sz(32, mesh.max_face_triangles().wrapping_add(2));
     ufbxi_check_err!(
@@ -1187,11 +999,15 @@ pub(crate) fn subdivide_layer(
         "ufbxi_grow_array_size((&sc->ator_tmp), sizeof(**(&sc->inputs)), (&sc->inputs), (&sc->inputs_cap), (min_inputs))"
     );
     let mut inputs: *mut SubdivideInput = sc.inputs();
-    // SAFETY: the successful grow owns a stable, write-capable prefix of
-    // `min_inputs` records until the first later grow in vertex processing.
-    // `min_inputs >= max_face_triangles+2` covers every face and
-    // `min_inputs >= 32` covers every edge callback.
-    let inputs_write = unsafe { Run::<SubdivideInput>::from_raw_parts(inputs, min_inputs) };
+    // C indexes `inputs[]`, the local copy of `sc->inputs`, in place.
+    // SAFETY (every use below): `ptr` is the local `inputs`, last read from
+    // `sc.inputs()` after a grow to at least `num` slots, and nothing else touches the
+    // scratch array while the run is used. The one exception is the C-parity write
+    // after the unrefreshed grow, described there.
+    let slots = |ptr: *mut SubdivideInput, num: usize| unsafe {
+        Run::<SubdivideInput>::from_raw_parts(ptr, num)
+    };
+    let inputs_write = slots(inputs, min_inputs);
 
     // Assume initially unique per vertex, remove if not the case
     let mut unique_per_vertex = true;
@@ -1228,8 +1044,23 @@ pub(crate) fn subdivide_layer(
     // `value_reals >= 2` before indexing, so the taken pointer is never NULL —
     // calling through a NULL slot is UB in C too. The port checks the slot: a
     // `None` here is a caller bug and is reported as a defined panic.
-    let sum_fn: SubdivideSumFn = input.sum_fn().expect("subdivide layer sum_fn");
-    let sum_user: *mut c_void = input.sum_user();
+    let sum_fn: SubdivideSumFn = input.sum_fn.expect("subdivide layer sum_fn");
+    let sum_user: *mut c_void = input.sum_user;
+    // C: `sum_fn(sum_user, dst, inputs, num_inputs)`
+    let sum = |dst: Run<'_, u8>, inputs: Run<'_, SubdivideInput>| -> bool {
+        // SAFETY: `dst` is one `stride`-byte value slot of this function's own value
+        // runs, and every `inputs[].data` set below is the address of one live
+        // `stride`-byte value of the input layer or of the already written face
+        // values; `sum_fn` accepts both by the `SubdivideLayerInput` invariant.
+        unsafe {
+            sum_fn(
+                sum_user,
+                dst.as_mut_ptr() as *mut c_void,
+                inputs.as_ptr(),
+                inputs.len(),
+            ) != 0
+        }
+    };
 
     // Mark unused indices as `UFBX_NO_INDEX` so we can patch non-manifold
     // C: `ufbxi_nounroll for (size_t i = 0; i < mesh->num_indices; i++)`
@@ -1243,21 +1074,13 @@ pub(crate) fn subdivide_layer(
     let mut fi: usize = 0;
     while fi < mesh.num_faces() {
         let face = mesh.faces_view().copy_at(fi);
-        let dst = face_values_write
-            .subrun(fi.wrapping_mul(stride), stride)
-            .as_mut_ptr();
+        let dst = face_values_write.subrun(fi.wrapping_mul(stride), stride);
 
         let weight: Real = 1.0 / (face.num_indices as Real);
         let mut ci: u32 = 0;
         while ci < face.num_indices {
             let ix: u32 = face.index_begin.wrapping_add(ci);
-            // SAFETY: the checked stored index addresses a live input value
-            // whose `stride`-sized entry the byte offset addresses.
-            let data = unsafe {
-                (input.values() as *const u8)
-                    .add((input_indices.copy_at(ix as usize) as usize).wrapping_mul(stride))
-                    as *const c_void
-            };
+            let data = input.value(input.indices.copy_at(ix as usize)).as_ptr() as *const c_void;
             let input_slot = inputs_write.at(ci as usize);
             input_slot.write_value(SubdivideInput { data, weight });
             ci += 1;
@@ -1265,42 +1088,25 @@ pub(crate) fn subdivide_layer(
 
         ufbxi_check_err!(
             sc.error_view(),
-            // SAFETY: `sum_fn` is the attribute's registered summer; `sum_user`,
-            // `dst`, and the first `face.num_indices` `inputs` entries were set
-            // up above per its callback contract.
-            unsafe {
-                sum_fn(
-                    sum_user,
-                    dst as *mut c_void,
-                    inputs_write.subrun(0, face.num_indices as usize).as_ptr(),
-                    face.num_indices as usize,
-                )
-            } != 0,
+            sum(dst, inputs_write.subrun(0, face.num_indices as usize)),
             "sum_fn(sum_user, dst, inputs, face.num_indices)"
         );
         fi += 1;
     }
-    // SAFETY: the face loop above initialized the full `num_faces*stride` byte
-    // segment; later subdivision stages only read these stable tmp-arena bytes.
-    let face_value_bytes = unsafe {
-        Run::<u8, Const>::from_const_raw_parts(face_values_write.as_ptr(), num_face_value_bytes)
-    };
+    // Every face value was written above.
+    let face_value_bytes: Run<'_, u8, Const> = face_values_write.as_const();
 
     // Edge points
     // C: `for (uint32_t ix = 0; ix < mesh->num_indices; ix++)` — `ix` is
     // promoted to `size_t` for the comparison here (no truncation).
     let mut ix: u32 = 0;
     while (ix as usize) < mesh.num_indices() {
-        let edge_index = edge_indices_read.copy_at(ix as usize);
-        let dst = edge_values_write
-            .subrun((edge_index as usize).wrapping_mul(stride), stride)
-            .as_mut_ptr();
+        let edge_index = edge_indices.copy_at(ix as usize);
+        let dst = value_at(edge_values_write, edge_index, stride);
 
         let topo_edge = topo_view.at(ix as usize);
         let twin = topo_edge.twin();
-        // SAFETY: every stored index in this topology neighborhood addresses a
-        // live `stride`-byte value in the input buffer.
-        let split: bool = unsafe { is_edge_split(input, input_indices, topo_view, ix) };
+        let split: bool = is_edge_split(input, topo_view, ix);
 
         if split || topo_edge.flags().has_any(TopoFlags::NON_MANIFOLD) {
             unique_per_vertex = false;
@@ -1316,33 +1122,20 @@ pub(crate) fn subdivide_layer(
             crease = 1.0;
         }
 
-        // SAFETY: `input`'s buffers are live; `indices[ix]` and
-        // `indices[topo[ix].next]` are in-range indices into the value array
-        // whose `stride`-sized entries the byte offsets into `values` address.
-        let (v0, v1) = unsafe {
-            (
-                (input.values() as *const u8)
-                    .add((input_indices.copy_at(ix as usize) as usize).wrapping_mul(stride)),
-                (input.values() as *const u8).add(
-                    (input_indices.copy_at(topo_edge.next() as usize) as usize)
-                        .wrapping_mul(stride),
-                ),
-            )
-        };
+        let (v0, v1) = (
+            input.value(input.indices.copy_at(ix as usize)).as_ptr(),
+            input
+                .value(input.indices.copy_at(topo_edge.next() as usize))
+                .as_ptr(),
+        );
 
         // TODO: Unify
         if twin < ix && !split {
             // Already calculated
         } else if crease <= 0.0 {
-            let f0 = face_value_bytes
-                .subrun((topo_edge.face() as usize).wrapping_mul(stride), stride)
-                .as_ptr();
-            let f1 = face_value_bytes
-                .subrun(
-                    (topo_view.at(twin as usize).face() as usize).wrapping_mul(stride),
-                    stride,
-                )
-                .as_ptr();
+            let f0 = value_at(face_value_bytes, topo_edge.face(), stride).as_ptr();
+            let f1 =
+                value_at(face_value_bytes, topo_view.at(twin as usize).face(), stride).as_ptr();
             inputs_write.at(0).write_value(SubdivideInput {
                 data: v0 as *const c_void,
                 weight: 0.25,
@@ -1361,16 +1154,7 @@ pub(crate) fn subdivide_layer(
             });
             ufbxi_check_err!(
                 sc.error_view(),
-                // SAFETY: `sum_fn`/`sum_user`/`dst` and the 4 inputs satisfy the
-                // summer callback contract.
-                unsafe {
-                    sum_fn(
-                        sum_user,
-                        dst as *mut c_void,
-                        inputs_write.subrun(0, 4).as_ptr(),
-                        4,
-                    )
-                } != 0,
+                sum(dst, inputs_write.subrun(0, 4)),
                 "sum_fn(sum_user, dst, inputs, 4)"
             );
         } else if crease >= 1.0 {
@@ -1384,28 +1168,13 @@ pub(crate) fn subdivide_layer(
             });
             ufbxi_check_err!(
                 sc.error_view(),
-                // SAFETY: `sum_fn`/`sum_user`/`dst` and the 2 inputs satisfy the
-                // summer callback contract.
-                unsafe {
-                    sum_fn(
-                        sum_user,
-                        dst as *mut c_void,
-                        inputs_write.subrun(0, 2).as_ptr(),
-                        2,
-                    )
-                } != 0,
+                sum(dst, inputs_write.subrun(0, 2)),
                 "sum_fn(sum_user, dst, inputs, 2)"
             );
         } else if crease < 1.0 {
-            let f0 = face_value_bytes
-                .subrun((topo_edge.face() as usize).wrapping_mul(stride), stride)
-                .as_ptr();
-            let f1 = face_value_bytes
-                .subrun(
-                    (topo_view.at(twin as usize).face() as usize).wrapping_mul(stride),
-                    stride,
-                )
-                .as_ptr();
+            let f0 = value_at(face_value_bytes, topo_edge.face(), stride).as_ptr();
+            let f1 =
+                value_at(face_value_bytes, topo_view.at(twin as usize).face(), stride).as_ptr();
             let w0: Real = 0.25 + 0.25 * crease;
             let w1: Real = 0.25 - 0.25 * crease;
 
@@ -1427,16 +1196,7 @@ pub(crate) fn subdivide_layer(
             });
             ufbxi_check_err!(
                 sc.error_view(),
-                // SAFETY: `sum_fn`/`sum_user`/`dst` and the 4 inputs satisfy the
-                // summer callback contract.
-                unsafe {
-                    sum_fn(
-                        sum_user,
-                        dst as *mut c_void,
-                        inputs_write.subrun(0, 4).as_ptr(),
-                        4,
-                    )
-                } != 0,
+                sum(dst, inputs_write.subrun(0, 4)),
                 "sum_fn(sum_user, dst, inputs, 4)"
             );
         }
@@ -1467,9 +1227,7 @@ pub(crate) fn subdivide_layer(
                 start = cur;
                 break;
             } // Topological boundary: Stop and use as start
-              // SAFETY: every stored index in this topology neighborhood
-              // addresses a live `stride`-byte value in the input buffer.
-            if unsafe { is_edge_split(input, input_indices, topo_view, prev) } {
+            if is_edge_split(input, topo_view, prev) {
                 start = cur;
             } // Split edge: Consider as start
             if prev == original_start {
@@ -1486,7 +1244,6 @@ pub(crate) fn subdivide_layer(
 
             let value_index: u32 = num_vertex_values as u32;
             num_vertex_values += 1;
-            let vertex_value_begin = (value_index as usize).wrapping_mul(stride);
 
             // We need to compute the average crease value and keep track of
             // two creased edges, if there's more we use the corner rule that
@@ -1511,55 +1268,32 @@ pub(crate) fn subdivide_layer(
             non_manifold |= start_topo.flags().has_any(TopoFlags::NON_MANIFOLD);
             non_manifold |= start_prev_topo.flags().has_any(TopoFlags::NON_MANIFOLD);
 
-            // SAFETY: `input`'s buffers are live; `indices[start]` is an
-            // in-range index into the value array whose `stride`-sized entry the
-            // byte offset addresses.
-            let v0: *const u8 = unsafe {
-                (input.values() as *const u8)
-                    .add((input_indices.copy_at(start as usize) as usize).wrapping_mul(stride))
-            };
+            let v0: *const u8 = input.value(input.indices.copy_at(start as usize)).as_ptr();
 
             let mut num_inputs: usize = 4;
 
             {
-                // SAFETY: `input`'s buffers and `topo` are live; the `.next`
-                // sibling corner's and `start_prev`'s vertices are in-range,
-                // addressing their `stride`-sized attributes in `values`.
-                let (e0, e1) = unsafe {
-                    (
-                        (input.values() as *const u8).add(
-                            (input_indices.copy_at(start_topo.next() as usize) as usize)
-                                .wrapping_mul(stride),
-                        ),
-                        (input.values() as *const u8).add(
-                            (input_indices.copy_at(start_prev as usize) as usize)
-                                .wrapping_mul(stride),
-                        ),
-                    )
-                };
-                let f0 = face_value_bytes
-                    .subrun((start_topo.face() as usize).wrapping_mul(stride), stride)
-                    .as_ptr();
-                // SAFETY: `inputs` holds at least 4 live slots; these are the
-                // first four sum-fn inputs.
-                unsafe {
-                    (*inputs.add(0)).data = v0 as *const c_void;
-                    (*inputs.add(1)).data = e0 as *const c_void;
-                    (*inputs.add(2)).data = e1 as *const c_void;
-                    (*inputs.add(3)).data = f0 as *const c_void;
-                }
+                let (e0, e1) = (
+                    input
+                        .value(input.indices.copy_at(start_topo.next() as usize))
+                        .as_ptr(),
+                    input
+                        .value(input.indices.copy_at(start_prev as usize))
+                        .as_ptr(),
+                );
+                let f0 = value_at(face_value_bytes, start_topo.face(), stride).as_ptr();
+
+                let inputs = slots(inputs, 4);
+                inputs.at(0).set_data(v0 as *const c_void);
+                inputs.at(1).set_data(e0 as *const c_void);
+                inputs.at(2).set_data(e1 as *const c_void);
+                inputs.at(3).set_data(f0 as *const c_void);
             }
 
-            // SAFETY: every stored index reached from `start` and, when taken,
-            // the non-sentinel `end_edge` addresses a live `stride`-byte input
-            // value.
-            let (start_split, prev_split) = unsafe {
-                (
-                    is_edge_split(input, input_indices, topo_view, start),
-                    end_edge != NO_INDEX
-                        && is_edge_split(input, input_indices, topo_view, end_edge),
-                )
-            };
+            let (start_split, prev_split) = (
+                is_edge_split(input, topo_view, start),
+                end_edge != NO_INDEX && is_edge_split(input, topo_view, end_edge),
+            );
 
             // Either of the first two edges may be creased
             let start_crease = edge_crease(mesh, start_split, topo_view, start);
@@ -1618,10 +1352,7 @@ pub(crate) fn subdivide_layer(
                     );
                     vertex_indices_write.write_at(cur as usize, value_index);
 
-                    // SAFETY: every stored index in this topology neighborhood
-                    // addresses a live `stride`-byte value in the input buffer.
-                    let split: bool =
-                        unsafe { is_edge_split(input, input_indices, topo_view, cur) };
+                    let split: bool = is_edge_split(input, topo_view, cur);
 
                     // Looped: Add the face from the other side still if not split
                     if cur == end_edge && !split {
@@ -1630,21 +1361,21 @@ pub(crate) fn subdivide_layer(
                             sc.grow_inputs(num_inputs.wrapping_add(1)),
                             "ufbxi_grow_array_size((&sc->ator_tmp), sizeof(**(&sc->inputs)), (&sc->inputs), (&sc->inputs_cap), (num_inputs + 1))"
                         );
-                        let f0 = face_value_bytes
-                            .subrun((cur_topo.face() as usize).wrapping_mul(stride), stride)
-                            .as_ptr();
+                        let f0 = value_at(face_value_bytes, cur_topo.face(), stride).as_ptr();
                         // C-parity: C does NOT refresh the local `inputs` from
                         // `sc->inputs` after this grow (unlike the paired grow
                         // below) — the stale pointer is written through
                         // verbatim.
-                        // SAFETY: the grow above sized `sc`'s array to at least
+                        // C-parity safety: the grow above sized `sc`'s array to at least
                         // `num_inputs + 1` slots, but this write goes through
                         // the pre-grow `inputs` local, so slot `num_inputs` is
                         // live only when the grow did not reallocate
                         // (`inputs_cap == num_inputs` on entry is reachable,
                         // making the pointer stale) — the upstream
                         // stale-pointer write is mirrored verbatim.
-                        unsafe { (*inputs.add(num_inputs)).data = f0 as *const c_void };
+                        slots(inputs, num_inputs + 1)
+                            .at(num_inputs)
+                            .set_data(f0 as *const c_void);
                         start = NO_INDEX;
                         num_inputs += 1;
                         break;
@@ -1670,25 +1401,14 @@ pub(crate) fn subdivide_layer(
                         );
                         inputs = sc.inputs();
 
-                        // SAFETY: `input`'s buffers and `topo` are live; the
-                        // index `indices` holds for `cur`'s `.next` sibling
-                        // corner is in range for the value array, addressing its
-                        // `stride`-sized entry in `values`.
-                        let e0: *const u8 = unsafe {
-                            (input.values() as *const u8).add(
-                                (input_indices.copy_at(cur_topo.next() as usize) as usize)
-                                    .wrapping_mul(stride),
-                            )
-                        };
-                        let f0 = face_value_bytes
-                            .subrun((cur_topo.face() as usize).wrapping_mul(stride), stride)
+                        let e0: *const u8 = input
+                            .value(input.indices.copy_at(cur_topo.next() as usize))
                             .as_ptr();
-                        // SAFETY: the grow above ensured `inputs` holds at least
-                        // `num_inputs + 2` slots, so both slots are live.
-                        unsafe {
-                            (*inputs.add(num_inputs + 0)).data = e0 as *const c_void;
-                            (*inputs.add(num_inputs + 1)).data = f0 as *const c_void;
-                        }
+                        let f0 = value_at(face_value_bytes, cur_topo.face(), stride).as_ptr();
+
+                        let inputs = slots(inputs, num_inputs + 2);
+                        inputs.at(num_inputs + 0).set_data(e0 as *const c_void);
+                        inputs.at(num_inputs + 1).set_data(f0 as *const c_void);
                         num_inputs += 2;
                     }
                     valence += 1;
@@ -1707,18 +1427,7 @@ pub(crate) fn subdivide_layer(
                 start = NO_INDEX;
             }
 
-            // The vertex walk is over: no `grow_array` runs between here and
-            // this vertex's summer call, so one carrier covers the whole
-            // weighting phase below.
-            // SAFETY: `inputs` names `sc`'s input array as of the last refresh
-            // and the walk above populated its first `num_inputs` records — the
-            // same per-slot liveness the raw `inputs.add(i)` weight writes
-            // asserted individually. The array is not grown or freed again
-            // before the summer call, so the run stays live and unmoved. The one
-            // upstream path that keeps a pre-grow local (the `cur == end_edge`
-            // grow above) is mirrored verbatim and carries its exposure here
-            // too.
-            let inputs_run = unsafe { Run::<SubdivideInput>::from_raw_parts(inputs, num_inputs) };
+            let inputs_run = slots(inputs, num_inputs);
 
             // Weights for various subdivision masks
             let fe_weight: Real = 1.0 / (valence.wrapping_mul(valence) as Real);
@@ -1819,22 +1528,10 @@ pub(crate) fn subdivide_layer(
 
             ufbxi_check_err!(
                 sc.error_view(),
-                // A successful corner claim makes this dense destination slot
-                // part of the initialized vertex prefix. The registered
-                // callback writes its complete `stride`-byte output value.
-                // SAFETY: `sum_fn`/`sum_user`, the checked destination slot,
-                // and the first `num_inputs` entries were set up above per the
-                // summer contract.
-                unsafe {
-                    sum_fn(
-                        sum_user,
-                        vertex_values_write
-                            .subrun(vertex_value_begin, stride)
-                            .as_mut_ptr() as *mut c_void,
-                        inputs,
-                        num_inputs,
-                    )
-                } != 0,
+                sum(
+                    value_at(vertex_values_write, value_index, stride),
+                    slots(inputs, num_inputs)
+                ),
                 "sum_fn(sum_user, dst, inputs, num_inputs)"
             );
         }
@@ -1844,34 +1541,24 @@ pub(crate) fn subdivide_layer(
     // Copy non-manifold vertex values as-is
     let mut old_ix: usize = 0;
     while old_ix < mesh.num_indices() {
-        // SAFETY: `old_ix` is checked into the run and the sentinel pass
-        // initialized every slot before any claims or this sweep.
-        let mut ix: u32 = unsafe { *vertex_indices_write.subrun(old_ix, 1).as_ptr() };
+        let mut ix: u32 = vertex_indices_write.copy_at(old_ix);
         if ix == NO_INDEX {
             ix = num_vertex_values as u32;
             num_vertex_values += 1;
             vertex_indices_write.write_at(old_ix, ix);
-            // SAFETY: `input`'s buffers are live; `indices[old_ix]` is an
-            // in-range index into the value array whose `stride`-sized entry the
-            // byte offset into `values` addresses.
-            let src: *const u8 = unsafe {
-                (input.values() as *const u8)
-                    .add((input_indices.copy_at(old_ix) as usize).wrapping_mul(stride))
-            };
-            let dst = vertex_values_write
-                .subrun((ix as usize).wrapping_mul(stride), stride)
-                .as_mut_ptr();
+            let src: *const u8 = input.value(input.indices.copy_at(old_ix)).as_ptr();
+            let dst = value_at(vertex_values_write, ix, stride);
 
-            // SAFETY: `inputs` holds at least one live slot.
-            unsafe {
-                (*inputs.add(0)).data = src as *const c_void;
-                (*inputs.add(0)).weight = 1.0;
-            }
+            slots(inputs, 1).write_at(
+                0,
+                SubdivideInput {
+                    data: src as *const c_void,
+                    weight: 1.0,
+                },
+            );
             ufbxi_check_err!(
                 sc.error_view(),
-                // SAFETY: `sum_fn`/`sum_user`/`dst` and the single input satisfy
-                // the summer callback contract.
-                unsafe { sum_fn(sum_user, dst as *mut c_void, inputs, 1) } != 0,
+                sum(dst, slots(inputs, 1)),
                 "sum_fn(sum_user, dst, inputs, 1)"
             );
         }
@@ -1882,58 +1569,23 @@ pub(crate) fn subdivide_layer(
     let num_values: usize = num_edge_values
         .wrapping_add(mesh.num_faces())
         .wrapping_add(num_vertex_values);
-    let new_values: *mut u8 =
-        push_size(sc.result_view(), stride, num_values.wrapping_add(1)) as *mut u8;
-    ufbxi_check_err!(sc.error_view(), !new_values.is_null(), "new_values");
+    let new_values = push_value_bytes(sc.result_view(), stride, num_values.wrapping_add(1));
+    ufbxi_check_err!(sc.error_view(), new_values.is_some(), "new_values");
+    let new_values = new_values.unwrap();
 
-    let num_new_value_bytes = num_values.wrapping_add(1).wrapping_mul(stride);
-    // SAFETY: the checked result-arena push owns exactly
-    // `(num_values+1)*stride` stable, write-capable bytes; `push_size` rejects
-    // multiplication overflow.
-    let new_value_bytes = unsafe { Run::<u8>::from_raw_parts(new_values, num_new_value_bytes) };
-    // SAFETY: the checked leading subrun contains the complete sentinel value.
-    unsafe { core::ptr::write_bytes(new_value_bytes.subrun(0, stride).as_mut_ptr(), 0, stride) };
-
+    // C: `memset(new_values, 0, stride);` / `new_values = (char*)new_values + stride;`
+    for i in 0..stride {
+        new_values.write_at(i, 0);
+    }
     let num_copied_value_bytes = num_values.wrapping_mul(stride);
-    let initialized_value_bytes = value_bytes.subrun(0, num_copied_value_bytes);
-    // SAFETY: successful callbacks initialize every byte of their output slot.
-    // Face slots are sequential; first-seen edges assign dense indices and
-    // initialize them before a twin can reuse one; vertex slots form the dense
-    // `0..num_vertex_values` prefix. No scratch-value writes occur after this
-    // point.
-    let initialized_value_bytes = unsafe {
-        Run::<u8, Const>::from_const_raw_parts(
-            initialized_value_bytes.as_ptr(),
-            num_copied_value_bytes,
-        )
-    };
-    let new_values = new_value_bytes
-        .subrun(stride, num_copied_value_bytes)
-        .as_mut_ptr();
+    let new_values = new_values.subrun(stride, num_copied_value_bytes);
+    new_values.copy_from(value_bytes.subrun(0, num_copied_value_bytes));
 
-    // SAFETY: the checked source and destination runs have equal length and
-    // belong to the distinct tmp and result arenas, so they do not overlap.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            initialized_value_bytes.as_ptr(),
-            new_values,
-            num_copied_value_bytes,
-        )
-    };
-
-    let (new_indices, num_new_indices) = if !input.ignore_indices() {
+    let (new_indices, num_new_indices) = if !input.ignore_indices {
         let num_new_indices = mesh.num_indices().wrapping_mul(4);
-        let new_indices: *mut u32 = sc.result_view().push::<u32>(num_new_indices);
-        ufbxi_check_err!(sc.error_view(), !new_indices.is_null(), "new_indices");
-        // SAFETY: the non-manifold sweep completed the initialized, stable
-        // vertex-index run and no later stage writes it. The checked push owns
-        // `num_new_indices` stable, write-capable destination slots.
-        let (vertex_indices_read, new_indices_write) = unsafe {
-            (
-                Run::<u32, Const>::from_const_raw_parts(vertex_indices, mesh.num_indices()),
-                Run::<u32>::from_raw_parts(new_indices, num_new_indices),
-            )
-        };
+        let new_indices = sc.result_view().push_run::<u32>(num_new_indices);
+        ufbxi_check_err!(sc.error_view(), new_indices.is_some(), "new_indices");
+        let new_indices = new_indices.unwrap();
 
         let face_start: u32 = 0;
         let edge_start: u32 = face_start.wrapping_add(mesh.num_faces() as u32);
@@ -1942,15 +1594,15 @@ pub(crate) fn subdivide_layer(
         while ix < mesh.num_indices() {
             let topo_edge = topo_view.at(ix);
             let quad = ix.wrapping_mul(4);
-            new_indices_write.write_at(
+            new_indices.write_at(
                 quad,
-                vert_start.wrapping_add(vertex_indices_read.copy_at(ix)),
+                vert_start.wrapping_add(vertex_indices_write.copy_at(ix)),
             );
-            new_indices_write.write_at(
+            new_indices.write_at(
                 quad.wrapping_add(1),
-                edge_start.wrapping_add(edge_indices_read.copy_at(ix)),
+                edge_start.wrapping_add(edge_indices.copy_at(ix)),
             );
-            new_indices_write.write_at(
+            new_indices.write_at(
                 quad.wrapping_add(2),
                 face_start.wrapping_add(topo_edge.face()),
             );
@@ -1958,24 +1610,24 @@ pub(crate) fn subdivide_layer(
             // first three destination stores.
             let prev = topo_edge.prev() as usize;
             assert!(prev < mesh.num_indices());
-            new_indices_write.write_at(
+            new_indices.write_at(
                 quad.wrapping_add(3),
-                edge_start.wrapping_add(edge_indices_read.copy_at(prev)),
+                edge_start.wrapping_add(edge_indices.copy_at(prev)),
             );
             ix += 1;
         }
         (new_indices, num_new_indices)
     } else {
-        (core::ptr::null_mut(), 0)
+        (Run::empty(), 0)
     };
 
-    output.write_value(SubdivideLayerOutput {
-        values: new_values as *mut c_void,
+    *output = SubdivideLayerOutput {
+        values: new_values,
         num_values,
         indices: new_indices,
         num_indices: num_new_indices,
         unique_per_vertex,
-    });
+    };
 
     Ok(())
 }
@@ -1998,51 +1650,40 @@ pub(crate) fn subdivide_attrib(
 
     ufbx_assert!(attrib.value_reals() >= 2 && attrib.value_reals() <= 4);
 
-    let mut input_mem = MaybeUninit::<SubdivideLayerInput>::uninit(); // ufbxi_uninit
-    let input: *mut SubdivideLayerInput = input_mem.as_mut_ptr();
-    // SAFETY: `input` is the address of the local `input_mem`, so every field
-    // write is in-bounds; the assert above bounds `value_reals` in 2..=4, keeping
-    // the `REAL_SUM_FNS[value_reals-1]` index in 1..=3.
-    unsafe {
-        (*input).sum_fn = REAL_SUM_FNS[attrib.value_reals() - 1];
-        (*input).sum_user = core::ptr::null_mut();
-        (*input).values = attrib.values().data;
-        (*input).indices = attrib.indices().data;
-        (*input).stride = attrib.value_reals().wrapping_mul(size_of::<Real>());
-        (*input).boundary = boundary;
-        (*input).check_split_data = check_split_data;
-        (*input).ignore_indices = false;
-    }
-
-    let mut output_mem = MaybeUninit::<SubdivideLayerOutput>::uninit(); // ufbxi_uninit
-    let output: *mut SubdivideLayerOutput = output_mem.as_mut_ptr();
-    // SAFETY: `output`/`input` address the stack locals `output_mem`/`input_mem`,
-    // exclusively owned by this fn — write-capable provenance for the `Mut` mint,
-    // readable for the `Const` one — and the fields of `input` were fully
-    // initialized above; nothing writes through `input` while the frozen `Const`
-    // view is live.
-    let (output_view, input_view) = unsafe {
-        (
-            View::<SubdivideLayerOutput>::from_ptr(output),
-            View::<SubdivideLayerInput, Const>::from_ptr(input),
+    let stride = attrib.value_reals().wrapping_mul(size_of::<Real>());
+    // SAFETY: an existing attribute's value list holds `values.count` elements of
+    // `value_reals` reals each, the type the matching `REAL_SUM_FNS` entry sums.
+    let values = unsafe {
+        Run::<u8, Const>::from_const_raw_parts(
+            attrib.values().data as *const u8,
+            attrib.values().count.wrapping_mul(stride),
         )
     };
-    subdivide_layer(sc, output_view, input_view)?;
+    let input = SubdivideLayerInput {
+        sum_fn: REAL_SUM_FNS[attrib.value_reals() - 1],
+        sum_user: core::ptr::null_mut(),
+        values,
+        indices: Run::from_list(attrib.indices_view()).as_const(),
+        stride,
+        boundary,
+        check_split_data,
+        ignore_indices: false,
+    };
 
-    // SAFETY: `subdivide_layer` succeeded, so `output` holds its final
-    // descriptors: `values` is the checked non-null `(num_values + 1) * stride`
-    // byte push of `sc->result` advanced past the zeroed sentinel value, with
-    // all `num_values` values copied in, and `stride` is `value_reals` reals,
-    // this attribute's element size. `ignore_indices` is false here, so
-    // `indices` is the checked non-null `4 * src num_indices` push whose every
-    // slot the quad loop wrote, and `num_indices` is that count. The result
-    // arena keeps both live for the subdivided mesh.
-    unsafe {
-        attrib.values_view().set_data(output_view.values());
-        attrib.indices_view().set_data(output_view.indices());
-        attrib.values_view().set_count(output_view.num_values());
-        attrib.indices_view().set_count(output_view.num_indices());
-    }
+    let mut output = SubdivideLayerOutput {
+        values: Run::empty(),
+        num_values: 0,
+        indices: Run::empty(),
+        num_indices: 0,
+        unique_per_vertex: false,
+    }; // ufbxi_uninit
+    subdivide_layer(sc, &mut output, &input)?;
+
+    attrib
+        .values_view()
+        .set_data(output.values.as_mut_ptr().cast());
+    attrib.values_view().set_count(output.num_values);
+    attrib.indices_view().set_run(output.indices);
 
     Ok(())
 }
@@ -2053,23 +1694,16 @@ pub(crate) fn subdivide_attrib(
 // run initialized below.
 #[cfg(feature = "subdivision")]
 #[inline(never)]
-pub(crate) fn subdivision_copy_weights<RM: Mode, WM: Mode>(
-    sc: &SubdivideContext,
+pub(crate) fn subdivision_copy_weights<'a, RM: Mode, WM: Mode>(
+    sc: &'a SubdivideContext,
     ranges: &View<List<SubdivisionWeightRange>, RM>,
     weights: &View<List<SubdivisionWeight>, WM>,
-) -> *mut SubdivisionVertexWeights {
-    let dst: *mut SubdivisionVertexWeights = sc
+) -> Option<Run<'a, SubdivisionVertexWeights>> {
+    let dst = sc
         .tmp_view()
-        .push::<SubdivisionVertexWeights>(ranges.count());
-    ufbxi_check_return_err!(
-        sc.error_view(),
-        !dst.is_null(),
-        core::ptr::null_mut(),
-        "dst"
-    );
-    // SAFETY: `dst` is the fresh non-null `ranges.count()`-element tmp-arena
-    // push checked above; its slots are write-capable and stable for this call.
-    let dst_run = unsafe { Run::<SubdivisionVertexWeights>::from_raw_parts(dst, ranges.count()) };
+        .push_run::<SubdivisionVertexWeights>(ranges.count());
+    ufbxi_check_return_err!(sc.error_view(), dst.is_some(), None, "dst");
+    let dst = dst.unwrap();
     let weights_run = Run::from_list(weights);
 
     // C: `ufbxi_nounroll for (size_t i = 0; i != ranges.count; i++)`
@@ -2078,15 +1712,18 @@ pub(crate) fn subdivision_copy_weights<RM: Mode, WM: Mode>(
         let range = ranges.at(i);
         let weight_span =
             weights_run.subrun(range.weight_begin() as usize, range.num_weights() as usize);
-        let out = dst_run.at(i);
+        let out = dst.at(i);
         // The C-shaped carrier stores a mutable-typed pointer, but this borrowed
         // source span remains frozen and every downstream consumer reads it.
-        out.set_weights(weight_span.as_ptr().cast_mut());
-        out.set_num_weights(weight_span.len());
+        // SAFETY: the bounded span of the source list, which outlives this level's
+        // temporary records; they are only ever read through.
+        let weights =
+            unsafe { List::from_raw_parts(weight_span.as_ptr().cast_mut(), weight_span.len()) };
+        out.weights_view().set(weights);
         i += 1;
     }
 
-    dst
+    Some(dst)
 }
 
 // ufbx.c:29603-29617 `ufbxi_init_source_vertex_weights`
@@ -2095,61 +1732,47 @@ pub(crate) fn subdivision_copy_weights<RM: Mode, WM: Mode>(
 pub(crate) fn init_source_vertex_weights(
     sc: &SubdivideContext,
     num_vertices: usize,
-) -> *mut SubdivisionVertexWeights {
-    let (dst, weights): (*mut SubdivisionVertexWeights, *mut SubdivisionWeight) = (
-        sc.tmp_view().push::<SubdivisionVertexWeights>(num_vertices),
-        sc.tmp_view().push::<SubdivisionWeight>(num_vertices),
+) -> Option<Run<'_, SubdivisionVertexWeights>> {
+    let (dst, weights) = (
+        sc.tmp_view()
+            .push_run::<SubdivisionVertexWeights>(num_vertices),
+        sc.tmp_view().push_run::<SubdivisionWeight>(num_vertices),
     );
     ufbxi_check_return_err!(
         sc.error_view(),
-        !dst.is_null() && !weights.is_null(),
-        core::ptr::null_mut(),
+        dst.is_some() && weights.is_some(),
+        None,
         "dst && weights"
     );
-    // SAFETY: both checked tmp-arena pushes own `num_vertices` stable,
-    // write-capable slots. This loop initializes every destination record and
-    // weight entry in C field-assignment order.
-    let (dst_run, weights_run) = unsafe {
-        (
-            Run::<SubdivisionVertexWeights>::from_raw_parts(dst, num_vertices),
-            Run::<SubdivisionWeight>::from_raw_parts(weights, num_vertices),
-        )
-    };
+    let (dst, weights) = (dst.unwrap(), weights.unwrap());
 
     // C: `ufbxi_nounroll for (size_t i = 0; i != num_vertices; i++)`
     let mut i: usize = 0;
     while i != num_vertices {
-        let out = dst_run.at(i);
-        out.set_weights(weights_run.subrun(i, 1).as_mut_ptr());
-        out.set_num_weights(1);
-        let weight = weights_run.at(i);
+        let out = dst.at(i);
+        out.weights_view().set_run(weights.subrun(i, 1));
+        let weight = weights.at(i);
         weight.set_index(i as u32);
         weight.set_weight(1.0);
         i += 1;
     }
 
-    dst
+    Some(dst)
 }
 
 // ufbx.c:29619-29644 `ufbxi_init_skin_weights`
 #[cfg(feature = "subdivision")]
 #[inline(never)]
-pub(crate) fn init_skin_weights<M: Mode>(
-    sc: &SubdivideContext,
+pub(crate) fn init_skin_weights<'a, M: Mode>(
+    sc: &'a SubdivideContext,
     num_vertices: usize,
     skin: &View<SkinDeformer, M>,
-) -> *mut SubdivisionVertexWeights {
-    let dst: *mut SubdivisionVertexWeights =
-        sc.tmp_view().push::<SubdivisionVertexWeights>(num_vertices);
-    ufbxi_check_return_err!(
-        sc.error_view(),
-        !dst.is_null(),
-        core::ptr::null_mut(),
-        "dst"
-    );
-    // SAFETY: the checked tmp-arena push owns `num_vertices` stable,
-    // write-capable destination slots. Each loop iteration initializes one.
-    let dst_run = unsafe { Run::<SubdivisionVertexWeights>::from_raw_parts(dst, num_vertices) };
+) -> Option<Run<'a, SubdivisionVertexWeights>> {
+    let dst = sc
+        .tmp_view()
+        .push_run::<SubdivisionVertexWeights>(num_vertices);
+    ufbxi_check_return_err!(sc.error_view(), dst.is_some(), None, "dst");
+    let dst = dst.unwrap();
 
     let vertices = skin.vertices_view();
     let source_weights = Run::from_list(skin.weights_view());
@@ -2161,25 +1784,17 @@ pub(crate) fn init_skin_weights<M: Mode>(
         let vertex = vertices.copy_at(i);
         let num_weights: usize = min_sz(sc.max_vertex_weights(), vertex.num_weights as usize);
 
-        let weights: *mut SubdivisionWeight = sc.tmp_view().push::<SubdivisionWeight>(num_weights);
+        let weights = sc.tmp_view().push_run::<SubdivisionWeight>(num_weights);
         // C: `ufbxi_check_err(&sc->error, weights);` — pointer-returning
         // function, so the C macro's `return 0` is NULL here.
-        ufbxi_check_return_err!(
-            sc.error_view(),
-            !weights.is_null(),
-            core::ptr::null_mut(),
-            "weights"
-        );
-        // SAFETY: the checked per-vertex tmp-arena push owns `num_weights`
-        // stable, write-capable entries initialized by the inner loop.
-        let weights_run = unsafe { Run::<SubdivisionWeight>::from_raw_parts(weights, num_weights) };
+        ufbxi_check_return_err!(sc.error_view(), weights.is_some(), None, "weights");
+        let weights = weights.unwrap();
 
         let weight_begin = vertex.weight_begin as usize;
         let source_span = source_weights.subrun(weight_begin, num_weights);
 
-        let out = dst_run.at(i);
-        out.set_weights(weights_run.as_mut_ptr());
-        out.set_num_weights(num_weights);
+        let out = dst.at(i);
+        out.weights_view().set_run(weights);
         // C: `ufbxi_nounroll for (size_t wi = 0; wi != num_weights; wi++)`
         let mut wi: usize = 0;
         while wi != num_weights {
@@ -2188,10 +1803,10 @@ pub(crate) fn init_skin_weights<M: Mode>(
             ufbxi_check_return_err!(
                 sc.error_view(),
                 cluster_index <= i32::MAX as u32,
-                core::ptr::null_mut(),
+                None,
                 "skin_weights[wi].cluster_index <= INT32_MAX"
             );
-            let weight = weights_run.at(wi);
+            let weight = weights.at(wi);
             weight.set_index(skin_weight.cluster_index());
             weight.set_weight(skin_weight.weight());
             wi += 1;
@@ -2199,7 +1814,7 @@ pub(crate) fn init_skin_weights<M: Mode>(
         i += 1;
     }
 
-    dst
+    Some(dst)
 }
 
 // ufbx.c:29646-29692 `ufbxi_subdivide_weights`
@@ -2213,55 +1828,46 @@ pub(crate) fn init_skin_weights<M: Mode>(
 /// must likewise address `num_weights` contiguous initialized entries that stay
 /// alive, unmoved and frozen while the weight callback reads them. These nested
 /// relational promises are not carried by the parameter types.
-pub(crate) unsafe fn subdivide_weights(
+pub(crate) fn subdivide_weights(
     sc: &SubdivideContext,
     ranges: &ListView<SubdivisionWeightRange>,
     weights: &ListView<SubdivisionWeight>,
-    src: *const SubdivisionVertexWeights,
+    src: Option<Run<'_, SubdivisionVertexWeights>>,
 ) -> Result<(), crate::native::error::Fail> {
-    ufbxi_check_err!(sc.error_view(), !src.is_null(), "src");
-    // SAFETY: the function contract supplies one initialized source record per
-    // source vertex, stable and frozen throughout layer subdivision.
-    let src_run = unsafe {
-        Run::<SubdivisionVertexWeights, Const>::from_const_raw_parts(
-            src,
-            sc.src_mesh_view().num_vertices(),
+    ufbxi_check_err!(sc.error_view(), src.is_some(), "src");
+    let src = src.unwrap();
+    // SAFETY: the run's own initialized records, viewed as untyped bytes; the values
+    // `subdivide_sum_vertex_weights` reads.
+    let values = unsafe {
+        Run::<u8, Const>::from_const_raw_parts(
+            src.as_ptr() as *const u8,
+            src.len() * size_of::<SubdivisionVertexWeights>(),
         )
     };
 
-    let mut input_mem = MaybeUninit::<SubdivideLayerInput>::uninit(); // ufbxi_uninit
-    let input: *mut SubdivideLayerInput = input_mem.as_mut_ptr();
-    // SAFETY: `input` addresses the local `input_mem`, so every field write is
-    // in-bounds; the accessor RHS values are safe reads of `sc`'s own state.
-    unsafe {
-        (*input).sum_fn = Some(subdivide_sum_vertex_weights);
-        (*input).sum_user = (sc as *const SubdivideContext) as *mut c_void;
-        (*input).values = src_run.as_ptr().cast::<c_void>();
-        (*input).indices = sc.src_mesh_view().vertex_indices_view().data();
-        (*input).stride = size_of::<SubdivisionVertexWeights>();
-        (*input).boundary = sc.opts_view().boundary();
-        (*input).check_split_data = false;
-        (*input).ignore_indices = true;
-    }
+    let input = SubdivideLayerInput {
+        sum_fn: Some(subdivide_sum_vertex_weights),
+        sum_user: (sc as *const SubdivideContext) as *mut c_void,
+        values,
+        indices: Run::from_list(sc.src_mesh_view().vertex_indices_view()).as_const(),
+        stride: size_of::<SubdivisionVertexWeights>(),
+        boundary: sc.opts_view().boundary(),
+        check_split_data: false,
+        ignore_indices: true,
+    };
 
     sc.set_total_weights(0);
 
-    let mut output_mem = MaybeUninit::<SubdivideLayerOutput>::uninit(); // ufbxi_uninit
-    let output: *mut SubdivideLayerOutput = output_mem.as_mut_ptr();
-    // SAFETY: `output`/`input` address the stack locals `output_mem`/`input_mem`,
-    // exclusively owned by this fn — write-capable provenance for the `Mut` mint,
-    // readable for the `Const` one — and the fields of `input` were fully
-    // initialized above; nothing writes through `input` while the frozen `Const`
-    // view is live.
-    let (output_view, input_view) = unsafe {
-        (
-            View::<SubdivideLayerOutput>::from_ptr(output),
-            View::<SubdivideLayerInput, Const>::from_ptr(input),
-        )
-    };
-    subdivide_layer(sc, output_view, input_view)?;
+    let mut output = SubdivideLayerOutput {
+        values: Run::empty(),
+        num_values: 0,
+        indices: Run::empty(),
+        num_indices: 0,
+        unique_per_vertex: false,
+    }; // ufbxi_uninit
+    subdivide_layer(sc, &mut output, &input)?;
 
-    let num_vertices: usize = output_view.num_values();
+    let num_vertices: usize = output.num_values;
     ufbx_assert!(
         num_vertices
             == sc
@@ -2271,24 +1877,27 @@ pub(crate) unsafe fn subdivide_weights(
                 .count()
     );
 
-    let dst_ranges: *mut SubdivisionWeightRange = sc
+    let dst_ranges = sc
         .result_view()
-        .push::<SubdivisionWeightRange>(num_vertices);
-    let dst_weights: *mut SubdivisionWeight = sc
+        .push_run::<SubdivisionWeightRange>(num_vertices);
+    let dst_weights = sc
         .result_view()
-        .push::<SubdivisionWeight>(sc.total_weights());
+        .push_run::<SubdivisionWeight>(sc.total_weights());
     // C-parity: upstream checks the OUT parameters `ranges && weights`, not the
     // freshly pushed `dst_ranges && dst_weights` (ufbx.c:29671); both call
     // sites pass the address of a list field, so the condition holds for every
     // caller and the reference parameters carry it in the type.
 
-    // SAFETY: after successful layer subdivision, `output.values` addresses the
-    // initialized `num_vertices`-element `SubdivisionVertexWeights` result run.
-    // That region stays stable and unwritten throughout this copy phase; the
-    // destination pushes above occupy distinct result-arena regions.
+    // C-parity: neither push is checked upstream (a failure faults on the first write).
+    let (dst_ranges, dst_weights) = (dst_ranges.unwrap(), dst_weights.unwrap());
+    // SAFETY: `subdivide_sum_vertex_weights` wrote `num_vertices` records of this type
+    // into the output, which the push aligned for any type.
     let src_weights = unsafe {
-        Run::<SubdivisionVertexWeights, Const>::from_const_raw_parts(
-            output_view.values().cast::<SubdivisionVertexWeights>(),
+        Run::<SubdivisionVertexWeights>::from_raw_parts(
+            output
+                .values
+                .as_mut_ptr()
+                .cast::<SubdivisionVertexWeights>(),
             num_vertices,
         )
     };
@@ -2296,51 +1905,27 @@ pub(crate) unsafe fn subdivide_weights(
     let mut weight_offset: usize = 0;
     let mut vi: usize = 0;
     while vi < num_vertices {
-        let ws = src_weights.copy_at(vi);
+        let ws = Run::from_list(src_weights.at(vi).weights_view());
         ufbxi_check_err!(
             sc.error_view(),
-            (u32::MAX as usize).wrapping_sub(weight_offset) >= ws.num_weights,
-            "(size_t)UINT32_MAX - weight_offset >= ws.num_weights"
+            (u32::MAX as usize).wrapping_sub(weight_offset) >= ws.len(),
+            "(size_t)UINT32_MAX - weight_offset >= ws.len()"
         );
 
-        // SAFETY: `dst_ranges` is a fresh `num_vertices`-element push and `vi`
-        // is in range; `sc.total_weights()` is the summer-accumulated sum of
-        // every output value's `num_weights`, so `weight_offset +
-        // ws.num_weights` stays within the `total_weights`-slot `dst_weights`
-        // push and the copy of `ws.num_weights` from this vertex's
-        // `ws.weights` run is in-bounds. The two pushes are distinct
-        // allocations (non-overlapping). The check above is only a `u32`
-        // overflow guard for `weight_begin`.
-        unsafe {
-            (*dst_ranges.add(vi)).weight_begin = weight_offset as u32;
-            (*dst_ranges.add(vi)).num_weights = ws.num_weights as u32;
-            core::ptr::copy_nonoverlapping(
-                ws.weights,
-                dst_weights.add(weight_offset),
-                ws.num_weights,
-            );
-        }
-        weight_offset = weight_offset.wrapping_add(ws.num_weights);
+        dst_ranges.write_at(
+            vi,
+            SubdivisionWeightRange {
+                weight_begin: weight_offset as u32,
+                num_weights: ws.len() as u32,
+            },
+        );
+        dst_weights.subrun(weight_offset, ws.len()).copy_from(ws);
+        weight_offset = weight_offset.wrapping_add(ws.len());
         vi += 1;
     }
 
-    // SAFETY: `dst_ranges` is the `num_vertices`-slot `sc->result` push and
-    // the loop above wrote both fields of every slot. `dst_weights` is the
-    // `total_weights`-slot push; the loop filled `[0, weight_offset)` where
-    // `weight_offset` is the sum of the output values' `num_weights`, and
-    // `total_weights` equals that sum because the layer walk invokes the summer
-    // exactly once per output value (face, first-seen or split edge, claimed
-    // vertex) and each call adds its retained `num_weights`. Neither push is
-    // null-checked (C checks the out parameters instead, see above): an
-    // allocation failure is not caught, and the copy loop above would already
-    // have written through the null pointer, so this argument covers only the
-    // successful-allocation path.
-    unsafe {
-        ranges.set_data(dst_ranges);
-        ranges.set_count(num_vertices);
-        weights.set_data(dst_weights);
-        weights.set_count(sc.total_weights());
-    }
+    ranges.set_run(dst_ranges);
+    weights.set_run(dst_weights);
 
     Ok(())
 }
@@ -2358,41 +1943,20 @@ pub(crate) fn subdivide_vertex_crease<M: Mode>(
     let src_indices: usize = src.indices().count;
     let src_values: usize = src.values().count;
 
-    // The pushed `values.data` is a `src_values+1`-element buffer.
-    // SAFETY: `data` is a `src_values + 1`-element `sc->result` push sized by
-    // the count stored just before it; a null result is checked on the next
-    // line and fails the level. The elements are uninitialized until the
-    // sentinel write below and the crease loop, which only write through the
-    // run and together cover every slot `[0, src_values]` before anything
-    // reads the list.
-    unsafe {
-        dst.values_view().set_count(src_values.wrapping_add(1));
-        dst.values_view()
-            .set_data(sc.result_view().push::<Real>(dst.values().count));
-    }
-    ufbxi_check_err!(
-        sc.error_view(),
-        !dst.values().data.is_null(),
-        "dst->values.data"
-    );
-    let dst_values = Run::from_list(dst.values_view());
+    let dst_values = sc
+        .result_view()
+        .push_run::<Real>(src_values.wrapping_add(1));
+    ufbxi_check_err!(sc.error_view(), dst_values.is_some(), "dst->values.data");
+    let dst_values = dst_values.unwrap();
+    dst.values_view().set_run(dst_values);
     dst_values.write_at(src_values, 0.0);
 
-    // The pushed `indices.data` is a `src_indices*4`-element buffer.
-    // SAFETY: `data` is a `4 * src_indices`-element `sc->result` push sized by
-    // the count stored just before it; a null result is checked on the next
-    // line and fails the level. The quad loop below writes all four slots of
-    // every source index before the list is read.
-    unsafe {
-        dst.indices_view().set_count(src_indices.wrapping_mul(4));
-        dst.indices_view()
-            .set_data(sc.result_view().push::<u32>(dst.indices().count));
-    }
-    ufbxi_check_err!(
-        sc.error_view(),
-        !dst.indices().data.is_null(),
-        "dst->indices.data"
-    );
+    let dst_indices = sc
+        .result_view()
+        .push_run::<u32>(src_indices.wrapping_mul(4));
+    ufbxi_check_err!(sc.error_view(), dst_indices.is_some(), "dst->indices.data");
+    let dst_indices = dst_indices.unwrap();
+    dst.indices_view().set_run(dst_indices);
 
     // Reduce the amount of vertex crease on each iteration
     // C: `ufbxi_nounroll for (size_t i = 0; i < src_values; i++)`
@@ -2412,7 +1976,6 @@ pub(crate) fn subdivide_vertex_crease<M: Mode>(
 
     // Write the crease at the vertex corner and zero (at `src_values`) on other ones
     let zero_index: u32 = src_values as u32;
-    let dst_indices = Run::from_list(dst.indices_view());
     // C: `ufbxi_nounroll for (size_t i = 0; i < src_indices; i++)`
     let mut i: usize = 0;
     while i < src_indices {
@@ -2448,7 +2011,7 @@ fn normalize_vec3_list(values: &ListView<Vec3>) {
 // the narrow blocks below cite their local obligations.
 #[cfg(feature = "subdivision")]
 #[inline(never)]
-pub(crate) unsafe fn subdivide_mesh_level(
+pub(crate) fn subdivide_mesh_level(
     sc: &SubdivideContext,
 ) -> Result<(), crate::native::error::Fail> {
     let mesh: &MeshView = sc.src_mesh_view();
@@ -2457,18 +2020,12 @@ pub(crate) unsafe fn subdivide_mesh_level(
     // C: `*result = *mesh;` — struct assignment (memcpy).
     result.write_value(mesh.copied());
 
-    let topo: *mut TopoEdge = sc.tmp_view().push::<TopoEdge>(mesh.num_indices());
-    ufbxi_check_err!(sc.error_view(), !topo.is_null(), "topo");
-    // SAFETY: `topo` is the fresh non-null `num_indices`-element push just
-    // checked, and `compute_topology` is handed exactly that mesh and count.
-    unsafe { compute_topology(mesh.as_ptr(), topo, mesh.num_indices()) };
-    sc.set_topo(topo);
-    sc.set_num_topo(mesh.num_indices());
-    // SAFETY: `compute_topology` initialized the full `num_indices`-element
-    // topology run above; tmp-arena storage is stable and the run is read-only
-    // for the remainder of this subdivision level.
-    let topo_view =
-        unsafe { Run::<TopoEdge, Const>::from_const_raw_parts(topo, mesh.num_indices()) };
+    let topo = sc.tmp_view().push_run::<TopoEdge>(mesh.num_indices());
+    ufbxi_check_err!(sc.error_view(), topo.is_some(), "topo");
+    let topo = topo.unwrap();
+    compute_topology(mesh, topo);
+    sc.topo_view().set_run(topo);
+    let topo_view: Run<'_, TopoEdge, Const> = topo.as_const();
 
     subdivide_attrib(
         sc,
@@ -2477,31 +2034,10 @@ pub(crate) unsafe fn subdivide_mesh_level(
         false,
     )?;
 
-    // SAFETY: each `*_raw()` addresses a live vertex-attribute field of
-    // `result`, zeroed in place to its own size (all-zero is a valid empty
-    // `VertexVec*`).
-    unsafe {
-        core::ptr::write_bytes(
-            result.vertex_uv_raw() as *mut u8,
-            0,
-            size_of::<crate::generated::VertexVec2>(),
-        );
-        core::ptr::write_bytes(
-            result.vertex_tangent_raw() as *mut u8,
-            0,
-            size_of::<VertexVec3>(),
-        );
-        core::ptr::write_bytes(
-            result.vertex_bitangent_raw() as *mut u8,
-            0,
-            size_of::<VertexVec3>(),
-        );
-        core::ptr::write_bytes(
-            result.vertex_color_raw() as *mut u8,
-            0,
-            size_of::<crate::generated::VertexVec4>(),
-        );
-    }
+    result.vertex_uv().set_zero();
+    result.vertex_tangent().set_zero();
+    result.vertex_bitangent().set_zero();
+    result.vertex_color().set_zero();
 
     // The set-list views serve the arena copies, checked walks and guarded
     // first-element reads below.
@@ -2543,20 +2079,8 @@ pub(crate) unsafe fn subdivide_mesh_level(
                     true,
                 )?;
             } else {
-                // SAFETY: each `*_raw()` addresses a live attribute field of this
-                // set, zeroed in place to its own size.
-                unsafe {
-                    core::ptr::write_bytes(
-                        set.vertex_tangent_raw() as *mut u8,
-                        0,
-                        size_of::<VertexVec3>(),
-                    );
-                    core::ptr::write_bytes(
-                        set.vertex_bitangent_raw() as *mut u8,
-                        0,
-                        size_of::<VertexVec3>(),
-                    );
-                }
+                set.vertex_tangent().set_zero();
+                set.vertex_bitangent().set_zero();
             }
         }
     }
@@ -2623,14 +2147,13 @@ pub(crate) unsafe fn subdivide_mesh_level(
         )?;
     }
 
-    let result_sub: *mut SubdivisionResult = sc.result_view().push_zero::<SubdivisionResult>(1);
-    ufbxi_check_err!(sc.error_view(), !result_sub.is_null(), "result_sub");
+    let result_sub = sc.result_view().push_zero_one::<SubdivisionResult>();
+    ufbxi_check_err!(sc.error_view(), result_sub.is_some(), "result_sub");
+    let result_sub: &View<SubdivisionResult> = result_sub.unwrap();
     // SAFETY: `result_sub` is the fresh non-null result-arena push above, so the
     // view carries that buffer's write-capable provenance, and the result arena
     // outlives the destination mesh the ref is stored into (`to_ref` contract).
-    result.set_subdivision_result(Some(unsafe {
-        View::<SubdivisionResult>::from_ptr(result_sub).to_ref()
-    }));
+    result.set_subdivision_result(Some(unsafe { result_sub.to_ref() }));
 
     if sc.opts_view().evaluate_source_vertices() || sc.opts_view().evaluate_skin_weights() {
         // The source mesh's previous-level result is read-only in this scope, so
@@ -2638,11 +2161,6 @@ pub(crate) unsafe fn subdivide_mesh_level(
         // `result_sub`, a distinct fresh allocation).
         let mesh_sub_view: Option<&View<SubdivisionResult, Const>> =
             mesh.subdivision_result().map(|sub| sub.view::<Const>());
-        // SAFETY: `result_sub` is the fresh non-null result-arena push above, so
-        // the view carries that buffer's write-capable provenance; no other
-        // reference to those bytes is formed while it is live.
-        let result_sub_view: &View<SubdivisionResult> =
-            unsafe { View::<SubdivisionResult>::from_ptr(result_sub) };
 
         let mut skin: Option<&View<SkinDeformer>> = None;
         if sc.opts_view().evaluate_skin_weights() {
@@ -2667,13 +2185,16 @@ pub(crate) unsafe fn subdivide_mesh_level(
             max_weights = max_sz(max_weights, skin_view.clusters().count);
         }
 
-        sc.set_tmp_vertex_weights(sc.tmp_view().push_zero::<Real>(mesh.num_vertices()));
-        sc.set_tmp_weights(sc.tmp_view().push::<SubdivisionWeight>(max_weights));
+        let tmp_vertex_weights = sc.tmp_view().push_zero_run::<Real>(mesh.num_vertices());
+        let tmp_weights = sc.tmp_view().push_run::<SubdivisionWeight>(max_weights);
         ufbxi_check_err!(
             sc.error_view(),
-            !sc.tmp_vertex_weights().is_null() && !sc.tmp_weights().is_null(),
+            tmp_vertex_weights.is_some() && tmp_weights.is_some(),
             "sc->tmp_vertex_weights && sc->tmp_weights"
         );
+        sc.tmp_vertex_weights_view()
+            .set_run(tmp_vertex_weights.unwrap());
+        sc.tmp_weights_view().set_run(tmp_weights.unwrap());
 
         if sc.opts_view().evaluate_source_vertices() {
             sc.set_max_vertex_weights(if sc.opts_view().max_source_vertices() != 0 {
@@ -2682,7 +2203,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
                 usize::MAX
             });
 
-            let weights: *mut SubdivisionVertexWeights;
+            let weights: Option<Run<'_, SubdivisionVertexWeights>>;
             if let Some(sub) = mesh_sub_view.filter(|sub| sub.source_vertex_ranges().count > 0) {
                 weights = subdivision_copy_weights(
                     sc,
@@ -2693,20 +2214,12 @@ pub(crate) unsafe fn subdivide_mesh_level(
                 weights = init_source_vertex_weights(sc, mesh.num_vertices());
             }
 
-            // SAFETY: `weights` has `mesh.num_vertices()` initialized records:
-            // either the fresh initializer's exact count or the previous
-            // subdivision result's per-level range-count invariant. The record
-            // run and every nested weight span stay stable and frozen while
-            // `subdivide_weights` reads them. The out-param views are safe
-            // projections of the distinct fresh `result_sub_view`.
-            unsafe {
-                subdivide_weights(
-                    sc,
-                    result_sub_view.source_vertex_ranges_view(),
-                    result_sub_view.source_vertex_weights_view(),
-                    weights,
-                )
-            }?;
+            subdivide_weights(
+                sc,
+                result_sub.source_vertex_ranges_view(),
+                result_sub.source_vertex_weights_view(),
+                weights,
+            )?;
         }
 
         if let Some(skin_view) = skin {
@@ -2716,7 +2229,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
                 usize::MAX
             });
 
-            let weights: *mut SubdivisionVertexWeights;
+            let weights: Option<Run<'_, SubdivisionVertexWeights>>;
             // C-parity: the guard reads `source_vertex_ranges` here too
             // (ufbx.c:29848), not `skin_cluster_ranges`.
             if let Some(sub) = mesh_sub_view.filter(|sub| sub.source_vertex_ranges().count > 0) {
@@ -2729,20 +2242,12 @@ pub(crate) unsafe fn subdivide_mesh_level(
                 weights = init_skin_weights(sc, mesh.num_vertices(), skin_view);
             }
 
-            // SAFETY: `weights` has `mesh.num_vertices()` initialized records:
-            // either the fresh initializer's exact count or the previous
-            // subdivision result's per-level skin-range-count invariant. The
-            // record run and every nested weight span stay stable and frozen
-            // while `subdivide_weights` reads them. The out-param views are safe
-            // projections of the distinct fresh `result_sub_view`.
-            unsafe {
-                subdivide_weights(
-                    sc,
-                    result_sub_view.skin_cluster_ranges_view(),
-                    result_sub_view.skin_cluster_weights_view(),
-                    weights,
-                )
-            }?;
+            subdivide_weights(
+                sc,
+                result_sub.skin_cluster_ranges_view(),
+                result_sub.skin_cluster_weights_view(),
+                weights,
+            )?;
         }
     }
 
@@ -2753,28 +2258,18 @@ pub(crate) unsafe fn subdivide_mesh_level(
     result.set_num_triangles(mesh.num_indices().wrapping_mul(2));
 
     let vertex_indices: &ListView<u32> = result.vertex_indices_view();
-    // SAFETY: `subdivide_attrib` published `vertex_position.indices` as the
-    // fully written `4 * mesh.num_indices()` result push, and `num_indices` was
-    // set to exactly that above; both lists alias the same live result-arena
-    // run.
-    unsafe {
-        vertex_indices.set_data(result.vertex_position().indices().data);
-        vertex_indices.set_count(result.num_indices());
-    }
+    vertex_indices.set_run(
+        Run::from_list(result.vertex_position().indices_view()).subrun(0, result.num_indices()),
+    );
     let vertices: &ListView<Vec3> = result.vertices_view();
-    // SAFETY: `num_vertices` was set above from `vertex_position.values.count`,
-    // so this copies the valid `vertex_position.values` pair published by
-    // `subdivide_attrib` (a live, fully initialized result-arena run).
-    unsafe {
-        vertices.set_data(result.vertex_position().values().data);
-        vertices.set_count(result.num_vertices());
-    }
+    vertices.set_run(
+        Run::from_list(result.vertex_position().values_view()).subrun(0, result.num_vertices()),
+    );
 
     let num_faces = result.num_faces();
     let faces_write = sc.result_view().push_run::<Face>(num_faces);
     ufbxi_check_err!(sc.error_view(), faces_write.is_some(), "result->faces.data");
     let faces_write = faces_write.unwrap();
-    let faces = faces_write.as_mut_ptr();
 
     let mut i: usize = 0;
     while i < num_faces {
@@ -2783,9 +2278,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
         face.set_num_indices(4);
         i += 1;
     }
-    // SAFETY: the loop initialized every slot of the stable result-arena run.
-    let faces = unsafe { List::from_raw_parts(faces, num_faces) };
-    result.faces_view().set(faces);
+    result.faces_view().set_run(faces_write);
 
     if !mesh.edges().data.is_null() {
         let edges: &ListView<Edge> = result.edges_view();
@@ -2798,68 +2291,32 @@ pub(crate) unsafe fn subdivide_mesh_level(
                 .wrapping_mul(2)
                 .wrapping_add(result.num_faces()),
         );
-        // SAFETY: `data` is a `num_edges`-element `sc->result` push sized by
-        // the count stored just before it; a null result is checked on the
-        // next line and fails the level. The two loops below write slots
-        // `[0, 2 * mesh.num_edges())` then `[.., + num_faces)`, i.e. every
-        // slot, before the list is read.
-        unsafe {
-            edges.set_count(result.num_edges());
-            edges.set_data(sc.result_view().push::<Edge>(result.num_edges()));
-        }
-        ufbxi_check_err!(
-            sc.error_view(),
-            !edges.data().is_null(),
-            "result->edges.data"
-        );
+        let run = sc.result_view().push_run::<Edge>(result.num_edges());
+        ufbxi_check_err!(sc.error_view(), run.is_some(), "result->edges.data");
+        edges.set_run(run.unwrap());
 
         if !mesh.edge_crease().data.is_null() {
-            // SAFETY: as for `edges` above: a `num_edges`-element result push
-            // whose null result is checked on the next line, and the two edge
-            // loops below write every slot: their `edge_crease` writes are
-            // guarded by the same non-null data, so they run exactly when
-            // this push happened.
-            unsafe {
-                edge_crease.set_count(result.num_edges());
-                edge_crease.set_data(sc.result_view().push::<Real>(result.num_edges()));
-            }
-            ufbxi_check_err!(
-                sc.error_view(),
-                !edge_crease.data().is_null(),
-                "result->edge_crease.data"
-            );
+            let run = sc.result_view().push_run::<Real>(result.num_edges());
+            ufbxi_check_err!(sc.error_view(), run.is_some(), "result->edge_crease.data");
+            edge_crease.set_run(run.unwrap());
         }
         if !mesh.edge_smoothing().data.is_null() {
-            // SAFETY: as for `edges` above: a `num_edges`-element result push
-            // whose null result is checked on the next line, and the two edge
-            // loops below write every slot: their `edge_smoothing` writes are
-            // guarded by the same non-null data, so they run exactly when
-            // this push happened.
-            unsafe {
-                edge_smoothing.set_count(result.num_edges());
-                edge_smoothing.set_data(sc.result_view().push::<bool>(result.num_edges()));
-            }
+            let run = sc.result_view().push_run::<bool>(result.num_edges());
             ufbxi_check_err!(
                 sc.error_view(),
-                !edge_smoothing.data().is_null(),
+                run.is_some(),
                 "result->edge_smoothing.data"
             );
+            edge_smoothing.set_run(run.unwrap());
         }
         if !mesh.edge_visibility().data.is_null() {
-            // SAFETY: as for `edges` above: a `num_edges`-element result push
-            // whose null result is checked on the next line, and the two edge
-            // loops below write every slot: their `edge_visibility` writes are
-            // guarded by the same non-null data, so they run exactly when
-            // this push happened.
-            unsafe {
-                edge_visibility.set_count(result.num_edges());
-                edge_visibility.set_data(sc.result_view().push::<bool>(result.num_edges()));
-            }
+            let run = sc.result_view().push_run::<bool>(result.num_edges());
             ufbxi_check_err!(
                 sc.error_view(),
-                !edge_visibility.data().is_null(),
+                run.is_some(),
                 "result->edge_visibility.data"
             );
+            edge_visibility.set_run(run.unwrap());
         }
 
         let mut di: usize = 0;
@@ -2942,89 +2399,37 @@ pub(crate) unsafe fn subdivide_mesh_level(
     let face_smoothing_mask: &ListView<u32> = result.face_smoothing_mask_view();
 
     if !mesh.face_material().data.is_null() {
-        // SAFETY: `data` is a `result.num_faces() == mesh.num_indices()`
-        // element result push whose null result is checked on the next line.
-        // The per-face loop below fills `face.num_indices` slots per source
-        // face at a running offset; this fn's contract that source face
-        // ranges tile `num_indices` makes those writes cover every slot
-        // before the list is read.
-        unsafe {
-            face_material.set_count(result.num_faces());
-            face_material.set_data(sc.result_view().push::<u32>(result.num_faces()));
-        }
-        ufbxi_check_err!(
-            sc.error_view(),
-            !face_material.data().is_null(),
-            "result->face_material.data"
-        );
+        let run = sc.result_view().push_run::<u32>(result.num_faces());
+        ufbxi_check_err!(sc.error_view(), run.is_some(), "result->face_material.data");
+        face_material.set_run(run.unwrap());
     }
     if !mesh.face_smoothing().data.is_null() {
-        // SAFETY: `data` is a `result.num_faces() == mesh.num_indices()`
-        // element result push whose null result is checked on the next line.
-        // The per-face loop below fills `face.num_indices` slots per source
-        // face at a running offset; this fn's contract that source face
-        // ranges tile `num_indices` makes those writes cover every slot
-        // before the list is read.
-        unsafe {
-            face_smoothing.set_count(result.num_faces());
-            face_smoothing.set_data(sc.result_view().push::<bool>(result.num_faces()));
-        }
+        let run = sc.result_view().push_run::<bool>(result.num_faces());
         ufbxi_check_err!(
             sc.error_view(),
-            !face_smoothing.data().is_null(),
+            run.is_some(),
             "result->face_smoothing.data"
         );
+        face_smoothing.set_run(run.unwrap());
     }
     if !mesh.face_group().data.is_null() {
-        // SAFETY: `data` is a `result.num_faces() == mesh.num_indices()`
-        // element result push whose null result is checked on the next line.
-        // The per-face loop below fills `face.num_indices` slots per source
-        // face at a running offset; this fn's contract that source face
-        // ranges tile `num_indices` makes those writes cover every slot
-        // before the list is read.
-        unsafe {
-            face_group.set_count(result.num_faces());
-            face_group.set_data(sc.result_view().push::<u32>(result.num_faces()));
-        }
-        ufbxi_check_err!(
-            sc.error_view(),
-            !face_group.data().is_null(),
-            "result->face_group.data"
-        );
+        let run = sc.result_view().push_run::<u32>(result.num_faces());
+        ufbxi_check_err!(sc.error_view(), run.is_some(), "result->face_group.data");
+        face_group.set_run(run.unwrap());
     }
     if !mesh.face_hole().data.is_null() {
-        // SAFETY: `data` is a `result.num_faces() == mesh.num_indices()`
-        // element result push whose null result is checked on the next line.
-        // The per-face loop below fills `face.num_indices` slots per source
-        // face at a running offset; this fn's contract that source face
-        // ranges tile `num_indices` makes those writes cover every slot
-        // before the list is read.
-        unsafe {
-            face_hole.set_count(result.num_faces());
-            face_hole.set_data(sc.result_view().push::<bool>(result.num_faces()));
-        }
-        ufbxi_check_err!(
-            sc.error_view(),
-            !face_hole.data().is_null(),
-            "result->face_hole.data"
-        );
+        let run = sc.result_view().push_run::<bool>(result.num_faces());
+        ufbxi_check_err!(sc.error_view(), run.is_some(), "result->face_hole.data");
+        face_hole.set_run(run.unwrap());
     }
     if !mesh.face_smoothing_mask().data.is_null() {
-        // SAFETY: `data` is a `result.num_faces() == mesh.num_indices()`
-        // element result push whose null result is checked on the next line.
-        // The per-face loop below fills `face.num_indices` slots per source
-        // face at a running offset; this fn's contract that source face
-        // ranges tile `num_indices` makes those writes cover every slot
-        // before the list is read.
-        unsafe {
-            face_smoothing_mask.set_count(result.num_faces());
-            face_smoothing_mask.set_data(sc.result_view().push::<u32>(result.num_faces()));
-        }
+        let run = sc.result_view().push_run::<u32>(result.num_faces());
         ufbxi_check_err!(
             sc.error_view(),
-            !face_smoothing_mask.data().is_null(),
+            run.is_some(),
             "result->face_smoothing_mask.data"
         );
+        face_smoothing_mask.set_run(run.unwrap());
     }
 
     if result.material_parts().count > 0 {
@@ -3162,22 +2567,16 @@ pub(crate) fn subdivide_mesh_imp(
         // temp allocator stays live through that ownership rotation.
         unsafe { sc.result_view().set_ator(sc.ator_tmp_mut_ptr()) };
 
-        // SAFETY: `sc` is a valid subdivide context (construction invariant);
-        // its `src_mesh`/`dst_mesh` slots are two distinct fields of that
-        // context, so the copy is non-overlapping, and the bufs rotated here
-        // are sc's own. `Buf` is a plain pointer/integer/bool
-        // aggregate, so zeroing `result` leaves a valid empty buffer.
-        unsafe {
-            subdivide_mesh_level(sc)?;
+        subdivide_mesh_level(sc)?;
 
-            // C: `sc->src_mesh = sc->dst_mesh;` — struct assignment (memcpy).
-            sc.src_mesh_view().write_value(sc.dst_mesh_view().copied());
+        // C: `sc->src_mesh = sc->dst_mesh;` — struct assignment (memcpy).
+        sc.src_mesh_view().write_value(sc.dst_mesh_view().copied());
 
-            buf_free(sc.source_view());
-            buf_free(sc.tmp_view());
-            sc.set_source(sc.take_result());
-            core::ptr::write_bytes(sc.result_mut_ptr() as *mut u8, 0, size_of::<Buf>());
-        }
+        buf_free(sc.source_view());
+        buf_free(sc.tmp_view());
+        sc.set_source(sc.take_result());
+        sc.result_view()
+            .write_value(crate::native::zeroed::zeroed());
         i += 1;
     }
 
@@ -3185,8 +2584,7 @@ pub(crate) fn subdivide_mesh_imp(
     // result header was zeroed. Final-level chunks are owned by the live result
     // allocator and transferred together with its state into the result imp.
     unsafe { sc.result_view().set_ator(sc.ator_result_mut_ptr()) };
-    // SAFETY: the final level acts on sc's own state (construction invariant).
-    unsafe { subdivide_mesh_level(sc)? };
+    subdivide_mesh_level(sc)?;
     buf_free(sc.tmp_view());
 
     let mesh: &MeshView = sc.dst_mesh_view();
@@ -3198,84 +2596,49 @@ pub(crate) fn subdivide_mesh_imp(
     mesh.set_num_line_faces(0);
 
     if !sc.opts_view().interpolate_normals() {
-        // SAFETY: each `*_raw()` addresses a live `VertexVec3` field of sc's own
-        // mesh slot, zeroed in place; all-zero is a valid `VertexVec3` (null
-        // data, zero counts, `false` flags).
-        unsafe {
-            core::ptr::write_bytes(
-                mesh.vertex_normal_raw() as *mut u8,
-                0,
-                size_of::<VertexVec3>(),
-            );
-            core::ptr::write_bytes(
-                mesh.skinned_normal_raw() as *mut u8,
-                0,
-                size_of::<VertexVec3>(),
-            );
-        }
+        mesh.vertex_normal().set_zero();
+        mesh.skinned_normal().set_zero();
     }
 
     if !sc.opts_view().interpolate_normals() && !sc.opts_view().ignore_normals() {
-        let topo: *mut TopoEdge = sc.tmp_view().push::<TopoEdge>(mesh.num_indices());
-        ufbxi_check_err!(sc.error_view(), !topo.is_null(), "topo");
-        // SAFETY: `topo` is the fresh non-null `num_indices`-element push just
-        // checked, and `compute_topology` is handed exactly that mesh and that
-        // `num_indices`-element run.
-        unsafe { compute_topology(mesh.as_ptr(), topo, mesh.num_indices()) };
+        let topo = sc.tmp_view().push_run::<TopoEdge>(mesh.num_indices());
+        ufbxi_check_err!(sc.error_view(), topo.is_some(), "topo");
+        let topo = topo.unwrap();
+        compute_topology(mesh, topo);
 
-        let normal_indices: *mut u32 = sc.result_view().push::<u32>(mesh.num_indices());
-        ufbxi_check_err!(sc.error_view(), !normal_indices.is_null(), "normal_indices");
+        let normal_indices = sc.result_view().push_run::<u32>(mesh.num_indices());
+        ufbxi_check_err!(sc.error_view(), normal_indices.is_some(), "normal_indices");
+        let normal_indices = normal_indices.unwrap();
 
-        // SAFETY: `topo` and `normal_indices` are the fresh non-null
-        // `num_indices`-element pushes just checked, and both counts passed
-        // are that same `num_indices`.
-        let num_normals: usize = unsafe {
-            generate_normal_mapping(
-                mesh.as_ptr(),
-                topo,
-                mesh.num_indices(),
-                normal_indices,
-                mesh.num_indices(),
-                true,
-            )
-        };
+        let num_normals: usize =
+            generate_normal_mapping_run(mesh, topo.as_const(), normal_indices, true);
         if num_normals == mesh.num_vertices() {
             mesh.skinned_normal().set_unique_per_vertex(true);
         }
 
-        let mut normal_data: *mut Vec3 = sc.result_view().push::<Vec3>(num_normals.wrapping_add(1));
-        ufbxi_check_err!(sc.error_view(), !normal_data.is_null(), "normal_data");
-        // SAFETY: the push holds `num_normals + 1` elements, so element 0
-        // exists and one past it is in bounds; `compute_normals` then fills
-        // exactly the remaining `num_normals` through `normal_indices`, and
-        // the mapping above guarantees those indices are `< num_normals`.
-        // `generate_normal_mapping` initialized all `mesh.num_indices()` index
-        // slots above. Both result-arena runs remain live and unmoved with the
-        // mesh, so complete descriptors can be constructed after the fill.
-        let (normal_values, normal_mapping) = unsafe {
-            *normal_data.add(0) = ZERO_VEC3;
-            normal_data = normal_data.add(1);
+        let normal_data = sc
+            .result_view()
+            .push_run::<Vec3>(num_normals.wrapping_add(1));
+        ufbxi_check_err!(sc.error_view(), normal_data.is_some(), "normal_data");
+        let normal_data = normal_data.unwrap();
 
-            compute_normals(
-                mesh.as_ptr(),
-                mesh.skinned_position().as_ptr(),
-                normal_indices,
-                mesh.num_indices(),
-                normal_data,
-                num_normals,
-                sc.opts_view().normal_weighting(),
-            );
+        // C: `normal_data[0] = ufbx_zero_vec3; normal_data++;`
+        normal_data.write_at(0, ZERO_VEC3);
+        let normal_data = normal_data.subrun(1, num_normals);
 
-            (
-                List::from_raw_parts(normal_data, num_normals),
-                List::from_raw_parts(normal_indices, mesh.num_indices()),
-            )
-        };
+        compute_normals_run(
+            None,
+            mesh,
+            mesh.skinned_position(),
+            normal_indices.as_const(),
+            normal_data,
+            sc.opts_view().normal_weighting(),
+        );
 
         mesh.set_generated_normals(true);
         mesh.vertex_normal().set_exists(true);
-        mesh.vertex_normal().values_view().set(normal_values);
-        mesh.vertex_normal().indices_view().set(normal_mapping);
+        mesh.vertex_normal().values_view().set_run(normal_data);
+        mesh.vertex_normal().indices_view().set_run(normal_indices);
 
         mesh.set_skinned_normal(mesh.vertex_normal().copied());
     }
@@ -3306,18 +2669,12 @@ pub(crate) fn subdivide_mesh_imp(
     sc.set_imp(sc.result_view().push::<MeshImp>(1));
     ufbxi_check_err!(sc.error_view(), !sc.imp().is_null(), "sc->imp");
 
-    let dst_sub: *mut SubdivisionResult = mesh
-        .subdivision_result()
-        .map_or(core::ptr::null_mut(), |r| r.ptr());
-    // SAFETY: `subdivide_mesh_level` always installs a `SubdivisionResult` on
-    // the destination mesh (the `result_sub` push there), so `dst_sub` is
-    // non-null and points into sc's own result arena.
-    unsafe {
-        (*dst_sub).result_memory_used = sc.ator_result_view().current_size();
-        (*dst_sub).temp_memory_used = sc.ator_tmp_view().current_size();
-        (*dst_sub).result_allocs = sc.ator_result_view().num_allocs();
-        (*dst_sub).temp_allocs = sc.ator_tmp_view().num_allocs();
-    }
+    // `subdivide_mesh_level` always installs a `SubdivisionResult` on the destination.
+    let dst_sub: &View<SubdivisionResult> = mesh.subdivision_result().unwrap().view();
+    dst_sub.set_result_memory_used(sc.ator_result_view().current_size());
+    dst_sub.set_temp_memory_used(sc.ator_tmp_view().current_size());
+    dst_sub.set_result_allocs(sc.ator_result_view().num_allocs());
+    dst_sub.set_temp_allocs(sc.ator_tmp_view().num_allocs());
 
     // C: `ufbxi_init_ref(...)` / `sc->imp->magic = ...` / `sc->imp->mesh =
     // sc->dst_mesh` / `sc->imp->refcount.ator = sc->ator_result` /
@@ -3337,9 +2694,8 @@ pub(crate) fn subdivide_mesh_imp(
         )
     };
 
-    // SAFETY: the imp header is fully initialized just above, so its `mesh`
-    // payload is a live `Mesh` this call owns.
-    unsafe { (*sc.imp()).mesh.subdivision_evaluated = true };
+    // C: `sc->imp->mesh.subdivision_evaluated = true;`
+    finished_imp.payload_view().set_subdivision_evaluated(true);
 
     Ok(finished_imp)
 }

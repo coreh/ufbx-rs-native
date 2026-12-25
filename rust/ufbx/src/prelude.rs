@@ -6,7 +6,7 @@ use crate::generated::format_error;
 use crate::generated::{
     Error, Progress, ProgressResult, RawAllocator, RawStream, RawVertexStream, Vec2, Vec3, Vec4,
 };
-use crate::native::view::{view_read, view_read_shared, view_write};
+use crate::native::view::{view_read, view_read_shared, view_write, Run};
 use crate::{OpenFileInfo, RawThreadPool};
 use std::alloc::{self, GlobalAlloc, Layout, System};
 use std::any::Any;
@@ -88,7 +88,7 @@ impl<T> List<T> {
 
 impl<T> AsRef<[T]> for List<T> {
     fn as_ref(&self) -> &[T] {
-        unsafe { slice_from_ptr(self.data, self.count) }
+        self
     }
 }
 
@@ -136,7 +136,7 @@ impl<T> RefList<T> {
 
 impl<T> AsRef<[Ref<T>]> for RefList<T> {
     fn as_ref(&self) -> &[Ref<T>] {
-        unsafe { slice_from_ptr(self.data, self.count) }
+        self
     }
 }
 
@@ -252,7 +252,7 @@ impl<T> Copy for Ref<T> {}
 
 impl<T> AsRef<T> for Ref<T> {
     fn as_ref(&self) -> &T {
-        unsafe { &*self.ptr.as_ptr() }
+        self
     }
 }
 
@@ -302,6 +302,19 @@ impl RawStringView {
     #[inline(always)]
     pub(crate) fn set_length(&self, length: usize) {
         view_write!(self, length, length)
+    }
+}
+
+impl RawStringView {
+    /// The option as a `ufbx_string`.
+    ///
+    /// # Safety
+    /// `ufbxi_fixup_opts_string()` must have interned this option already, which makes
+    /// it a pooled string that lives as long as the scene.
+    #[inline(always)]
+    pub(crate) unsafe fn interned(&self) -> String {
+        // SAFETY: fn contract.
+        unsafe { String::new_c(self.data(), self.length()) }
     }
 }
 
@@ -356,6 +369,21 @@ impl<M: crate::native::view::Mode> crate::native::view::View<Blob, M> {
     pub(crate) fn size(&self) -> usize {
         view_read_shared!(self, size)
     }
+    /// The blob's bytes, borrowed for the view's own lifetime.
+    #[inline(always)]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: per the mint's per-leaf discipline a viewed `Blob` field holds a
+        // valid `ufbx_blob`: `data` addresses `size` readable bytes that stay live and
+        // unwritten while this view borrow lasts.
+        unsafe { crate::prelude::slice_from_ptr(self.data(), self.size()) }
+    }
+    /// C: `{ blob.data + begin, size }`, a window that shares the blob's storage.
+    #[inline(always)]
+    pub(crate) fn sub_blob(&self, begin: usize, size: usize) -> Blob {
+        assert!(begin <= self.size() && size <= self.size() - begin);
+        // SAFETY: the window was just checked to lie inside this blob.
+        unsafe { Blob::new_c(self.data().wrapping_add(begin), size) }
+    }
 }
 
 impl BlobView {
@@ -363,6 +391,13 @@ impl BlobView {
     #[inline(always)]
     pub(crate) fn set(&self, value: Blob) {
         self.write_value(value)
+    }
+    /// C: `blob.data = data; blob.size = size;` for a pushed run (see
+    /// [`ListView::set_run`]).
+    #[inline(always)]
+    pub(crate) fn set_run(&self, run: Run<'_, u8>) {
+        // SAFETY: the run vouches for `len` contiguous arena slots.
+        self.set(unsafe { Blob::new_c(run.as_ptr(), run.len()) });
     }
 }
 
@@ -389,6 +424,26 @@ pub(crate) type RawStreamView = crate::native::view::View<crate::generated::RawS
 
 #[cfg_attr(not(feature = "geometry-cache"), allow(dead_code))]
 impl RawStreamView {
+    /// C: `stream->read_fn(stream->user, dst, size)`. A viewed stream is open: its
+    /// callbacks and `user` are the ones its open callback filled in together.
+    pub(crate) fn read(&self, dst: crate::native::view::Run<'_, u8>) -> usize {
+        let read_fn = self.read_fn().expect("stream read_fn");
+        // SAFETY: the stream's own callback and `user`; `dst` is writable for its length.
+        unsafe { read_fn(self.user(), dst.as_mut_ptr() as *mut c_void, dst.len()) }
+    }
+    /// C: `stream->skip_fn(stream->user, size)`
+    pub(crate) fn skip(&self, size: usize) -> bool {
+        let skip_fn = self.skip_fn().expect("stream skip_fn");
+        // SAFETY: the stream's own callback and `user`.
+        unsafe { skip_fn(self.user(), size) }
+    }
+    /// C: `if (stream->close_fn) { stream->close_fn(stream->user); }`
+    pub(crate) fn close(&self) {
+        if let Some(close_fn) = self.close_fn() {
+            // SAFETY: the stream's own callback and `user`; every caller closes once.
+            unsafe { close_fn(self.user()) };
+        }
+    }
     #[inline(always)]
     pub(crate) fn read_fn(
         &self,
@@ -531,7 +586,7 @@ impl<T, M: crate::native::view::Mode> crate::native::view::View<List<T>, M> {
         mut less: impl FnMut(&crate::native::view::View<T, M>) -> bool,
         mut eq: impl FnMut(&crate::native::view::View<T, M>) -> bool,
     ) -> Option<usize> {
-        let run = crate::native::view::Run::from_list(self);
+        let run = Run::from_list(self);
         let mut index: usize = usize::MAX;
         crate::native::platform::macro_lower_bound_eq(
             linear_size,
@@ -560,7 +615,7 @@ impl<T, M: crate::native::view::Mode> crate::native::view::View<List<T>, M> {
     ) -> usize {
         // Snapshot the list's stored data/count pair once, matching the C
         // macro's local `mi_data`/`mi_hi` values for the whole search.
-        let run = crate::native::view::Run::from_list(self);
+        let run = Run::from_list(self);
         let mut end: usize = begin;
         crate::native::platform::macro_upper_bound_eq(
             linear_size,
@@ -584,19 +639,14 @@ impl<T> ListView<T> {
     #[inline(always)]
     #[must_use]
     pub(crate) fn push_copy(&self, buf: &crate::native::buf::BufView, src: &[T]) -> bool {
-        let data: *mut T = buf.push_copy_slice(src);
-        // SAFETY: a non-null `data` is the `src.len()`-long copy just pushed.
-        self.set(unsafe { List::from_raw_parts(data, if data.is_null() { 0 } else { src.len() }) });
-        !data.is_null()
+        self.set_opt_run(buf.push_copy_run(Run::from_slice(src)))
     }
     /// C: `list->data = ufbxi_push_copy(buf, T, list->count, list->data);`
     /// Returns C's following `list->data != NULL`; on failure the list is empty.
     #[inline(always)]
     #[must_use]
     pub(crate) fn push_dup(&self, buf: &crate::native::buf::BufView) -> bool {
-        // SAFETY: a viewed list describes `count` initialized elements, and the
-        // pushed copy is a separate allocation.
-        self.push_copy(buf, unsafe { slice_from_ptr(self.data(), self.count()) })
+        self.set_opt_run(buf.push_copy_run(Run::from_list(self)))
     }
     /// C: `list.count = n; list.data = ufbxi_push_zero(buf, T, n);`
     /// Returns C's following `list.data != NULL`; on failure the list is empty.
@@ -606,11 +656,7 @@ impl<T> ListView<T> {
     where
         T: crate::native::zeroed::Zeroable,
     {
-        let data: *mut T = buf.push_zero(n);
-        // SAFETY: a non-null `data` is the `n`-long run just pushed, whose zero
-        // bytes are initialized `T`s (`Zeroable`).
-        self.set(unsafe { List::from_raw_parts(data, if data.is_null() { 0 } else { n }) });
-        !data.is_null()
+        self.set_opt_run(buf.push_zero_run::<T>(n))
     }
     /// C: `list.data = ufbxi_push_pop(buf, src, T, n); list.count = n;`
     /// Returns C's following `list.data != NULL`; on failure the list is empty.
@@ -625,25 +671,27 @@ impl<T> ListView<T> {
         src: &crate::native::buf::BufView,
         n: usize,
     ) -> bool {
-        let data: *mut T = buf.push_pop(src, n);
-        // SAFETY: a non-null `data` is the `n`-long run just moved over.
-        self.set(unsafe { List::from_raw_parts(data, if data.is_null() { 0 } else { n }) });
-        !data.is_null()
+        self.set_opt_run(buf.push_pop_run::<T>(src, n))
     }
     /// C: `list.data = data; list.count = n;` for a run of already written slots.
     /// Publishes them under the same trust as reading the run.
     #[inline(always)]
-    pub(crate) fn set_run(&self, run: crate::native::view::Run<'_, T>) {
+    pub(crate) fn set_run(&self, run: Run<'_, T>) {
         // SAFETY: the run is `len` stable slots, written per its own discipline.
         self.set(unsafe { List::from_raw_parts(run.as_mut_ptr(), run.len()) });
+    }
+    #[inline(always)]
+    fn set_opt_run(&self, run: Option<Run<'_, T>>) -> bool {
+        match run {
+            Some(run) => self.set_run(run),
+            None => self.set_zero(),
+        }
+        run.is_some()
     }
     /// C: `list.data = src.data + begin; list.count = count;`
     #[inline(always)]
     pub(crate) fn set_sub_list(&self, src: &ListView<T>, begin: usize, count: usize) {
-        assert!(begin <= src.count() && count <= src.count() - begin);
-        // SAFETY: a part of a valid run is a valid run; `wrapping_add` stays in
-        // bounds by the assertion and keeps a null empty list null.
-        self.set(unsafe { List::from_raw_parts(src.data().wrapping_add(begin) as *mut T, count) });
+        self.set_run(Run::from_list(src).subrun(begin, count));
     }
     /// C: `list.count = n;` where `n` does not grow the list.
     #[inline(always)]
@@ -727,23 +775,35 @@ impl<T> RefListView<T> {
     /// `list.data = src.data + begin; list.count = count` — a window of another list.
     #[inline(always)]
     pub(crate) fn set_sub_list(&self, src: &RefListView<T>, begin: usize, count: usize) {
-        assert!(begin <= src.count() && count <= src.count() - begin);
-        // SAFETY: the window was just checked to lie inside `src`, whose pointees
-        // this list may share under the same arena lifetime.
-        unsafe {
-            self.set_data(src.data().wrapping_add(begin));
-            self.set_count(count);
-        }
+        self.set_run(src.as_run().subrun(begin, count));
+    }
+
+    /// C: `list.count++;` where the list is a window into `src` that is about to take
+    /// in `src.data[index]`; the first element also sets `list.data`.
+    #[inline(always)]
+    pub(crate) fn extend_sub_list(&self, src: &RefListView<T>, index: usize) {
+        let begin: usize = if self.data().is_null() {
+            index
+        } else {
+            (self.data() as usize - src.data() as usize) / size_of::<Ref<T>>()
+        };
+        self.set_sub_list(src, begin, self.count() + 1);
+    }
+
+    /// The list as a run of nullable pointers, for lists that C fills with `NULL`s.
+    #[inline(always)]
+    pub(crate) fn opt_run(&self) -> Run<'_, Option<Ref<T>>> {
+        // SAFETY: as for `as_run`; `Option<Ref<T>>` has the layout of `Ref<T>`, with
+        // null as `None`.
+        unsafe { Run::from_raw_parts(self.data() as *mut Option<Ref<T>>, self.count()) }
     }
 
     /// The list as a run of its pointer slots: C's `ufbxi_for_ptr_list` base.
     #[inline(always)]
-    pub(crate) fn as_run(&self) -> crate::native::view::Run<'_, Ref<T>> {
+    pub(crate) fn as_run(&self) -> Run<'_, Ref<T>> {
         // SAFETY: the list's own `data`/`count` pair, bounded and live by the view's
         // contract; a null `data` only occurs with a zero count.
-        unsafe {
-            crate::native::view::Run::from_raw_parts(self.data() as *mut Ref<T>, self.count())
-        }
+        unsafe { Run::from_raw_parts(self.data() as *mut Ref<T>, self.count()) }
     }
 
     /// C: `list.data = ufbxi_push_pop(buf, src, T*, n); list.count = n;`
@@ -758,43 +818,36 @@ impl<T> RefListView<T> {
         src: &crate::native::buf::BufView,
         n: usize,
     ) -> bool {
-        let data: *mut Ref<T> = buf.push_pop(src, n);
-        // SAFETY: a non-null `data` is the `n`-long run just moved over.
-        unsafe {
-            self.set_data(data);
-            self.set_count(if data.is_null() { 0 } else { n });
-        }
-        !data.is_null()
+        self.set_opt_run(buf.push_pop_run::<Ref<T>>(src, n))
     }
     /// C: `list.data = ufbxi_push_copy(buf, T*, n, src); list.count = n;`
     #[inline(always)]
     #[must_use]
     pub(crate) fn push_copy(&self, buf: &crate::native::buf::BufView, src: &[Ref<T>]) -> bool {
-        let data: *mut Ref<T> = buf.push_copy_slice(src);
-        // SAFETY: a non-null `data` is the `src.len()`-long copy just pushed.
-        unsafe {
-            self.set_data(data);
-            self.set_count(if data.is_null() { 0 } else { src.len() });
-        }
-        !data.is_null()
+        self.set_opt_run(buf.push_copy_run(Run::from_slice(src)))
     }
     /// C: `list.data = data; list.count = n;` for a run of already written slots.
     /// Publishes them under the same trust as reading the run.
     #[inline(always)]
-    pub(crate) fn set_run(&self, run: crate::native::view::Run<'_, Ref<T>>) {
+    pub(crate) fn set_run(&self, run: Run<'_, Ref<T>>) {
         // SAFETY: the run is `len` stable slots, written per its own discipline.
         unsafe {
             self.set_data(run.as_ptr());
             self.set_count(run.len());
         }
     }
+    #[inline(always)]
+    fn set_opt_run(&self, run: Option<Run<'_, Ref<T>>>) -> bool {
+        match run {
+            Some(run) => self.set_run(run),
+            None => self.set_zero(),
+        }
+        run.is_some()
+    }
     /// Bounds-checked write of the stored reference (C: `list.data[index] = p;`).
     #[inline(always)]
     pub(crate) fn set_ref_at(&self, index: usize, value: Ref<T>) {
-        assert!(index < self.count());
-        // SAFETY: the slot is inside the list's own run, which a `Mut` view may
-        // write.
-        unsafe { (self.data() as *mut Ref<T>).add(index).write(value) }
+        self.as_run().write_at(index, value);
     }
     /// C: `list.count = n;` where `n` does not grow the list.
     #[inline(always)]
@@ -841,6 +894,19 @@ impl<T> RawListView<T> {
     pub(crate) fn data(&self) -> *const T {
         view_read!(self, data)
     }
+    /// The caller's array as a run.
+    ///
+    /// # Safety
+    /// `data` must address `count` initialized elements that stay live and unwritten for
+    /// the returned lifetime (null only when `count` is 0): a `RawList` comes from the
+    /// user and proves nothing itself.
+    #[inline(always)]
+    pub(crate) unsafe fn caller_run<'a>(
+        &self,
+    ) -> crate::native::view::Run<'a, T, crate::native::view::Const> {
+        // SAFETY: the caller's contract above.
+        unsafe { crate::native::view::Run::from_const_raw_parts(self.data(), self.count()) }
+    }
 }
 
 #[repr(C)]
@@ -885,6 +951,8 @@ unsafe impl<T> crate::native::zeroed::Zeroable for PhantomData<T> {}
 // SAFETY: `data` is a raw pointer, `count` an integer and `_marker` empty; the
 // all-zero value is the empty list.
 unsafe impl<T> crate::native::zeroed::Zeroable for List<T> {}
+// SAFETY: as for `List`.
+unsafe impl<T> crate::native::zeroed::Zeroable for RefList<T> {}
 // SAFETY: `Ref<T>` is `repr(transparent)` over `NonNull<T>`, whose niche makes
 // all-zero bytes `None`.
 unsafe impl<T> crate::native::zeroed::Zeroable for Option<Ref<T>> {}
@@ -918,6 +986,12 @@ impl<M: crate::native::view::Mode> crate::native::view::View<String, M> {
         // (interned pool strings are never moved or rewritten; ufbx.c:4905).
         unsafe { slice_from_ptr(self.data(), self.length()) }
     }
+    /// C: `{ str.data, strlen(str.data) }` — the string up to its first NUL.
+    #[inline(always)]
+    pub(crate) fn c_str(&self) -> String {
+        let length = self.bytes().iter().position(|&c| c == 0);
+        self.substr(0, length.unwrap_or(self.length()))
+    }
     /// C: `{ str.data + begin, length }` — a window that shares the string's storage.
     #[inline(always)]
     pub(crate) fn substr(&self, begin: usize, length: usize) -> String {
@@ -936,6 +1010,19 @@ impl StringView {
 }
 
 impl String {
+    /// C: `{ data, length }` over a byte run just pushed to an arena. Like
+    /// [`ListView::set_run`] it trusts the run to be written and to outlive the string.
+    #[cfg_attr(
+        not(all(feature = "obj", feature = "geometry-cache")),
+        allow(dead_code)
+    )]
+    #[inline(always)]
+    pub(crate) fn from_run(run: crate::native::view::Run<'_, u8>, length: usize) -> String {
+        assert!(length <= run.len());
+        // SAFETY: the first `length` bytes of the run, checked above.
+        unsafe { String::new_c(run.as_ptr(), length) }
+    }
+
     // Raw constructor for the native port (C: `ufbx_string s = { data, len };`).
     // `_marker` is private to this module, so aggregate construction is only
     // possible here.
@@ -1184,25 +1271,17 @@ where
 pub trait StreamInterface {
     fn read(&mut self, buf: &mut [u8]) -> Option<usize>;
     fn skip(&mut self, bytes: usize) -> bool {
-        #![allow(deprecated)]
-        unsafe {
-            let mut local_buf: [mem::MaybeUninit<u8>; 512] =
-                mem::MaybeUninit::uninit().assume_init();
-            let mut left = bytes;
-            while left > 0 {
-                let to_read = min(left, local_buf.len());
-                let num_read = self
-                    .read(mem::transmute::<&mut [mem::MaybeUninit<u8>], &mut [u8]>(
-                        &mut local_buf[0..to_read],
-                    ))
-                    .unwrap_or(0);
-                if num_read != to_read {
-                    return false;
-                }
-                left -= num_read
+        let mut local_buf: [u8; 512] = [0; 512];
+        let mut left = bytes;
+        while left > 0 {
+            let to_read = min(left, local_buf.len());
+            let num_read = self.read(&mut local_buf[0..to_read]).unwrap_or(0);
+            if num_read != to_read {
+                return false;
             }
-            true
+            left -= num_read
         }
+        true
     }
     fn size(&mut self) -> u64 {
         0
@@ -1666,19 +1745,9 @@ impl<T> Default for InlineBuf<T> {
 
 impl Debug for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        #![allow(deprecated)]
-        unsafe {
-            let mut local_buf: [mem::MaybeUninit<u8>; 1024] =
-                mem::MaybeUninit::uninit().assume_init();
-            let length = format_error(
-                mem::transmute::<&mut [mem::MaybeUninit<u8>], &mut [u8]>(local_buf.as_mut_slice()),
-                self,
-            );
-            f.write_str(str::from_utf8_unchecked(mem::transmute::<
-                &[mem::MaybeUninit<u8>],
-                &[u8],
-            >(&local_buf[..length])))
-        }
+        let mut local_buf: [u8; 1024] = [0; 1024];
+        let length = format_error(&mut local_buf, self);
+        f.write_str(&string::String::from_utf8_lossy(&local_buf[..length]))
     }
 }
 

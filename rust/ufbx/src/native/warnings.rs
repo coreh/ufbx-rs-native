@@ -19,11 +19,14 @@
 
 use crate::generated::{Error, Warning, WarningType};
 use crate::native::buf::{self, Buf, BufView};
-use crate::native::error::{clean_string_utf8, ufbxi_check_err, vsnprintf, Fail, FailStr};
+use crate::native::error::{
+    clean_string_utf8, ufbxi_check_err, vsnprintf, ErrorView, Fail, FailStr,
+};
 use crate::native::printf::PrintArg;
-use crate::native::view::view_project_mut;
-use crate::native::view::{view_raw_mut, view_read, view_write};
-use crate::prelude::List;
+use crate::native::view::{
+    view_fields, view_project_mut, view_raw_mut, view_read, view_write, Run, View,
+};
+use crate::prelude::{ListView, String};
 
 // ufbx.h:3593 `UFBX_ENUM_TYPE(ufbx_warning_type, UFBX_WARNING_TYPE,
 // UFBX_WARNING_UNKNOWN_OBJ_DIRECTIVE)` — `UFBX_WARNING_TYPE_COUNT` = last + 1.
@@ -53,11 +56,19 @@ pub(crate) struct Warnings {
     pub tmp_stack: Buf,
     pub deferred_element_id_plus_one: u32,
     // Separate lists for specific and non-specific warnings
-    pub prev_warnings: [[*mut Warning; 2]; WARNING_TYPE_COUNT],
+    prev_warnings: [[*mut Warning; 2]; WARNING_TYPE_COUNT],
 }
 
 // Typed interior-mutable VIEW over an owned `Warnings` field, reinterpreted in place.
 // `.tmp_stack` recurses into `BufView`; other leaves are setters / raw-ptr getters.
+view_fields! {
+    Warning {
+        type_ set_type_: WarningType,
+        element_id set_element_id: u32,
+        count set_count: usize,
+    }
+}
+
 pub(crate) type WarningsView = crate::native::view::View<Warnings>;
 
 impl WarningsView {
@@ -98,41 +109,42 @@ impl WarningsView {
         view_read!(self, deferred_element_id_plus_one)
     }
 
-    /// Read one `prev_warnings[type][has_element_id]` dedup cursor.
     #[inline(always)]
-    pub(crate) fn prev_warning(&self, type_ix: usize, has_element_id: usize) -> *mut Warning {
-        // SAFETY: the receiver views live, initialized `Warnings` storage; the
-        // indices are in range (`type_ix` is a `ufbx_warning_type`
-        // discriminant, `has_element_id` a boolean), so the projection stays
-        // inside `prev_warnings` and reads one stored pointer value.
-        unsafe { (*self.get()).prev_warnings[type_ix][has_element_id] }
+    pub(crate) fn set_deferred_element_id_plus_one(&self, value: u32) {
+        view_write!(self, deferred_element_id_plus_one, value)
     }
 
-    /// Publish one `prev_warnings[type][has_element_id]` dedup cursor.
-    ///
-    /// # Safety
-    /// `warning` must be null or address a live, unmoved `Warning` that stays
-    /// live for as long as this warning state keeps deduplicating against it
-    /// (i.e. until `pop_warnings` drains `tmp_stack`).
+    /// C: `ws->error`
     #[inline(always)]
-    pub(crate) unsafe fn set_prev_warning(
-        &self,
-        type_ix: usize,
-        has_element_id: usize,
-        warning: *mut Warning,
-    ) {
-        // SAFETY: the receiver views live, initialized, write-capable
-        // `Warnings` storage; the indices are in range as in `prev_warning`,
-        // and the stored pointer's liveness is the caller's (fn contract).
-        unsafe { (*self.get()).prev_warnings[type_ix][has_element_id] = warning };
+    fn error_view(&self) -> &ErrorView {
+        // SAFETY: `set_error`'s contract keeps the stored sink live.
+        unsafe { ErrorView::from_ptr(self.error()) }
+    }
+    /// C: `ws->result`
+    #[inline(always)]
+    fn result_view(&self) -> &BufView {
+        // SAFETY: `set_result`'s contract keeps the stored buffer live.
+        unsafe { BufView::from_ptr(self.result()) }
+    }
+    /// C: `ws->prev_warnings[type][has_element_id]`, `None` for `NULL`.
+    #[inline(always)]
+    fn prev_warning(&self, type_ix: usize, has_element_id: usize) -> Option<&View<Warning>> {
+        let prev = view_project_mut!(self, prev_warnings)
+            .elems()
+            .at(type_ix)
+            .elems();
+        let prev = prev.copy_at(has_element_id);
+        // SAFETY: the slots are null or were stored by `set_prev_warning` from a
+        // warning in `tmp_stack`, which lives until `pop_warnings` drains it.
+        (!prev.is_null()).then(|| unsafe { View::<Warning>::from_ptr(prev) })
     }
     #[inline(always)]
-    pub(crate) fn set_deferred_element_id_plus_one(&self, deferred_element_id_plus_one: u32) {
-        view_write!(
-            self,
-            deferred_element_id_plus_one,
-            deferred_element_id_plus_one
-        )
+    fn set_prev_warning(&self, type_ix: usize, has_element_id: usize, warning: &View<Warning>) {
+        let prev = view_project_mut!(self, prev_warnings)
+            .elems()
+            .at(type_ix)
+            .elems();
+        prev.write_at(has_element_id, warning.get());
     }
 }
 
@@ -179,16 +191,11 @@ pub(crate) fn vwarnf_imp(
 
     let has_element_id: u32 = (element_id != !0u32) as u32;
     if type_ as u32 >= WARNING_TYPE_FIRST_DEDUPLICATED {
-        let prev: *mut Warning = ws.prev_warning(type_ as usize, has_element_id as usize);
-        // SAFETY: `prev`, when non-null, is a stored pointer to a `Warning`
-        // this warnings sink previously pushed into `tmp_stack` (arena-run
-        // provenance), still live until `pop_warnings`.
-        unsafe {
-            if !prev.is_null() && (*prev).element_id == element_id {
-                // C: `prev->count++;` (size_t)
-                (*prev).count = (*prev).count.wrapping_add(1);
-                return Ok(());
-            }
+        let prev = ws.prev_warning(type_ as usize, has_element_id as usize);
+        if let Some(prev) = prev.filter(|prev| prev.element_id() == element_id) {
+            // C: `prev->count++;` (size_t)
+            prev.set_count(prev.count().wrapping_add(1));
+            return Ok(());
         }
     }
 
@@ -200,44 +207,25 @@ pub(crate) fn vwarnf_imp(
     // `desc_len < 256`: `vsnprintf` truncates to the buffer size minus the NUL.
     clean_string_utf8(&mut desc[..desc_len]);
 
-    // SAFETY: `ws.result()` and `ws.error()` are the context-owned result buf /
-    // error the sink was initialized with — live, unmoved and write-capable for
-    // every later use (the `set_result` / `set_error` contracts), which is the
-    // `BufView`/`ErrorView` mint invariant; `desc` provides
-    // `desc_len + 1 <= 256` readable bytes.
-    let desc_copy: *mut u8 = unsafe {
-        buf::push_copy::<u8>(
-            buf::BufView::from_ptr(ws.result()),
-            desc_len + 1,
-            desc.as_ptr(),
-        )
-    };
-    ufbxi_check_err!(
-        // SAFETY: `ws.error()` as above.
-        unsafe { crate::native::error::ErrorView::from_ptr(ws.error()) },
-        !desc_copy.is_null(),
-        "desc_copy"
-    );
+    let desc_copy: *mut u8 = ws.result_view().push_copy_slice(&desc[..desc_len + 1]);
+    ufbxi_check_err!(ws.error_view(), !desc_copy.is_null(), "desc_copy");
 
-    let warning: *mut Warning = buf::push::<Warning>(ws.tmp_stack_view(), 1);
-    ufbxi_check_err!(
-        // SAFETY: `ws.error()` as above.
-        unsafe { crate::native::error::ErrorView::from_ptr(ws.error()) },
-        !warning.is_null(),
-        "warning"
-    );
+    let warning = ws.tmp_stack_view().push_run::<Warning>(1);
+    ufbxi_check_err!(ws.error_view(), warning.is_some(), "warning");
+    let warning = warning.unwrap();
 
-    // SAFETY: `warning` is the fresh non-null push result (writable for one
-    // `Warning`); it lives in ws's own `tmp_stack`, which stays live until
-    // `pop_warnings` drains it — the `set_prev_warning` contract.
-    unsafe {
-        (*warning).type_ = type_;
-        (*warning).description.data = desc_copy;
-        (*warning).description.length = desc_len;
-        (*warning).element_id = element_id;
-        (*warning).count = 1;
-        ws.set_prev_warning(type_ as usize, has_element_id as usize, warning);
-    }
+    warning.write_at(
+        0,
+        Warning {
+            type_,
+            // SAFETY: the `desc_len` bytes of valid UTF-8 just copied to the
+            // result buffer.
+            description: unsafe { String::new_c(desc_copy, desc_len) },
+            element_id,
+            count: 1,
+        },
+    );
+    ws.set_prev_warning(type_ as usize, has_element_id as usize, warning.at(0));
 
     Ok(())
 }
@@ -293,44 +281,22 @@ pub(crate) use ufbxi_warnf_tag;
 
 // ufbx.c:4892-4901 `ufbxi_pop_warnings`
 #[inline(never)]
-pub(crate) unsafe fn pop_warnings(
-    ws: *mut Warnings,
-    warnings: *mut List<Warning>,
-    p_has_warning: *mut bool,
+pub(crate) fn pop_warnings(
+    ws: &WarningsView,
+    warnings: &ListView<Warning>,
+    p_has_warning: &View<[bool; WARNING_TYPE_COUNT]>,
 ) -> Result<(), Fail> {
-    // SAFETY: `ws` is uc's live warnings state and `warnings` the caller's
-    // out-list (fn raw-param contract); the pop drains ws's own tmp_stack
-    // into ws's stored result buffer. Both bufs are live, initialized and
-    // context-owned with write-capable provenance — the `BufView::from_ptr`
-    // mint invariant — and the popped count is read from `tmp_stack` itself,
-    // discharging `push_pop`'s depth obligation.
-    unsafe {
-        (*warnings).count = (*ws).tmp_stack.num_items;
-        (*warnings).data = buf::push_pop::<Warning>(
-            BufView::from_ptr((*ws).result),
-            BufView::from_ptr(&raw mut (*ws).tmp_stack),
-            (*warnings).count,
-        );
-    }
+    let count = ws.tmp_stack_view().num_items();
     ufbxi_check_err!(
-        // SAFETY: `(*ws).error` is the context's live error slot (fn
-        // raw-param contract).
-        unsafe { crate::native::error::ErrorView::from_ptr((*ws).error) },
-        // SAFETY: reading back the freshly written `data` field.
-        unsafe { !(*warnings).data.is_null() },
+        ws.error_view(),
+        warnings.push_pop(ws.result_view(), ws.tmp_stack_view(), count),
         "warnings->data"
     );
     // C: `ufbxi_for_list(ufbx_warning, warning, *warnings)` (ufbx.c:1098)
-    // SAFETY: walks the fresh non-null `count`-long run popped above;
-    // `p_has_warning` is the caller's WARNING_TYPE_COUNT-long flag array
-    // indexed by the warning's own in-range `type_` (fn raw-param contract).
-    unsafe {
-        let mut warning = (*warnings).data as *mut Warning;
-        let warning_end = crate::native::platform::add_ptr(warning, (*warnings).count);
-        while warning != warning_end {
-            *p_has_warning.add((*warning).type_ as usize) = true;
-            warning = warning.add(1);
-        }
+    for warning in Run::from_list(warnings).iter() {
+        p_has_warning
+            .elems()
+            .write_at(warning.type_() as usize, true);
     }
     Ok(())
 }
@@ -339,6 +305,7 @@ pub(crate) unsafe fn pop_warnings(
 mod tests {
     use super::*;
     use crate::native::allocator::{init_ator, Allocator, AllocatorView, NO_ATOR_OPTS};
+    use crate::prelude::List;
     use core::mem::MaybeUninit;
 
     struct Fixture {
@@ -527,7 +494,11 @@ mod tests {
             let mut list = core::mem::MaybeUninit::<List<Warning>>::zeroed().assume_init();
             let mut has_warning = [false; WARNING_TYPE_COUNT];
             assert_eq!(
-                pop_warnings(ws_ptr, &mut list, has_warning.as_mut_ptr()),
+                pop_warnings(
+                    WarningsView::from_ptr(ws_ptr),
+                    View::from_mut(&mut list),
+                    View::from_mut(&mut has_warning)
+                ),
                 Ok(())
             );
 
@@ -598,7 +569,11 @@ mod tests {
             let mut list = core::mem::MaybeUninit::<List<Warning>>::zeroed().assume_init();
             let mut has_warning = [false; WARNING_TYPE_COUNT];
             assert_eq!(
-                pop_warnings(ws_ptr, &mut list, has_warning.as_mut_ptr()),
+                pop_warnings(
+                    WarningsView::from_ptr(ws_ptr),
+                    View::from_mut(&mut list),
+                    View::from_mut(&mut has_warning)
+                ),
                 Ok(())
             );
 
@@ -642,7 +617,11 @@ mod tests {
             let mut list = core::mem::MaybeUninit::<List<Warning>>::zeroed().assume_init();
             let mut has_warning = [false; WARNING_TYPE_COUNT];
             assert_eq!(
-                pop_warnings(ws_ptr, &mut list, has_warning.as_mut_ptr()),
+                pop_warnings(
+                    WarningsView::from_ptr(ws_ptr),
+                    View::from_mut(&mut list),
+                    View::from_mut(&mut has_warning)
+                ),
                 Ok(())
             );
 
@@ -695,7 +674,11 @@ mod tests {
             let mut list = core::mem::MaybeUninit::<List<Warning>>::zeroed().assume_init();
             let mut has_warning = [false; WARNING_TYPE_COUNT];
             assert_eq!(
-                pop_warnings(ws_ptr, &mut list, has_warning.as_mut_ptr()),
+                pop_warnings(
+                    WarningsView::from_ptr(ws_ptr),
+                    View::from_mut(&mut list),
+                    View::from_mut(&mut has_warning)
+                ),
                 Ok(())
             );
 

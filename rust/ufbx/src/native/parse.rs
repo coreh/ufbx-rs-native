@@ -40,12 +40,11 @@ use crate::generated::{
     RawLoadOpts, Scene, TextureFile, Transform, Vec3, Vec4,
 };
 use crate::native::allocator::{grow_array, Allocator};
-use crate::native::buf::{buf_clear, buf_free, pop, push_size_zero, Buf, BufView};
+use crate::native::buf::{buf_clear, buf_free, push_size_zero, Buf, BufView};
 use crate::native::components::Reals;
 use crate::native::error::utf8_valid_length;
 use crate::native::error::{
     c_strcmp, memcmp, ufbxi_check, ufbxi_check_msg, ufbxi_check_return, ufbxi_fail, Fail,
-    EMPTY_CHAR,
 };
 use crate::native::hash::{hash_uptr, Map, PtrId};
 use crate::native::parse_ascii::is_space;
@@ -61,7 +60,7 @@ use crate::native::view::{
 };
 use crate::native::view::{Const, Mode, Run, SliceViewIter, View};
 use crate::native::warnings::Warnings;
-use crate::prelude::{Blob, List, Real, Ref, ScalarView, String, StringView};
+use crate::prelude::{Blob, List, Real, Ref, String, StringView};
 
 // ufbx.h:744 `UFBX_ENUM_TYPE(ufbx_element_type, UFBX_ELEMENT_TYPE, UFBX_ELEMENT_METADATA_OBJECT);`
 // expanding via ufbx.h:235-236 to `enum { UFBX_ELEMENT_TYPE_COUNT = UFBX_ELEMENT_METADATA_OBJECT + 1 }`.
@@ -125,6 +124,23 @@ pub(crate) struct ValueArray {
     pub type_: u8,         // < FBX type code: b/i/l/f/d
 }
 
+impl View<Value> {
+    /// C: `&v->s`
+    #[inline(always)]
+    pub(crate) fn s_view(&self) -> &sp::SanitizedStringView {
+        view_project!(self, s)
+    }
+}
+
+impl ValueArray {
+    /// # Safety
+    /// The [`View::set_payload`] contract for `size` elements of `type_`.
+    #[inline(always)]
+    pub(crate) unsafe fn new(data: *mut c_void, size: usize, type_: u8) -> Self {
+        Self { data, size, type_ }
+    }
+}
+
 // Read surface over an array descriptor returned by `get_array`/`find_array`;
 // mode-generic because the descriptor itself is only ever read. The payload is
 // read through `run::<T>()`, or addressed through the raw `data()` pointer, which carries its own
@@ -167,6 +183,19 @@ unsafe impl ArrayElem for i32 {
 unsafe impl ArrayElem for u32 {
     fn accepts(type_: u8) -> bool {
         type_ == b'i'
+    }
+}
+// SAFETY: `'b'` elements are `bool`: the parsers write the result of a `!= 0`
+// comparison for every element (`ufbxi_binary_convert_array`, `ufbxi_ascii_parse_node`).
+unsafe impl ArrayElem for bool {
+    fn accepts(type_: u8) -> bool {
+        type_ == b'b'
+    }
+}
+// SAFETY: `'c'` elements are `uint8_t` and `'b'` ones `bool`, one byte each.
+unsafe impl ArrayElem for u8 {
+    fn accepts(type_: u8) -> bool {
+        type_ == b'c' || type_ == b'b'
     }
 }
 // SAFETY: `'l'` elements are `int64_t`.
@@ -226,20 +255,29 @@ impl<M: Mode> View<ValueArray, M> {
         unsafe { Run::from_const_raw_parts(self.data() as *const T, count) }
     }
 
-    /// `arr->data`/`arr->size` as a list that a scene element can keep.
-    ///
-    /// # Safety
-    /// The array must be parsed into the result buffer
-    /// (`UFBXI_ARRAY_FLAG_RESULT` in `ufbxi_is_array_node`), so that its payload
-    /// lives as long as the scene, or into `uc->tmp` (`UFBXI_ARRAY_FLAG_TMP_BUF`)
-    /// when only scratch records keep the list. It must not be written through another
-    /// path while the list is read as a slice.
+    /// [`Self::run`] with writable elements.
     #[inline]
-    pub(crate) unsafe fn result_list<T: ArrayElem>(&self) -> List<T> {
+    pub(crate) fn run_mut<T: ArrayElem + 'static>(&self) -> Run<'_, T> {
+        const { assert!(T::N == 1) };
+        let count = self.size();
+        if count == 0 {
+            return Run::empty();
+        }
+        assert!(T::accepts(self.type_()));
+        // SAFETY: as for `run`; the arena slots are writable (`set_payload`).
+        unsafe { Run::from_raw_parts(self.data() as *mut T, count) }
+    }
+
+    /// `arr->data`/`arr->size` as a writable run that an element's list can keep
+    /// ([`ListView::set_run`]): the payload is in the result buffer
+    /// (`UFBXI_ARRAY_FLAG_RESULT` in `ufbxi_is_array_node`), or in `uc->tmp`
+    /// (`UFBXI_ARRAY_FLAG_TMP_BUF`) when only scratch records keep the list.
+    #[inline]
+    pub(crate) fn data_run<T: ArrayElem>(&self) -> Run<'_, T> {
         let run = self.run::<T>();
-        // SAFETY: `run` covers initialized elements, live long enough (fn
-        // contract). Rebuilt from the stored pointer, which is write-capable.
-        unsafe { List::from_raw_parts(self.data() as *const T, run.len()) }
+        // SAFETY: `run` covers these elements. Rebuilt from the stored pointer, which
+        // is write-capable; accesses go through `UnsafeCell` views.
+        unsafe { Run::from_raw_parts(self.data() as *mut T, run.len()) }
     }
 }
 
@@ -255,12 +293,21 @@ impl View<ValueArray> {
         view_write!(self, data, data);
         view_write!(self, size, size)
     }
-    /// # Safety
-    /// As for [`Self::set_payload`]: the payload set by the time the array is
-    /// next read must be of this type.
+    /// C: `arr->data = src->data; arr->size = src->size;`. A `'b'` array takes
+    /// the elements of a `'c'` one, which is how they are parsed.
     #[inline(always)]
-    pub(crate) unsafe fn set_type_(&self, value: u8) {
-        view_write!(self, type_, value)
+    pub(crate) fn set_elements(&self, src: &ValueArray) {
+        assert!(src.type_ == self.type_() || (src.type_ == b'c' && self.type_() == b'b'));
+        // SAFETY: `src` describes elements of this array's type.
+        unsafe { self.set_payload(src.data, src.size) }
+    }
+    /// Describe an array of `type_` without elements. C assigns `arr->type` on
+    /// its own and leaves the payload fields uninitialized until they are known.
+    #[inline(always)]
+    pub(crate) fn set_empty(&self, type_: u8, data: *mut c_void) {
+        view_write!(self, type_, type_);
+        // SAFETY: a zero `size` allows any `data`.
+        unsafe { self.set_payload(data, 0) }
     }
 }
 
@@ -313,6 +360,13 @@ impl NodeView {
     pub(crate) fn name_len(&self) -> u8 {
         view_read!(self, name_len)
     }
+    /// C: `{ node->name, node->name_len }`, the pooled name as a `ufbx_string`.
+    #[inline(always)]
+    pub(crate) fn name_str(&self) -> crate::prelude::String {
+        // SAFETY: a live parse node's name addresses `name_len` immutable bytes that
+        // the string pool keeps for as long as the scene.
+        unsafe { crate::prelude::String::new_c(self.name(), self.name_len() as usize) }
+    }
     #[inline(always)]
     pub(crate) fn name_bytes(&self) -> &[u8] {
         // SAFETY: a live parse node's pooled name addresses exactly
@@ -328,15 +382,20 @@ impl NodeView {
     pub(crate) fn children(&self) -> *mut Node {
         view_read!(self, children)
     }
-    /// Walk the node's materialized child run.
+    /// The node's materialized child run.
     #[inline(always)]
-    pub(crate) fn children_iter(&self) -> SliceViewIter<'_, Node> {
+    pub(crate) fn children_run(&self) -> Run<'_, Node> {
         // Preserve C field-read order: `children` before `num_children`.
         let children = self.children();
         let num_children = self.num_children() as usize;
-        // SAFETY: the NodeView mint invariant carries the stable contiguous
-        // `children`/`num_children` run materialized by `push_pop`.
-        unsafe { SliceViewIter::from_raw_parts(children, num_children) }
+        // SAFETY: the pair is an empty zeroed one or was published together from
+        // a run (`set_children`), whose arena slots outlive the node.
+        unsafe { Run::from_raw_parts(children, num_children) }
+    }
+    /// Walk the node's materialized child run.
+    #[inline(always)]
+    pub(crate) fn children_iter(&self) -> SliceViewIter<'_, Node> {
+        self.children_run().iter()
     }
     #[inline(always)]
     pub(crate) fn vals(&self) -> *mut Value {
@@ -365,6 +424,18 @@ impl NodeView {
         // SAFETY: reading the `array` arm of the `content` union of a valid arena
         // `Node` (PORTING.md "Unions"); a raw pointer, all bit patterns valid.
         unsafe { (*self.get()).content.array }
+    }
+    /// C: `node->name = name; node->name_len = (uint8_t)name_len;`
+    #[inline(always)]
+    pub(crate) fn set_name(&self, name: String) {
+        view_write!(self, name, name.data);
+        view_write!(self, name_len, name.length as u8)
+    }
+    /// C: `node->children = children; node->num_children = (uint32_t)num_children;`
+    #[inline(always)]
+    pub(crate) fn set_children(&self, children: Run<'_, Node>) {
+        view_write!(self, children, children.as_mut_ptr());
+        view_write!(self, num_children, children.len() as u32)
     }
     #[inline(always)]
     pub(crate) fn set_value_type_mask(&self, value: u16) {
@@ -407,13 +478,11 @@ pub(crate) type PropView = View<Prop>;
 impl<M: Mode> View<Props, M> {
     #[inline(always)]
     pub(crate) fn props_data(&self) -> *mut Prop {
-        // SAFETY: reading the `props.data` run pointer of a valid arena `Props`.
-        unsafe { (*self.as_ptr()).props.data as *mut Prop }
+        self.props_view().data() as *mut Prop
     }
     #[inline(always)]
     pub(crate) fn props_count(&self) -> usize {
-        // SAFETY: reading the `props.count` field of a valid arena `Props`.
-        unsafe { (*self.as_ptr()).props.count }
+        self.props_view().count()
     }
 }
 
@@ -423,10 +492,12 @@ impl<M: Mode> View<Props, M> {
 impl<M: Mode> View<Prop, M> {
     #[inline(always)]
     pub(crate) fn value_vec3(&self) -> Vec3 {
-        // C-parity: the `ufbx_prop` value union's 3-real view; the generated
-        // struct keeps only `value_vec4` (same mapping as `find_vec3`).
-        // SAFETY: reading the first three reals of a valid arena `Prop`.
-        unsafe { *(&raw const (*self.as_ptr()).value_vec4 as *const Vec3) }
+        let v = self.value_vec4();
+        Vec3 {
+            x: v.x,
+            y: v.y,
+            z: v.z,
+        }
     }
 }
 
@@ -745,6 +816,14 @@ impl<T: ImpHeader> FinishedImp<T> {
         payload
     }
 
+    // C: `imp->payload`, for the fields set after the header is stamped.
+    #[inline(always)]
+    pub(crate) fn payload_view(&self) -> &View<T::Payload> {
+        // SAFETY: as `into_payload`: the finished imp is live, and `finish_imp` moved
+        // an initialized payload into it.
+        unsafe { View::<T::Payload>::from_ptr(T::parts(self.0).1) }
+    }
+
     // Discard the value without deciding ownership here — for a site whose imp
     // pointer is already stored elsewhere (a context field) and whose caller
     // commits it later. Explicit on purpose: the call marks the handoff.
@@ -795,21 +874,15 @@ pub(crate) unsafe fn finish_imp<T: ImpHeader>(
     // (possibly narrowed) public payload pointer via exposed provenance.
     (imp as *mut u8).expose_provenance();
 
-    // SAFETY: `imp` addresses a live `T` by this fn's contract.
-    let (refcount, imp_payload, magic) = unsafe { T::parts(imp) };
-    // SAFETY: `refcount` is the imp's own header field, writable by this fn's
-    // contract; `parent` is null or live per the same contract.
-    unsafe { crate::native::api::init_ref(refcount, T::MAGIC, parent) };
-    // SAFETY: the imp's own `magic` field, writable by this fn's contract.
-    unsafe { *magic = T::MAGIC };
-    // SAFETY: the contract vouches that `payload` is a readable `T::Payload` in
-    // a distinct allocation from `imp`, so the copy is non-overlapping and the
-    // destination is the imp's own payload field.
-    unsafe { core::ptr::copy_nonoverlapping(payload, imp_payload, 1) };
-    // SAFETY: the header's own `ator`/`buf` fields, initialized just above; the
-    // moved-in `Buf` replaces the push's uninitialized bytes (`Buf` has no
-    // `Drop`, so no stale value is dropped).
+    // SAFETY: `imp` addresses a live, writable `T`, `payload` is a readable
+    // payload in a distinct allocation and `parent` is null or live, all by this
+    // fn's contract. The moved-in `Buf` replaces the push's uninitialized bytes
+    // (`Buf` has no `Drop`, so no stale value is dropped).
     unsafe {
+        let (refcount, imp_payload, magic) = T::parts(imp);
+        crate::native::api::init_ref(refcount, T::MAGIC, parent);
+        *magic = T::MAGIC;
+        core::ptr::copy_nonoverlapping(payload, imp_payload, 1);
         (*refcount).ator = ator;
         (*refcount).buf = buf;
     }
@@ -1111,11 +1184,6 @@ impl<M: Mode> View<Template, M> {
 }
 
 impl View<Template> {
-    #[inline(always)]
-    pub(crate) fn props_raw(&self) -> *mut Props {
-        view_raw_mut!(self, props)
-    }
-
     /// Publish the template's interned object-type name.
     #[inline(always)]
     pub(crate) fn set_type(&self, type_: *const u8) {
@@ -1300,8 +1368,8 @@ pub(crate) struct ObjMesh {
     pub num_indices: usize,
     pub vertex_range: [ObjIndexRange; OBJ_NUM_ATTRIBS],
 
-    pub fbx_node: *mut crate::generated::Node,
-    pub fbx_mesh: *mut crate::generated::Mesh,
+    pub fbx_node: Option<Ref<crate::generated::Node>>,
+    pub fbx_mesh: Option<Ref<crate::generated::Mesh>>,
 
     pub fbx_node_id: u64,
     pub fbx_mesh_id: u64,
@@ -1320,26 +1388,9 @@ pub(crate) struct ObjGroupEntry {
     pub mesh_id: u32,
 }
 
-// ufbx.c:6383-6386 `ufbxi_obj_fast_indices`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct ObjFastIndices {
-    indices: *mut u64,
-    num_left: usize,
-}
-
-impl ObjFastIndices {
-    /// Vouch for a fast-index write cursor.
-    ///
-    /// # Safety
-    /// When `num_left > 0`, `indices` must address `num_left` contiguous,
-    /// write-capable `u64` slots of the attribute's `tmp_indices` arena that
-    /// stay live until the cursor is replaced or the tail is popped.
-    #[inline(always)]
-    pub(crate) const unsafe fn from_raw_parts(indices: *mut u64, num_left: usize) -> Self {
-        Self { indices, num_left }
-    }
-}
+// ufbx.c:6383-6386 `ufbxi_obj_fast_indices`: `{ uint64_t *indices; size_t num_left; }`,
+// the unwritten tail of the last 128-index push.
+pub(crate) type ObjFastIndices = List<u64>;
 
 // ufbx.c:6388-6393 `ufbxi_tmp_anim_stack`
 // Temporary pointer to a `ufbx_anim_stack` by name used to patch start/stop
@@ -1409,7 +1460,7 @@ pub(crate) struct InnerObjContext {
 
     pub mtllib_relative_path: Blob,
 
-    pub tmp_materials: *mut *mut crate::generated::Material,
+    pub tmp_materials: *mut Ref<crate::generated::Material>,
     pub tmp_materials_cap: usize,
 
     pub object: String,
@@ -1535,7 +1586,7 @@ impl ObjContext {
     }
 
     #[inline(always)]
-    pub(crate) fn tmp_materials_mut_ptr(&self) -> *mut *mut *mut crate::generated::Material {
+    pub(crate) fn tmp_materials_mut_ptr(&self) -> *mut *mut Ref<crate::generated::Material> {
         view_raw_mut!(self, tmp_materials)
     }
 
@@ -1580,7 +1631,7 @@ impl ObjContext {
     }
 
     #[inline(always)]
-    pub(crate) fn tmp_materials(&self) -> *mut *mut crate::generated::Material {
+    pub(crate) fn tmp_materials(&self) -> *mut Ref<crate::generated::Material> {
         view_read!(self, tmp_materials)
     }
 
@@ -1640,13 +1691,27 @@ impl ObjContext {
         // `tmp_meshes` arena, live and unmoved for the whole parse.
         unsafe { View::<ObjMesh>::from_ptr_opt(self.mesh()) }
     }
+    /// C: `uc->obj.tokens`, the current line's `num_tokens` spans.
+    #[inline(always)]
+    pub(crate) fn tokens_run(&self) -> Run<'_, String> {
+        ufbx_assert!(self.num_tokens() <= self.tokens_cap());
+        // SAFETY: `tokens` holds `tokens_cap` slots, of which `obj_tokenize` wrote
+        // the first `num_tokens`.
+        unsafe { Run::from_raw_parts(self.tokens(), self.num_tokens()) }
+    }
+
     /// C: `uc->obj.tokens[index]`, a copy of the token's span.
     #[inline(always)]
     pub(crate) fn token(&self, index: usize) -> String {
-        assert!(index < self.num_tokens());
-        // SAFETY: `tokens` holds `num_tokens` strings filled in by
-        // `obj_tokenize_line`, and the assertion bounds the index.
-        unsafe { *self.tokens().add(index) }
+        self.tokens_run().at(index).copied()
+    }
+
+    /// C: `uc->obj.tmp_materials`, sparse and keyed by element id.
+    #[inline(always)]
+    pub(crate) fn tmp_materials_run(&self) -> Run<'_, Ref<crate::generated::Material>> {
+        // SAFETY: the paired buffer/capacity slots grown by `grow_obj_tmp_materials`.
+        // Only ids stored by `obj_parse_material` are ever read back.
+        unsafe { Run::from_raw_parts(self.tmp_materials(), self.tmp_materials_cap()) }
     }
 
     #[inline(always)]
@@ -1756,12 +1821,12 @@ impl ObjContext {
 
     #[inline(always)]
     pub(crate) fn tmp_vertices_at(&self, i: usize) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).tmp_vertices[i] as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_vertices).elems().at(i)
     }
 
     #[inline(always)]
     pub(crate) fn tmp_indices_at(&self, i: usize) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).tmp_indices[i] as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_indices).elems().at(i)
     }
 
     #[inline(always)]
@@ -1770,29 +1835,10 @@ impl ObjContext {
             &*(&raw mut (*self.get()).vertex_count[i] as *mut crate::prelude::ScalarView<usize>)
         }
     }
-
+    // `fast_indices[i]`, bounds-checked.
     #[inline(always)]
-    pub(crate) fn fast_indices_at(&self, i: usize) -> &ObjFastIndicesView {
-        unsafe { &*(&raw mut (*self.get()).fast_indices[i] as *mut ObjFastIndicesView) }
-    }
-}
-
-// Typed interior-mutable VIEW over `ObjFastIndices` (Copy, but subfields written).
-pub(crate) type ObjFastIndicesView = crate::native::view::View<ObjFastIndices>;
-
-impl ObjFastIndicesView {
-    #[inline(always)]
-    pub(crate) fn indices(&self) -> *mut u64 {
-        view_read!(self, indices)
-    }
-    #[inline(always)]
-    pub(crate) fn num_left(&self) -> usize {
-        view_read!(self, num_left)
-    }
-    /// Publish a complete cursor (pointer and remaining count together).
-    #[inline(always)]
-    pub(crate) fn set(&self, value: ObjFastIndices) {
-        self.write_value(value)
+    pub(crate) fn fast_indices_at(&self, i: usize) -> &crate::prelude::ListView<u64> {
+        view_project_mut!(self, fast_indices).elems().at(i)
     }
 }
 
@@ -2239,11 +2285,6 @@ impl LoadOptsView {
     }
 
     #[inline(always)]
-    pub(crate) fn open_file_cb_ptr(&self) -> *const crate::generated::RawOpenFileCb {
-        view_raw_const!(self, open_file_cb)
-    }
-
-    #[inline(always)]
     pub(crate) fn open_file_cb(&self) -> crate::generated::RawOpenFileCb {
         view_read!(self, open_file_cb)
     }
@@ -2421,19 +2462,45 @@ impl<M: crate::native::view::Mode> crate::native::view::View<crate::generated::S
         view_read_shared!(self, nodes)
     }
 
+    // `metadata` (Metadata) — typed VIEW handle (reinterpret-in-place).
     #[inline(always)]
-    pub(crate) fn elements(&self) -> crate::prelude::RefList<crate::generated::Element> {
-        view_read_shared!(self, elements)
+    pub(crate) fn metadata_view(
+        &self,
+    ) -> &crate::native::view::View<crate::generated::Metadata, M> {
+        view_project!(self, metadata)
+    }
+
+    #[inline(always)]
+    pub(crate) fn elements_view(
+        &self,
+    ) -> &crate::native::view::View<crate::prelude::RefList<crate::generated::Element>, M> {
+        view_project!(self, elements)
+    }
+
+    #[inline(always)]
+    pub(crate) fn anim_layers_view(
+        &self,
+    ) -> &crate::native::view::View<crate::prelude::RefList<crate::generated::AnimLayer>, M> {
+        view_project!(self, anim_layers)
+    }
+
+    /// `scene->anim`, which stays NULL until the default animation is pushed.
+    #[inline(always)]
+    pub(crate) fn anim_opt(&self) -> Option<crate::prelude::Ref<crate::generated::Anim>> {
+        let slot = crate::native::view::view_raw_shared!(self, anim);
+        // SAFETY: `Option<Ref<_>>` has the slot's layout, with NULL as `None`.
+        unsafe { *(slot as *const Option<crate::prelude::Ref<crate::generated::Anim>>) }
+    }
+}
+
+impl<M: crate::native::view::Mode> crate::native::view::View<crate::generated::Metadata, M> {
+    #[inline(always)]
+    pub(crate) fn ktime_second(&self) -> i64 {
+        view_read_shared!(self, ktime_second)
     }
 }
 
 impl SceneView {
-    // `metadata` (Metadata) — typed VIEW handle (reinterpret-in-place).
-    #[inline(always)]
-    pub(crate) fn metadata_view(&self) -> &SceneMetadataView {
-        view_project_mut!(self, metadata)
-    }
-
     // `settings` (SceneSettings) — typed VIEW handle (reinterpret-in-place).
     #[inline(always)]
     pub(crate) fn settings_view(&self) -> &SceneSettingsView {
@@ -2445,13 +2512,6 @@ impl SceneView {
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::AnimCurve> {
         view_project_mut!(self, anim_curves)
-    }
-
-    #[inline(always)]
-    pub(crate) fn anim_layers_view(
-        &self,
-    ) -> &crate::prelude::RefListView<crate::generated::AnimLayer> {
-        view_project_mut!(self, anim_layers)
     }
 
     #[inline(always)]
@@ -2549,11 +2609,6 @@ impl SceneView {
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::DisplayLayer> {
         view_project_mut!(self, display_layers)
-    }
-
-    #[inline(always)]
-    pub(crate) fn elements_view(&self) -> &crate::prelude::RefListView<crate::generated::Element> {
-        view_project_mut!(self, elements)
     }
 
     #[inline(always)]
@@ -2677,14 +2732,6 @@ impl SceneView {
     #[inline(always)]
     pub(crate) fn set_root_node(&self, root_node: crate::prelude::Ref<crate::generated::Node>) {
         view_write!(self, root_node, root_node)
-    }
-    #[inline(always)]
-    pub(crate) fn anim_ptr(&self) -> *const crate::prelude::Ref<crate::generated::Anim> {
-        view_raw_const!(self, anim)
-    }
-    #[inline(always)]
-    pub(crate) fn anim_mut_ptr(&self) -> *mut crate::prelude::Ref<crate::generated::Anim> {
-        view_raw_mut!(self, anim)
     }
     #[inline(always)]
     pub(crate) fn dom_root(&self) -> Option<crate::prelude::Ref<crate::generated::DomNode>> {
@@ -2893,10 +2940,6 @@ impl SceneMetadataView {
         view_write!(self, max_face_triangles, max_face_triangles)
     }
     #[inline(always)]
-    pub(crate) fn ktime_second(&self) -> i64 {
-        view_read!(self, ktime_second)
-    }
-    #[inline(always)]
     pub(crate) fn set_ktime_second(&self, ktime_second: i64) {
         view_write!(self, ktime_second, ktime_second)
     }
@@ -2917,10 +2960,6 @@ impl SceneMetadataView {
     #[inline(always)]
     pub(crate) fn creator_view(&self) -> &crate::prelude::StringView {
         view_project_mut!(self, creator)
-    }
-    #[inline(always)]
-    pub(crate) fn creator_mut_ptr(&self) -> *mut crate::prelude::String {
-        view_raw_mut!(self, creator)
     }
     #[inline(always)]
     pub(crate) fn relative_root_view(&self) -> &crate::prelude::StringView {
@@ -2963,12 +3002,10 @@ impl SceneMetadataView {
         view_project_mut!(self, warnings)
     }
     #[inline(always)]
-    pub(crate) fn warnings_mut_ptr(&self) -> *mut crate::prelude::List<crate::generated::Warning> {
-        view_raw_mut!(self, warnings)
-    }
-    #[inline(always)]
-    pub(crate) fn has_warning_mut_ptr(&self) -> *mut bool {
-        unsafe { (&raw mut (*self.get()).has_warning) as *mut bool }
+    pub(crate) fn has_warning_view(
+        &self,
+    ) -> &View<[bool; crate::native::warnings::WARNING_TYPE_COUNT]> {
+        view_project_mut!(self, has_warning)
     }
 
     // --- scene_props (Props): addr-of only / thumbnail (Thumbnail): sub-view ---
@@ -3086,7 +3123,7 @@ impl Context {
         // only ever grown here (and freed) through `ator_tmp`, starting from
         // `(null, 0)`.
         unsafe {
-            grow_array::<*mut crate::generated::Material>(
+            grow_array::<Ref<crate::generated::Material>>(
                 self.ator_tmp_view(),
                 self.obj().tmp_materials_mut_ptr(),
                 self.obj().tmp_materials_cap_mut_ptr(),
@@ -3157,16 +3194,13 @@ impl Context {
     // `_at(i)` → `&BufView` (subfields), `_mut_ptr(i)` → whole-element `*mut Buf` (buf-op out-param).
     #[inline(always)]
     pub(crate) fn tmp_typed_element_offsets_at(&self, i: usize) -> &crate::native::buf::BufView {
-        unsafe {
-            &*(&raw mut (*self.get()).tmp_typed_element_offsets[i]
-                as *mut crate::native::buf::BufView)
-        }
+        view_project_mut!(self, tmp_typed_element_offsets)
+            .elems()
+            .at(i)
     }
     #[inline(always)]
     pub(crate) fn tmp_thread_parse_at(&self, i: usize) -> &crate::native::buf::BufView {
-        unsafe {
-            &*(&raw mut (*self.get()).tmp_thread_parse[i] as *mut crate::native::buf::BufView)
-        }
+        view_project_mut!(self, tmp_thread_parse).elems().at(i)
     }
     // `exporter`/`mirror_axis` (Copy enums) — value getter/setter.
     #[inline(always)]
@@ -3423,14 +3457,37 @@ impl Context {
 
     // `top_child` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
-    pub(crate) fn top_child_mut_ptr(&self) -> *mut Node {
-        view_raw_mut!(self, top_child)
+    pub(crate) fn top_child_view(&self) -> &NodeView {
+        view_project_mut!(self, top_child)
     }
 
     // `top_nodes_cap` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn top_nodes_cap_mut_ptr(&self) -> *mut usize {
         view_raw_mut!(self, top_nodes_cap)
+    }
+
+    /// C: `uc->top_nodes[0 .. uc->top_nodes_len]`
+    #[inline(always)]
+    fn top_nodes_run(&self) -> Run<'_, Node> {
+        // SAFETY: `ufbxi_parse_toplevel`, the only function that grows this array,
+        // keeps `top_nodes_len` within its capacity.
+        unsafe { Run::from_raw_parts(self.top_nodes(), self.top_nodes_len()) }
+    }
+
+    /// C: `uc->element_extra_arr[0 .. uc->element_extra_cap]`
+    #[inline(always)]
+    fn element_extra_run(&self) -> Run<'_, *mut c_void> {
+        // SAFETY: `ufbxi_push_element_extra_size`, the only function that grows this
+        // array, writes the new tail before anything reads it.
+        unsafe { Run::from_raw_parts(self.element_extra_arr(), self.element_extra_cap()) }
+    }
+
+    /// C: `uc->dom_parse_toplevel`, `None` for `NULL`.
+    #[inline(always)]
+    fn dom_parse_toplevel_dom(&self) -> Option<&View<DomNode>> {
+        // SAFETY: null, or the result node `ufbxi_retain_toplevel` stored.
+        unsafe { View::<DomNode>::from_ptr_opt(self.dom_parse_toplevel()) }
     }
 
     // `top_nodes` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3458,8 +3515,8 @@ impl Context {
 
     // `dom_parse_toplevel` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
-    pub(crate) fn dom_parse_toplevel_mut_ptr(&self) -> *mut *mut DomNode {
-        view_raw_mut!(self, dom_parse_toplevel)
+    pub(crate) fn dom_parse_toplevel_slot(&self) -> &View<*mut DomNode> {
+        view_project_mut!(self, dom_parse_toplevel)
     }
 
     // `element_extra_cap` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3493,8 +3550,8 @@ impl Context {
 
     // `max_consecutive_indices` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
-    pub(crate) fn max_consecutive_indices_mut_ptr(&self) -> *mut usize {
-        view_raw_mut!(self, max_consecutive_indices)
+    pub(crate) fn max_consecutive_indices_view(&self) -> &View<usize> {
+        view_project_mut!(self, max_consecutive_indices)
     }
 
     // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3541,12 +3598,6 @@ impl Context {
                 n,
             )
         }
-    }
-
-    // `root_id` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn root_id_mut_ptr(&self) -> *mut u64 {
-        view_raw_mut!(self, root_id)
     }
 
     // `legacy_node` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3656,12 +3707,6 @@ impl Context {
         view_project_mut!(self, error)
     }
 
-    // `tmp` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn tmp_mut_ptr(&self) -> *mut Buf {
-        view_raw_mut!(self, tmp)
-    }
-
     // `string_pool` (StringPool) — typed VIEW handle (reinterpret-in-place) for nested
     // access; whole value getter/setter for the faithful C struct-copy sites.
     #[inline(always)]
@@ -3687,15 +3732,12 @@ impl Context {
     }
 
     // Reborrow a raw `*mut InnerContext` as `&Context` (layout-identical via
-    // `repr(transparent)`). For the nullable-context (`maybe_uc`) call paths.
+    // `repr(transparent)`), for the unit tests' boxed contexts.
     // SAFETY: `ptr` must be non-null and point to a live context allocation.
-    #[inline(always)]
+    #[cfg(test)]
     pub(crate) unsafe fn from_ptr<'a>(ptr: *mut InnerContext) -> &'a Context {
-        // SAFETY: `ptr` is non-null and points to a live context allocation (fn
-        // contract); `Context` is `repr(transparent)` over
-        // `UnsafeCell<MaybeUninit<InnerContext>>`, which is layout-identical to
-        // `InnerContext`, so the cast-and-deref reinterprets that live allocation
-        // in place.
+        // SAFETY: `ptr` points to a live context allocation (fn contract), and
+        // `Context` is `repr(transparent)` over it.
         unsafe { &*(ptr as *const Context) }
     }
 
@@ -3965,12 +4007,6 @@ impl Context {
         view_write!(self, close_fn, close_fn)
     }
 
-    // `tmp_element_flag` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn tmp_element_flag(&self) -> *mut u8 {
-        view_read!(self, tmp_element_flag)
-    }
-
     #[inline(always)]
     pub(crate) fn set_tmp_element_flag(&self, tmp_element_flag: *mut u8) {
         view_write!(self, tmp_element_flag, tmp_element_flag)
@@ -4091,6 +4127,12 @@ impl Context {
 
     // `p_element_id` — scalar value accessor.
     #[inline(always)]
+    /// C: `uc->p_element_id`, the slot the current object's element id goes to.
+    pub(crate) fn p_element_id_view(&self) -> Option<&View<u32>> {
+        // SAFETY: null, or the `u32` pushed to `tmp_element_id` for the current object.
+        unsafe { View::<u32>::from_ptr_opt(self.p_element_id()) }
+    }
+    #[inline(always)]
     pub(crate) fn p_element_id(&self) -> *mut u32 {
         view_read!(self, p_element_id)
     }
@@ -4134,6 +4176,12 @@ impl Context {
     }
 
     // `templates` — scalar value accessor.
+    #[inline(always)]
+    pub(crate) fn templates_run(&self) -> Run<'_, Template> {
+        // SAFETY: `templates`/`num_templates` are published together by
+        // `ufbxi_read_definitions()`, starting from `(null, 0)`.
+        unsafe { Run::from_raw_parts(self.templates(), self.num_templates()) }
+    }
     #[inline(always)]
     pub(crate) fn templates(&self) -> *mut Template {
         view_read!(self, templates)
@@ -4364,6 +4412,92 @@ impl Context {
         view_write!(self, data, data)
     }
 
+    /// The unread bytes, `uc->data[0 .. uc->data_size]`. Valid until the window is next
+    /// published, so take it anew after a refill.
+    #[inline(always)]
+    pub(crate) fn data_bytes(&self) -> &[u8] {
+        // SAFETY: the window contract on `set_data`.
+        unsafe { crate::prelude::slice_from_ptr(self.data(), self.data_size()) }
+    }
+
+    /// C: `span = { uc->data, n }; uc->data += n; uc->data_size -= n;`
+    #[inline(always)]
+    pub(crate) fn take_data(&self, n: usize) -> String {
+        ufbx_assert!(n <= self.data_size());
+        let data = self.data();
+        // SAFETY: `n` readable bytes of the window (checked above), which shrinks to
+        // the rest.
+        unsafe {
+            self.set_data(data.wrapping_add(n));
+            self.set_data_size(self.data_size() - n);
+            String::new_c(data, n)
+        }
+    }
+
+    /// C: `uc->yield_size -= n; uc->data += n;`
+    #[inline(always)]
+    pub(crate) fn take_yield(&self, n: usize) {
+        ufbx_assert!(n <= self.yield_size());
+        // SAFETY: the window shrinks to its rest (checked above).
+        unsafe {
+            self.set_yield_size(self.yield_size() - n);
+            self.set_data(self.data().wrapping_add(n));
+        }
+    }
+
+    /// C: `uc->data_size += uc->yield_size; uc->yield_size = n; uc->data_size -= n;`
+    #[inline(always)]
+    pub(crate) fn split_yield(&self, n: usize) {
+        let size = self.data_size() + self.yield_size();
+        ufbx_assert!(n <= size);
+        // SAFETY: the same bytes, divided differently between the two sizes.
+        unsafe {
+            self.set_yield_size(n);
+            self.set_data_size(size - n);
+        }
+    }
+
+    /// C: `uc->data_begin = uc->data = NULL; uc->data_size = 0;`
+    #[inline(always)]
+    pub(crate) fn clear_window(&self) {
+        // SAFETY: the empty window.
+        unsafe { self.set_window(core::ptr::null(), 0) }
+    }
+
+    /// C: `uc->data_begin = uc->data = data; uc->data_size = size;`
+    ///
+    /// # Safety
+    /// The parser-window contract on [`Self::set_data`].
+    #[inline(always)]
+    pub(crate) unsafe fn set_window(&self, data: *const u8, size: usize) {
+        view_write!(self, data_begin, data);
+        view_write!(self, data, data);
+        view_write!(self, data_size, size);
+    }
+
+    /// C: `uc->read_fn(uc->read_user, dst, size)`
+    pub(crate) fn read_stream(&self, dst: Run<'_, u8>) -> usize {
+        let read_fn = self.read_fn().expect("stream read_fn");
+        // SAFETY: the load's own callback and `user`, as given by the caller of the
+        // public entry point or the open callback; `dst` is writable for its length.
+        unsafe { read_fn(self.read_user(), dst.as_mut_ptr() as *mut c_void, dst.len()) }
+    }
+
+    /// C: `uc->skip_fn(uc->read_user, size)`
+    pub(crate) fn skip_stream(&self, size: usize) -> bool {
+        let skip_fn = self.skip_fn().expect("stream skip_fn");
+        // SAFETY: as in `read_stream`.
+        unsafe { skip_fn(self.read_user(), size) }
+    }
+
+    /// C: `if (uc->close_fn) { uc->close_fn(uc->read_user); }`
+    pub(crate) fn close_stream(&self) {
+        if let Some(close_fn) = self.close_fn() {
+            // SAFETY: as in `read_stream`; every caller closes a stream once.
+            unsafe { close_fn(self.read_user()) };
+        }
+    }
+
     // Remaining bytes at the read cursor. Scalar `usize`: value getter + setter.
     #[inline(always)]
     pub(crate) fn data_size(&self) -> usize {
@@ -4491,6 +4625,13 @@ impl Context {
         view_read!(self, read_buffer)
     }
 
+    /// C: `uc->read_buffer`, all `read_buffer_size` bytes of it.
+    #[inline(always)]
+    pub(crate) fn read_buffer_run(&self) -> Run<'_, u8> {
+        // SAFETY: the pair published by `set_read_buffer` or `grow_read_buffer`.
+        unsafe { Run::from_raw_parts(self.read_buffer(), self.read_buffer_size()) }
+    }
+
     /// Publish the read buffer `(read_buffer, read_buffer_size)` (one
     /// invariant, so one publisher).
     ///
@@ -4544,10 +4685,8 @@ pub(crate) fn fail_imp_no_stack(uc: &Context) -> crate::native::error::Fail {
 // ufbx.c:6665-6668 `ufbxi_get_read_offset`
 #[inline(always)]
 pub(crate) fn get_read_offset(uc: &Context) -> u64 {
-    // SAFETY: `data()` and `data_begin()` point into the same read buffer by
-    // construction, so `offset_from` is in-bounds.
     uc.data_offset()
-        .wrapping_add(to_size(unsafe { uc.data().offset_from(uc.data_begin()) }) as u64)
+        .wrapping_add(to_size(uc.data() as isize - uc.data_begin() as isize) as u64)
 }
 
 // ufbx.c:6670-6689 `ufbxi_report_progress`
@@ -5077,31 +5216,21 @@ pub(crate) fn push_element_extra_size(uc: &Context, id: u32, size: usize) -> *mu
             core::ptr::null_mut(),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->element_extra_arr)), (&uc->element_extra_arr), (&uc->element_extra_cap), (id + 1))"
         );
-        // SAFETY: the grow above succeeded, so `element_extra_arr` holds
-        // `element_extra_cap >= old_cap` entries; the zeroed run is exactly the
-        // newly added tail.
-        unsafe {
-            core::ptr::write_bytes(
-                uc.element_extra_arr().add(old_cap) as *mut u8,
-                0,
-                (uc.element_extra_cap() - old_cap) * size_of::<*mut c_void>(),
-            );
+        // C: `memset(uc->element_extra_arr + old_cap, 0, ...)`
+        let extra_arr = uc.element_extra_run();
+        for i in old_cap..extra_arr.len() {
+            extra_arr.write_at(i, core::ptr::null_mut());
         }
     }
 
-    // SAFETY: `id < element_extra_cap()` holds here (either it already did, or
-    // the grow above raised the cap past `id`), and every entry is initialized
-    // — the newly grown tail by the `write_bytes` above.
-    let existing: *mut c_void = unsafe { *uc.element_extra_arr().add(id as usize) };
+    let existing: *mut c_void = uc.element_extra_run().copy_at(id as usize);
     if !existing.is_null() {
         return existing;
     }
 
     let extra: *mut c_void = push_size_zero(uc.tmp_view(), size, 1);
     ufbxi_check_return!(uc, !extra.is_null(), core::ptr::null_mut(), "extra");
-    // SAFETY: `id < element_extra_cap()` as above; `push_size_zero` touches
-    // only `uc->tmp`, so the array is still that long.
-    unsafe { *uc.element_extra_arr().add(id as usize) = extra };
+    uc.element_extra_run().write_at(id as usize, extra);
 
     extra
 }
@@ -5110,9 +5239,7 @@ pub(crate) fn push_element_extra_size(uc: &Context, id: u32, size: usize) -> *mu
 #[inline(never)]
 pub(crate) fn get_element_extra(uc: &Context, id: u32) -> *mut c_void {
     if (id as usize) < uc.element_extra_cap() {
-        // SAFETY: `id < element_extra_cap()` checked above, and
-        // `element_extra_arr()` is valid for that many elements by construction.
-        unsafe { *uc.element_extra_arr().add(id as usize) }
+        uc.element_extra_run().copy_at(id as usize)
     } else {
         core::ptr::null_mut()
     }
@@ -6303,7 +6430,7 @@ pub(crate) fn get_dom_node(uc: &Context, node: Option<&NodeView>) -> Option<Ref<
 pub(crate) fn retain_dom_node(
     uc: &Context,
     node: &NodeView,
-    p_dom_node: Option<&ScalarView<*mut DomNode>>,
+    p_dom_node: Option<&View<*mut DomNode>>,
 ) -> Result<(), Fail> {
     #[cfg(feature = "regression")]
     {
@@ -6356,10 +6483,12 @@ impl View<DomValue> {
 fn retain_dom_node_rec(
     uc: &Context,
     node_view: &NodeView,
-    p_dom_node: Option<&ScalarView<*mut DomNode>>,
+    p_dom_node: Option<&View<*mut DomNode>>,
 ) -> Result<(), Fail> {
-    let dst: *mut DomNode = uc.result_view().push_zero(1);
-    ufbxi_check!(uc, !dst.is_null(), "dst");
+    let dst_view = uc.result_view().push_zero_one::<DomNode>();
+    ufbxi_check!(uc, dst_view.is_some(), "dst");
+    let dst_view = dst_view.unwrap();
+    let dst: *mut DomNode = dst_view.get();
     ufbxi_check!(
         uc,
         !uc.tmp_dom_nodes_view().push_copy_ref(&dst).is_null(),
@@ -6367,14 +6496,8 @@ fn retain_dom_node_rec(
     );
 
     if let Some(p_dom_node) = p_dom_node {
-        p_dom_node.set(dst);
+        p_dom_node.write_value(dst);
     }
-
-    // SAFETY: `dst` is the freshly pushed, non-null `DomNode` in `uc`'s result
-    // buffer — arena-stable, write-capable memory that outlives this call and is
-    // reached by nothing else while the view lives. Every field write below goes
-    // through this one mint.
-    let dst_view: &View<DomNode> = unsafe { View::<DomNode>::from_ptr(dst) };
 
     // C: `dst->name.data = node->name; dst->name.length = node->name_len;` —
     // published as one descriptor write.
@@ -6410,24 +6533,14 @@ fn retain_dom_node_rec(
     if node_view.value_type_mask() == ValueType::Array as u16 {
         // `value_type_mask == Array` selects the `array` arm of `node`'s
         // `content` union (PORTING.md "Unions").
-        // SAFETY: the mask says `Array`, so the node's `content.array` arm names
-        // a live arena `ValueArray` that outlives the borrowed node (the
-        // NodeView mint invariant); it is reached through `*mut`, so its
-        // provenance is write-capable as `Mut` requires.
-        let arr: &View<ValueArray> = unsafe { View::<ValueArray>::from_ptr(node_view.array()) };
-        let val = uc.result_view().push_zero_one::<DomValue>();
-        ufbxi_check!(uc, val.is_some(), "val");
-        let val = val.unwrap();
+        let arr: &View<ValueArray> = get_array(node_view, b'?').unwrap();
+        let vals = uc.result_view().push_zero_run::<DomValue>(1);
+        ufbxi_check!(uc, vals.is_some(), "val");
+        let vals = vals.unwrap();
+        let val = vals.at(0);
 
         // C: `dst->values.data = val; dst->values.count = 1;`
-        // SAFETY: `val` is the single non-null `DomValue` just pushed (zeroed)
-        // into `uc`'s result buffer, which lives as long as the scene; count 1
-        // matches that one-element allocation, and the element is zero-
-        // initialized now and fully written below before the DOM is read.
-        unsafe {
-            dst_view.values_view().set_data(val.get());
-            dst_view.values_view().set_count(1);
-        }
+        dst_view.values_view().set_run(vals);
 
         let elem_size = array_type_size(arr.type_());
         // C writes only `val->value_str.data`; the slot is zero-initialized, so
@@ -6509,21 +6622,11 @@ fn retain_dom_node_rec(
             ix += 1;
         }
 
-        // C: `dst->values.count = ix;` then the push, then `dst->values.data`.
-        // SAFETY: the loop above pushed exactly `ix` initialized `DomValue`s on
-        // the temp stack; `push_pop` copies those `ix` into a fresh `ix`-element
-        // run in `uc`'s result buffer (scene lifetime). The pair is complete
-        // once `set_data` stores it, and a null `values_data` (allocation
-        // failure) is rejected by the check below before the DOM can be read.
-        unsafe { dst_view.values_view().set_count(ix) };
-        let values_data = uc
-            .result_view()
-            .push_pop::<DomValue>(uc.tmp_stack_view(), ix);
-        // SAFETY: see the `set_count` above — this completes the same pair.
-        unsafe { dst_view.values_view().set_data(values_data) };
         ufbxi_check!(
             uc,
-            !dst_view.values_view().data().is_null(),
+            dst_view
+                .values_view()
+                .push_pop(uc.result_view(), uc.tmp_stack_view(), ix),
             "dst->values.data"
         );
     }
@@ -6537,29 +6640,16 @@ fn retain_dom_node_rec(
             retain_dom_node(uc, child_view, None)?;
         }
 
-        // C: `dst->children.count = node->num_children;` then the push, then
-        // `dst->children.data`.
-        // SAFETY: each `retain_dom_node` call above leaves exactly one entry on
-        // `tmp_dom_nodes` (it pushes its own `dst` and pops its children), so
-        // the top `num_children` entries are the children's non-null `DomNode`
-        // pointers into `uc`'s result buffer. `push_pop` copies them into a
-        // fresh `num_children`-slot run in the result buffer (scene lifetime);
-        // a null `children_data` is rejected by the check below before the DOM
-        // can be read.
-        unsafe {
-            dst_view
-                .children_view()
-                .set_count(node_view.num_children() as usize)
-        };
-        let children_data = uc
-            .result_view()
-            .push_pop::<*mut DomNode>(uc.tmp_dom_nodes_view(), node_view.num_children() as usize)
-            as *const Ref<DomNode>;
-        // SAFETY: see the `set_count` above — this completes the same pair.
-        unsafe { dst_view.children_view().set_data(children_data) };
+        // Each `retain_dom_node` call above leaves exactly one entry on
+        // `tmp_dom_nodes` (it pushes its own `dst` and pops its children), so the
+        // top `num_children` entries are the children's non-null pointers.
         ufbxi_check!(
             uc,
-            !dst_view.children_view().data().is_null(),
+            dst_view.children_view().push_pop(
+                uc.result_view(),
+                uc.tmp_dom_nodes_view(),
+                node_view.num_children() as usize
+            ),
             "dst->children.data"
         );
     }
@@ -6571,52 +6661,42 @@ fn retain_dom_node_rec(
 #[inline(never)]
 pub(crate) fn retain_toplevel(uc: &Context, node: Option<&NodeView>) -> Result<(), Fail> {
     if uc.dom_parse_num_children() > 0 {
-        let children: *mut *mut DomNode = uc
-            .result_view()
-            .push_pop(uc.tmp_dom_nodes_view(), uc.dom_parse_num_children());
-        ufbxi_check!(uc, !children.is_null(), "children");
-        // SAFETY: `dom_parse_toplevel()` yields `uc`'s live top-level `DomNode`
-        // pointer (non-null while `dom_parse_num_children > 0`); writing its
-        // `children` span.
-        unsafe {
-            (*uc.dom_parse_toplevel()).children.data = children as *const Ref<DomNode>;
-            (*uc.dom_parse_toplevel()).children.count = uc.dom_parse_num_children();
-        }
+        // C: `uc->dom_parse_toplevel` is non-null while there are children.
+        let toplevel = uc.dom_parse_toplevel_dom().unwrap();
+        ufbxi_check!(
+            uc,
+            toplevel.children_view().push_pop(
+                uc.result_view(),
+                uc.tmp_dom_nodes_view(),
+                uc.dom_parse_num_children()
+            ),
+            "children"
+        );
         uc.set_dom_parse_num_children(0);
     }
 
     if let Some(node_view) = node {
-        // SAFETY: `dom_parse_toplevel_mut_ptr` addresses `uc`'s own
-        // `dom_parse_toplevel` field — context-owned, write-capable memory live
-        // for the call; `ScalarView` is `repr(transparent)` over the slot, and
-        // nothing writes that field through `uc` while the slot reference lives.
-        let p_dom_node: &ScalarView<*mut DomNode> =
-            unsafe { &*(uc.dom_parse_toplevel_mut_ptr() as *const ScalarView<*mut DomNode>) };
-        retain_dom_node(uc, node_view, Some(p_dom_node))?;
+        retain_dom_node(uc, node_view, Some(uc.dom_parse_toplevel_slot()))?;
     } else {
         uc.set_dom_parse_toplevel(core::ptr::null_mut());
 
         // Called with NULL argument to finish retaining DOM, collect the final nodes to `ufbx_scene`.
         let num_top_nodes = uc.tmp_dom_nodes_view().num_items();
-        let nodes: *mut *mut DomNode = uc
+        let nodes = uc
             .result_view()
-            .push_pop(uc.tmp_dom_nodes_view(), num_top_nodes);
-        ufbxi_check!(uc, !nodes.is_null(), "nodes");
+            .push_pop_run::<Ref<DomNode>>(uc.tmp_dom_nodes_view(), num_top_nodes);
+        ufbxi_check!(uc, nodes.is_some(), "nodes");
 
-        let dom_root: *mut DomNode = uc.result_view().push_zero(1);
-        ufbxi_check!(uc, !dom_root.is_null(), "dom_root");
+        let dom_root = uc.result_view().push_zero_one::<DomNode>();
+        ufbxi_check!(uc, dom_root.is_some(), "dom_root");
+        let dom_root = dom_root.unwrap();
 
-        // SAFETY: `dom_root` is the freshly pushed result `DomNode`.
-        unsafe {
-            (*dom_root).name.data = EMPTY_CHAR.as_ptr();
-            (*dom_root).children.data = nodes as *const Ref<DomNode>;
-            (*dom_root).children.count = num_top_nodes;
-        }
+        dom_root.name_view().set(String::empty());
+        dom_root.children_view().set_run(nodes.unwrap());
 
-        // SAFETY: `dom_root` is a live result `DomNode`, so `Ref::from_ptr`
-        // adopts it as a retained reference.
+        // SAFETY: a node of the result buffer, which the scene owns.
         uc.scene_view()
-            .set_dom_root(Some(unsafe { Ref::from_ptr(dom_root) }));
+            .set_dom_root(Some(unsafe { dom_root.to_ref() }));
     }
 
     Ok(())
@@ -6647,13 +6727,8 @@ pub(crate) fn next_line(line: &StringView, buf: &StringView, skip_space: bool) -
         .position(|&c| c == b'\n')
         .map_or(buf_bytes.len(), |newline| newline + 1);
 
-    // SAFETY: a prefix of `buf`'s own bytes; it is stored only into `line`,
-    // which the caller reads while `buf`'s backing run is live.
-    let line_value = unsafe { String::new_c(buf_bytes.as_ptr(), length) };
-    // SAFETY: the remaining suffix of `buf`'s own bytes, republished into
-    // `buf`.
-    let buf_value =
-        unsafe { String::new_c(buf_bytes[length..].as_ptr(), buf_bytes.len() - length) };
+    let line_value = buf.substr(0, length);
+    let buf_value = buf.substr(length, buf.length() - length);
     line.set(line_value);
     buf.set(buf_value);
 
@@ -6667,8 +6742,7 @@ pub(crate) fn next_line(line: &StringView, buf: &StringView, skip_space: bool) -
         while begin < end && is_space(line_bytes[end - 1]) {
             end -= 1;
         }
-        // SAFETY: a sub-range of `line`'s own bytes (`begin <= end <= len`).
-        line.set(unsafe { String::new_c(line_bytes[begin..].as_ptr(), end - begin) });
+        line.set(line.substr(begin, end - begin));
     }
 
     true
@@ -7119,11 +7193,9 @@ pub(crate) fn determine_format(uc: &Context) -> Result<(), Fail> {
 // ufbx.c:11197-11244 `ufbxi_begin_parse`
 #[inline(never)]
 pub(crate) fn begin_parse(uc: &Context) -> Result<(), Fail> {
-    let header: *const u8 = crate::native::io::peek_bytes(uc, BINARY_HEADER_SIZE);
-    ufbxi_check!(uc, !header.is_null(), "header");
-    // SAFETY: the non-null `peek_bytes` result is the requested
-    // `BINARY_HEADER_SIZE`-byte buffered window.
-    let header_bytes = unsafe { crate::prelude::slice_from_ptr(header, BINARY_HEADER_SIZE) };
+    let header_bytes = crate::native::parse_binary::peek_array::<BINARY_HEADER_SIZE>(uc);
+    ufbxi_check!(uc, header_bytes.is_some(), "header");
+    let header_bytes = header_bytes.unwrap();
 
     // If the file starts with the binary magic parse it as binary, otherwise
     // treat it as an ASCII file.
@@ -7134,15 +7206,14 @@ pub(crate) fn begin_parse(uc: &Context) -> Result<(), Fail> {
 
         // Read the version directly from the header
         let version_bytes = &header_bytes[BINARY_MAGIC_SIZE + 1..BINARY_HEADER_SIZE];
-        let mut version_word: *const u8 = version_bytes.as_ptr();
+        let mut version_word = [0u8; 4];
+        version_word.copy_from_slice(version_bytes);
         if uc.file_big_endian() {
-            version_word = crate::native::parse_binary::swap_endian(uc, version_bytes, 1, 4);
-            ufbxi_check!(uc, !version_word.is_null(), "version_word");
+            let swapped = crate::native::parse_binary::swap_endian(uc, version_bytes, 1, 4);
+            ufbxi_check!(uc, swapped.is_some(), "version_word");
+            Run::from_mut_slice(&mut version_word).copy_from(swapped.unwrap());
         }
-        // SAFETY: `version_word` is 4 readable bytes — either the header slice
-        // above or the swap buffer that replaced it.
-        let version_word = unsafe { crate::prelude::slice_from_ptr(version_word, 4) };
-        uc.set_version(read_u32(version_word));
+        uc.set_version(read_u32(&version_word));
 
         // This is quite probably an FBX file..
         uc.set_sure_fbx(true);
@@ -7206,13 +7277,7 @@ pub(crate) fn parse_toplevel_child_imp(
 // ufbx.c:11257-11334 `ufbxi_parse_toplevel`
 #[inline(never)]
 pub(crate) fn parse_toplevel(uc: &Context, name: *const u8) -> Result<(), Fail> {
-    // C: `ufbxi_for(ufbxi_node, node, uc->top_nodes, uc->top_nodes_len)`
-    // SAFETY: `top_nodes`/`top_nodes_len` describe `uc`'s own contiguous run of
-    // cached top-level nodes; nothing in the walk below grows or pops that array,
-    // so every element stays live and unmoved for the iteration.
-    let top_nodes: SliceViewIter<'_, Node> =
-        unsafe { SliceViewIter::from_raw_parts(uc.top_nodes(), uc.top_nodes_len()) };
-    for node in top_nodes {
+    for node in uc.top_nodes_run().iter() {
         if node.name() == name {
             uc.set_top_node(node.get());
             uc.set_top_child_index(0);
@@ -7272,27 +7337,16 @@ pub(crate) fn parse_toplevel(uc: &Context, name: *const u8) -> Result<(), Fail> 
             uc.grow_top_nodes(uc.top_nodes_len()),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->top_nodes)), (&uc->top_nodes), (&uc->top_nodes_cap), (uc->top_nodes_len))"
         );
-        // SAFETY: after the grow above, `top_nodes` addresses `top_nodes_len`
-        // contiguous, write-capable `Node` slots in `uc`'s own array, and only
-        // this function grows or frees it — nothing reached below does, so the
-        // run stays live and unmoved until its last use at the end of this
-        // iteration.
-        let top_nodes: Run<'_, Node> =
-            unsafe { Run::<Node>::from_raw_parts(uc.top_nodes(), uc.top_nodes_len()) };
-        // `top_nodes_len >= 1` (just incremented), so `top_nodes_len - 1` indexes
-        // the just-grown array's last slot.
-        let node_view: &NodeView = top_nodes.at(uc.top_nodes_len() - 1);
-        let node: *mut Node = node_view.get();
-        // SAFETY: the node parsed above is the top of `uc`'s own stack buffer
-        // and `node` is a live slot receiving it — `pop`'s contract.
-        unsafe { pop::<Node>(uc.tmp_stack_view(), 1, node) };
+        let slot = uc.top_nodes_run().subrun(uc.top_nodes_len() - 1, 1);
+        uc.tmp_stack_view().pop_run(slot);
+        let node_view: &NodeView = slot.at(0);
         if uc.opts_view().retain_dom() {
             retain_toplevel(uc, Some(node_view))?;
         }
 
         // Return if we parsed the right one
         if node_view.name() == name {
-            uc.set_top_node(node);
+            uc.set_top_node(node_view.get());
             uc.set_top_child_index(usize::MAX);
             return Ok(());
         }
@@ -7309,14 +7363,11 @@ pub(crate) fn parse_toplevel(uc: &Context, name: *const u8) -> Result<(), Fail> 
             }
         }
 
-        // SAFETY: `node` is a live top-node slot; write its child span.
-        unsafe {
-            (*node).num_children = num_children;
-            (*node).children = uc
-                .tmp_view()
-                .push_pop::<Node>(uc.tmp_stack_view(), num_children as usize);
-        }
-        ufbxi_check!(uc, !node_view.children().is_null(), "node->children");
+        let children = uc
+            .tmp_view()
+            .push_pop_run::<Node>(uc.tmp_stack_view(), num_children as usize);
+        ufbxi_check!(uc, children.is_some(), "node->children");
+        node_view.set_children(children.unwrap());
 
         if uc.opts_view().retain_dom() {
             // C: `for (size_t i = 0; i < num_children; i++)` over the child run
@@ -7362,27 +7413,20 @@ pub(crate) fn parse_toplevel_child<'a>(
             Ok(None)
         } else {
             // Parse to either reused `uc->top_child` or push if retaining to `tmp_buf`.
-            let mut dst: *mut Node = uc.top_child_mut_ptr();
+            let mut dst: &NodeView = uc.top_child_view();
             if let Some(tmp_buf) = tmp_buf {
-                dst = tmp_buf.push_zero::<Node>(1);
-                ufbxi_check!(uc, !dst.is_null(), "dst");
+                let node = tmp_buf.push_zero_one::<Node>();
+                ufbxi_check!(uc, node.is_some(), "dst");
+                dst = node.unwrap();
             }
 
-            // SAFETY: the node parsed above is the top of `uc`'s own stack
-            // buffer and `dst` a live `Node` slot receiving it — `pop`'s
-            // contract.
-            unsafe { pop::<Node>(uc.tmp_stack_view(), 1, dst) };
-
-            // SAFETY: `dst` is the just-popped live `Node`, held either in uc's
-            // own `top_child` field or in a `tmp_buf` push — uc-owned arena
-            // memory, valid and unmoved for the borrow of `uc`.
-            let dst_view: &NodeView = unsafe { NodeView::from_ptr(dst) };
+            dst.write_value(uc.tmp_stack_view().pop_one::<Node>());
 
             if uc.opts_view().retain_dom() {
-                retain_toplevel_child(uc, dst_view)?;
+                retain_toplevel_child(uc, dst)?;
             }
 
-            Ok(Some(dst_view))
+            Ok(Some(dst))
         }
     } else {
         // Iterate already parsed nodes
@@ -7391,11 +7435,7 @@ pub(crate) fn parse_toplevel_child<'a>(
             Ok(None)
         } else {
             uc.set_top_child_index(child_index.wrapping_add(1));
-            // SAFETY: `child_index < num_children`, so `children.add(child_index)`
-            // stays inside `top_node`'s contiguous child run in uc's arena, valid
-            // and unmoved for the borrow of `uc`.
-            let child = unsafe { NodeView::from_ptr(top_node.children().add(child_index)) };
-            Ok(Some(child))
+            Ok(Some(top_node.children_run().at(child_index)))
         }
     }
 }
@@ -7434,10 +7474,8 @@ pub(crate) fn parse_legacy_toplevel(uc: &Context) -> Result<(), Fail> {
         return Ok(());
     }
 
-    // SAFETY: the parse above pushed the node onto `uc`'s own `tmp_stack`, so
-    // popping one `Node` into `uc`'s own `legacy_node` field (addressed through
-    // its raw-ptr getter) matches what is stored there.
-    unsafe { pop::<Node>(uc.tmp_stack_view(), 1, uc.legacy_node_mut_ptr()) };
+    uc.legacy_node_view()
+        .write_value(uc.tmp_stack_view().pop_one::<Node>());
     uc.set_top_child_index(0);
     uc.set_top_node(uc.legacy_node_mut_ptr());
 
@@ -7472,21 +7510,10 @@ pub(crate) fn load_strings(uc: &Context) -> Result<(), Fail> {
         }
         ufbxi_check!(
             uc,
-            // SAFETY: `str_` is a `data`/`length` pair over a static literal,
-            // and `'static` outlives the pool, which is why the no-copy
-            // (`copy == false`) intern is sound here; `p_out_length` is null,
-            // which the `raw == true` path never writes.
-            !unsafe {
-                sp::push_string_imp(
-                    uc.string_pool_view(),
-                    str_.data,
-                    str_.length,
-                    core::ptr::null_mut(),
-                    false,
-                    true,
-                )
-            }
-            .is_null(),
+            // SAFETY: `str_` describes a static literal, and `'static` outlives
+            // the pool, which is why the no-copy (`copy == false`) intern is
+            // sound here.
+            unsafe { sp::push_string_imp(uc.string_pool_view(), *str_, false, true) }.is_some(),
             "ufbxi_push_string_imp(&uc->string_pool, str->data, str->length, NULL, false, true)"
         );
     }
@@ -7503,139 +7530,39 @@ pub(crate) struct PropTypeName {
 }
 
 // ufbx.c:11440-11472 `ufbxi_prop_type_names`
-// `PropTypeName` holds a raw pointer (not auto-`Sync`); the table is immutable
-// data pointing at immutable statics, so sharing is sound (precedent:
-// `StringTable` in `native::string_pool`).
-#[repr(transparent)]
-pub(crate) struct PropTypeNameTable(pub [PropTypeName; 31]);
-unsafe impl Sync for PropTypeNameTable {}
-
-pub(crate) static PROP_TYPE_NAMES: PropTypeNameTable = PropTypeNameTable([
-    PropTypeName {
-        name: b"Boolean\0".as_ptr(),
-        type_: PropType::Boolean,
-    },
-    PropTypeName {
-        name: b"bool\0".as_ptr(),
-        type_: PropType::Boolean,
-    },
-    PropTypeName {
-        name: b"Bool\0".as_ptr(),
-        type_: PropType::Boolean,
-    },
-    PropTypeName {
-        name: b"Integer\0".as_ptr(),
-        type_: PropType::Integer,
-    },
-    PropTypeName {
-        name: b"int\0".as_ptr(),
-        type_: PropType::Integer,
-    },
-    PropTypeName {
-        name: b"enum\0".as_ptr(),
-        type_: PropType::Integer,
-    },
-    PropTypeName {
-        name: b"Enum\0".as_ptr(),
-        type_: PropType::Integer,
-    },
-    PropTypeName {
-        name: b"Visibility\0".as_ptr(),
-        type_: PropType::Integer,
-    },
-    PropTypeName {
-        name: b"Visibility Inheritance\0".as_ptr(),
-        type_: PropType::Integer,
-    },
-    PropTypeName {
-        name: b"KTime\0".as_ptr(),
-        type_: PropType::Integer,
-    },
-    PropTypeName {
-        name: b"Number\0".as_ptr(),
-        type_: PropType::Number,
-    },
-    PropTypeName {
-        name: b"double\0".as_ptr(),
-        type_: PropType::Number,
-    },
-    PropTypeName {
-        name: b"Real\0".as_ptr(),
-        type_: PropType::Number,
-    },
-    PropTypeName {
-        name: b"Float\0".as_ptr(),
-        type_: PropType::Number,
-    },
-    PropTypeName {
-        name: b"Intensity\0".as_ptr(),
-        type_: PropType::Number,
-    },
-    PropTypeName {
-        name: b"Vector\0".as_ptr(),
-        type_: PropType::Vector,
-    },
-    PropTypeName {
-        name: b"Vector3D\0".as_ptr(),
-        type_: PropType::Vector,
-    },
-    PropTypeName {
-        name: b"Color\0".as_ptr(),
-        type_: PropType::Color,
-    },
-    PropTypeName {
-        name: b"ColorAndAlpha\0".as_ptr(),
-        type_: PropType::ColorWithAlpha,
-    },
-    PropTypeName {
-        name: b"ColorRGB\0".as_ptr(),
-        type_: PropType::Color,
-    },
-    PropTypeName {
-        name: b"String\0".as_ptr(),
-        type_: PropType::String,
-    },
-    PropTypeName {
-        name: b"KString\0".as_ptr(),
-        type_: PropType::String,
-    },
-    PropTypeName {
-        name: b"object\0".as_ptr(),
-        type_: PropType::String,
-    },
-    PropTypeName {
-        name: b"DateTime\0".as_ptr(),
-        type_: PropType::DateTime,
-    },
-    PropTypeName {
-        name: b"Lcl Translation\0".as_ptr(),
-        type_: PropType::Translation,
-    },
-    PropTypeName {
-        name: b"Lcl Rotation\0".as_ptr(),
-        type_: PropType::Rotation,
-    },
-    PropTypeName {
-        name: b"Lcl Scaling\0".as_ptr(),
-        type_: PropType::Scaling,
-    },
-    PropTypeName {
-        name: b"Distance\0".as_ptr(),
-        type_: PropType::Distance,
-    },
-    PropTypeName {
-        name: b"Compound\0".as_ptr(),
-        type_: PropType::Compound,
-    },
-    PropTypeName {
-        name: b"Blob\0".as_ptr(),
-        type_: PropType::Blob,
-    },
-    PropTypeName {
-        name: b"Reference\0".as_ptr(),
-        type_: PropType::Reference,
-    },
-]);
+pub(crate) static PROP_TYPE_NAMES: [(&[u8], PropType); 31] = [
+    (b"Boolean\0", PropType::Boolean),
+    (b"bool\0", PropType::Boolean),
+    (b"Bool\0", PropType::Boolean),
+    (b"Integer\0", PropType::Integer),
+    (b"int\0", PropType::Integer),
+    (b"enum\0", PropType::Integer),
+    (b"Enum\0", PropType::Integer),
+    (b"Visibility\0", PropType::Integer),
+    (b"Visibility Inheritance\0", PropType::Integer),
+    (b"KTime\0", PropType::Integer),
+    (b"Number\0", PropType::Number),
+    (b"double\0", PropType::Number),
+    (b"Real\0", PropType::Number),
+    (b"Float\0", PropType::Number),
+    (b"Intensity\0", PropType::Number),
+    (b"Vector\0", PropType::Vector),
+    (b"Vector3D\0", PropType::Vector),
+    (b"Color\0", PropType::Color),
+    (b"ColorAndAlpha\0", PropType::ColorWithAlpha),
+    (b"ColorRGB\0", PropType::Color),
+    (b"String\0", PropType::String),
+    (b"KString\0", PropType::String),
+    (b"object\0", PropType::String),
+    (b"DateTime\0", PropType::DateTime),
+    (b"Lcl Translation\0", PropType::Translation),
+    (b"Lcl Rotation\0", PropType::Rotation),
+    (b"Lcl Scaling\0", PropType::Scaling),
+    (b"Distance\0", PropType::Distance),
+    (b"Compound\0", PropType::Compound),
+    (b"Blob\0", PropType::Blob),
+    (b"Reference\0", PropType::Reference),
+];
 
 // ufbx.c:11474-11482 `ufbxi_get_prop_type`
 // ADDRESS-ONLY `name`: C takes the address of the parameter itself (`&name`)
@@ -7702,7 +7629,7 @@ pub(crate) fn find_prop_with_key<'a, M: Mode>(
 #[derive(Clone, Copy)]
 pub(crate) struct TextureFileEntry {
     pub key: *const u8,
-    pub file: *mut TextureFile,
+    pub file: Ref<TextureFile>,
 }
 
 // ufbx.c:11520-11522 `#define ufbxi_find_prop(props, name)`
@@ -7786,22 +7713,8 @@ pub(crate) fn find_enum<M: Mode>(
 }
 
 // ufbx.c:11570-11576 `ufbxi_matrix_all_zero`
-// C indexes the `ufbx_matrix` value union's `ufbx_real v[12]` view; the
-// generated struct keeps only the named `m00`..`m23` fields (which are laid out
-// in exactly that order), so the walk is pointer arithmetic from the struct
-// base.
-#[inline(never)]
 pub(crate) fn matrix_all_zero<M: Mode>(matrix: &View<Matrix, M>) -> bool {
-    for i in 0..12 {
-        // SAFETY: the view covers a live, initialized `Matrix` whose `m00`..`m23`
-        // reals are laid out contiguously (fn comment), so
-        // `(matrix.as_ptr() as *const Real).add(i)` for `i in 0..12` reads a live
-        // element.
-        if unsafe { *(matrix.as_ptr() as *const Real).add(i) } != 0.0 {
-            return false;
-        }
-    }
-    true
+    matrix.reals().iter().all(|value| value.copied() == 0.0)
 }
 
 // ufbx.c:11578-11581 `ufbxi_is_vec3_zero`
@@ -7917,26 +7830,20 @@ pub(crate) fn get_name_key(name: &[u8]) -> u32 {
 }
 
 // ufbx.c:11628-11635 `ufbxi_get_name_key_c`
+// `name` includes its NUL.
+#[cfg_attr(not(feature = "scene-eval"), allow(dead_code))]
 #[inline(always)]
-pub(crate) unsafe fn get_name_key_c(name: *const u8) -> u32 {
-    // SAFETY: `name` is a NUL-terminated C string (fn contract); each `name.add`
-    // below is reached only after the preceding bytes are confirmed non-NUL, so
-    // it addresses a live byte within the string.
-    if unsafe { *name.add(0) } == b'\0' {
+pub(crate) fn get_name_key_c(name: &[u8]) -> u32 {
+    if name[0] == b'\0' {
         return 0;
     }
-    if unsafe { *name.add(1) } == b'\0' {
-        return unsafe { (*name.add(0) as u32) << 24 };
+    if name[1] == b'\0' {
+        return (name[0] as u32) << 24;
     }
-    if unsafe { *name.add(2) } == b'\0' {
-        return unsafe { (*name.add(0) as u32) << 24 | (*name.add(1) as u32) << 16 };
+    if name[2] == b'\0' {
+        return (name[0] as u32) << 24 | (name[1] as u32) << 16;
     }
-    unsafe {
-        (*name.add(0) as u32) << 24
-            | (*name.add(1) as u32) << 16
-            | (*name.add(2) as u32) << 8
-            | (*name.add(3) as u32)
-    }
+    (name[0] as u32) << 24 | (name[1] as u32) << 16 | (name[2] as u32) << 8 | (name[3] as u32)
 }
 
 // ufbx.c:11637-11647 `ufbxi_name_key_less`
@@ -7961,119 +7868,97 @@ pub(crate) fn name_key_less<M: Mode>(prop: &View<Prop, M>, data: &[u8], key: u32
 }
 
 // ufbx.c:11649-11722 `ufbxi_node_prop_names`
-// Raw-pointer table behind a `Sync` wrapper — same rationale as
-// `PROP_TYPE_NAMES` above.
-#[repr(transparent)]
-pub(crate) struct NodePropNameTable(pub [*const u8; 72]);
-unsafe impl Sync for NodePropNameTable {}
-
-pub(crate) static NODE_PROP_NAMES: NodePropNameTable = NodePropNameTable([
-    b"AxisLen\0".as_ptr(),
-    b"DefaultAttributeIndex\0".as_ptr(),
-    b"Freeze\0".as_ptr(),
-    b"GeometricRotation\0".as_ptr(),
-    b"GeometricScaling\0".as_ptr(),
-    b"GeometricTranslation\0".as_ptr(),
-    b"InheritType\0".as_ptr(),
-    b"LODBox\0".as_ptr(),
-    b"Lcl Rotation\0".as_ptr(),
-    b"Lcl Scaling\0".as_ptr(),
-    b"Lcl Translation\0".as_ptr(),
-    b"LookAtProperty\0".as_ptr(),
-    b"MaxDampRangeX\0".as_ptr(),
-    b"MaxDampRangeY\0".as_ptr(),
-    b"MaxDampRangeZ\0".as_ptr(),
-    b"MaxDampStrengthX\0".as_ptr(),
-    b"MaxDampStrengthY\0".as_ptr(),
-    b"MaxDampStrengthZ\0".as_ptr(),
-    b"MinDampRangeX\0".as_ptr(),
-    b"MinDampRangeY\0".as_ptr(),
-    b"MinDampRangeZ\0".as_ptr(),
-    b"MinDampStrengthX\0".as_ptr(),
-    b"MinDampStrengthY\0".as_ptr(),
-    b"MinDampStrengthZ\0".as_ptr(),
-    b"NegativePercentShapeSupport\0".as_ptr(),
-    b"PostRotation\0".as_ptr(),
-    b"PreRotation\0".as_ptr(),
-    b"PreferedAngleX\0".as_ptr(),
-    b"PreferedAngleY\0".as_ptr(),
-    b"PreferedAngleZ\0".as_ptr(),
-    b"QuaternionInterpolate\0".as_ptr(),
-    b"RotationActive\0".as_ptr(),
-    b"RotationMax\0".as_ptr(),
-    b"RotationMaxX\0".as_ptr(),
-    b"RotationMaxY\0".as_ptr(),
-    b"RotationMaxZ\0".as_ptr(),
-    b"RotationMin\0".as_ptr(),
-    b"RotationMinX\0".as_ptr(),
-    b"RotationMinY\0".as_ptr(),
-    b"RotationMinZ\0".as_ptr(),
-    b"RotationOffset\0".as_ptr(),
-    b"RotationOrder\0".as_ptr(),
-    b"RotationPivot\0".as_ptr(),
-    b"RotationSpaceForLimitOnly\0".as_ptr(),
-    b"RotationStiffnessX\0".as_ptr(),
-    b"RotationStiffnessY\0".as_ptr(),
-    b"RotationStiffnessZ\0".as_ptr(),
-    b"ScalingActive\0".as_ptr(),
-    b"ScalingMax\0".as_ptr(),
-    b"ScalingMaxX\0".as_ptr(),
-    b"ScalingMaxY\0".as_ptr(),
-    b"ScalingMaxZ\0".as_ptr(),
-    b"ScalingMin\0".as_ptr(),
-    b"ScalingMinX\0".as_ptr(),
-    b"ScalingMinY\0".as_ptr(),
-    b"ScalingMinZ\0".as_ptr(),
-    b"ScalingOffset\0".as_ptr(),
-    b"ScalingPivot\0".as_ptr(),
-    b"Show\0".as_ptr(),
-    b"TranslationActive\0".as_ptr(),
-    b"TranslationMax\0".as_ptr(),
-    b"TranslationMaxX\0".as_ptr(),
-    b"TranslationMaxY\0".as_ptr(),
-    b"TranslationMaxZ\0".as_ptr(),
-    b"TranslationMin\0".as_ptr(),
-    b"TranslationMinX\0".as_ptr(),
-    b"TranslationMinY\0".as_ptr(),
-    b"TranslationMinZ\0".as_ptr(),
-    b"UpVectorProperty\0".as_ptr(),
-    b"Visibility Inheritance\0".as_ptr(),
-    b"Visibility\0".as_ptr(),
-    b"notes\0".as_ptr(),
-]);
+pub(crate) static NODE_PROP_NAMES: [&[u8]; 72] = [
+    b"AxisLen\0",
+    b"DefaultAttributeIndex\0",
+    b"Freeze\0",
+    b"GeometricRotation\0",
+    b"GeometricScaling\0",
+    b"GeometricTranslation\0",
+    b"InheritType\0",
+    b"LODBox\0",
+    b"Lcl Rotation\0",
+    b"Lcl Scaling\0",
+    b"Lcl Translation\0",
+    b"LookAtProperty\0",
+    b"MaxDampRangeX\0",
+    b"MaxDampRangeY\0",
+    b"MaxDampRangeZ\0",
+    b"MaxDampStrengthX\0",
+    b"MaxDampStrengthY\0",
+    b"MaxDampStrengthZ\0",
+    b"MinDampRangeX\0",
+    b"MinDampRangeY\0",
+    b"MinDampRangeZ\0",
+    b"MinDampStrengthX\0",
+    b"MinDampStrengthY\0",
+    b"MinDampStrengthZ\0",
+    b"NegativePercentShapeSupport\0",
+    b"PostRotation\0",
+    b"PreRotation\0",
+    b"PreferedAngleX\0",
+    b"PreferedAngleY\0",
+    b"PreferedAngleZ\0",
+    b"QuaternionInterpolate\0",
+    b"RotationActive\0",
+    b"RotationMax\0",
+    b"RotationMaxX\0",
+    b"RotationMaxY\0",
+    b"RotationMaxZ\0",
+    b"RotationMin\0",
+    b"RotationMinX\0",
+    b"RotationMinY\0",
+    b"RotationMinZ\0",
+    b"RotationOffset\0",
+    b"RotationOrder\0",
+    b"RotationPivot\0",
+    b"RotationSpaceForLimitOnly\0",
+    b"RotationStiffnessX\0",
+    b"RotationStiffnessY\0",
+    b"RotationStiffnessZ\0",
+    b"ScalingActive\0",
+    b"ScalingMax\0",
+    b"ScalingMaxX\0",
+    b"ScalingMaxY\0",
+    b"ScalingMaxZ\0",
+    b"ScalingMin\0",
+    b"ScalingMinX\0",
+    b"ScalingMinY\0",
+    b"ScalingMinZ\0",
+    b"ScalingOffset\0",
+    b"ScalingPivot\0",
+    b"Show\0",
+    b"TranslationActive\0",
+    b"TranslationMax\0",
+    b"TranslationMaxX\0",
+    b"TranslationMaxY\0",
+    b"TranslationMaxZ\0",
+    b"TranslationMin\0",
+    b"TranslationMinX\0",
+    b"TranslationMinY\0",
+    b"TranslationMinZ\0",
+    b"UpVectorProperty\0",
+    b"Visibility Inheritance\0",
+    b"Visibility\0",
+    b"notes\0",
+];
 
 // ufbx.c:11724-11738 `ufbxi_init_node_prop_names`
 #[inline(never)]
 pub(crate) fn init_node_prop_names(uc: &Context) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: `node_prop_set` stores interned `*const u8` items.
-        unsafe {
-            uc.node_prop_set_view()
-                .grow::<*const u8>(NODE_PROP_NAMES.0.len())
-        },
+        uc.node_prop_set().grow(NODE_PROP_NAMES.len()),
         "ufbxi_map_grow_size((&uc->node_prop_set), sizeof(const char*), ((sizeof(ufbxi_node_prop_names) / sizeof(*(ufbxi_node_prop_names)))))"
     );
     // C: `for (size_t i = 0; i < ufbxi_arraycount(ufbxi_node_prop_names); i++)`
     let mut i: usize = 0;
-    while i < NODE_PROP_NAMES.0.len() {
-        let name: *const u8 = NODE_PROP_NAMES.0[i];
-        // SAFETY: `name` is a NUL-terminated static literal, so `strlen` finds
-        // its terminator and the `'static` bytes outlive the pool — which is
-        // what makes the no-copy (`copy == false`) intern into `uc`'s own
-        // string pool sound; `p_out_length` is null, which the `raw == true`
-        // path never writes.
-        let pooled: *const u8 = unsafe {
-            sp::push_string_imp(
-                uc.string_pool_view(),
-                name,
-                crate::native::error::strlen(name),
-                core::ptr::null_mut(),
-                false,
-                true,
-            )
-        };
-        ufbxi_check!(uc, !pooled.is_null(), "pooled");
+    while i < NODE_PROP_NAMES.len() {
+        let name: &'static [u8] = NODE_PROP_NAMES[i];
+        // C: `strlen(name)` — the literals end in their only NUL.
+        let pooled = sp::push_static_string(uc.string_pool_view(), name, name.len() - 1);
+        ufbxi_check!(uc, pooled.is_some(), "pooled");
+        let pooled: *const u8 = pooled.unwrap().data;
         let hash: u32 = crate::native::hash::hash_ptr!(pooled);
         let entry = uc.node_prop_set().insert(hash, &pooled);
         ufbxi_check!(uc, entry.is_some(), "entry");
@@ -8103,33 +7988,21 @@ pub(crate) fn is_node_property_name(uc: &Context, name: *const u8) -> bool {
 pub(crate) fn load_maps(uc: &Context) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        uc.prop_type_map().grow(PROP_TYPE_NAMES.0.len()),
+        uc.prop_type_map().grow(PROP_TYPE_NAMES.len()),
         "ufbxi_map_grow_size((&uc->prop_type_map), sizeof(ufbxi_prop_type_name), ((sizeof(ufbxi_prop_type_names) / sizeof(*(ufbxi_prop_type_names)))))"
     );
     // C: `ufbxi_for(const ufbxi_prop_type_name, name, ufbxi_prop_type_names, ...)`
-    for name in PROP_TYPE_NAMES.0.iter() {
-        // SAFETY: `name.name` is a NUL-terminated static literal, so `strlen`
-        // finds its terminator and the `'static` bytes outlive the pool — what
-        // makes the no-copy (`copy == false`) intern into `uc`'s own string
-        // pool sound; `p_out_length` is null, which the `raw == true` path
-        // never writes.
-        let pooled: *const u8 = unsafe {
-            sp::push_string_imp(
-                uc.string_pool_view(),
-                name.name,
-                crate::native::error::strlen(name.name),
-                core::ptr::null_mut(),
-                false,
-                true,
-            )
-        };
-        ufbxi_check!(uc, !pooled.is_null(), "pooled");
+    for &(name, type_) in PROP_TYPE_NAMES.iter() {
+        // C: `strlen(name->name)` — the literals end in their only NUL.
+        let pooled = sp::push_static_string(uc.string_pool_view(), name, name.len() - 1);
+        ufbxi_check!(uc, pooled.is_some(), "pooled");
+        let pooled: *const u8 = pooled.unwrap().data;
         let hash: u32 = crate::native::hash::hash_ptr!(pooled);
         let entry = uc.prop_type_map().insert(hash, &pooled);
         ufbxi_check!(uc, entry.is_some(), "entry");
         entry.unwrap().set(PropTypeName {
             name: pooled,
-            type_: name.type_,
+            type_,
         });
     }
 
@@ -8565,7 +8438,7 @@ mod tests {
                 retain_dom_node(
                     uc_ptr,
                     NodeView::from_ptr(&mut root),
-                    Some(ScalarView::from_mut(&mut dom)),
+                    Some(View::from_mut(&mut dom)),
                 ),
                 Ok(())
             );

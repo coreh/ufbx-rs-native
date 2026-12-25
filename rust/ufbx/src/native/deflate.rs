@@ -19,7 +19,8 @@ use crate::native::platform::{
     add_ptr, copy_16_bytes, is_aligned, max_sz, min_sz, read_u64, to_size, ufbx_assert,
     ufbxi_dev_assert, ufbxi_ignore, ufbxi_regression_assert, wrap_shr64, FastUint,
 };
-use crate::native::view::{view_read, view_write};
+use crate::native::view::{view_fields, view_read, view_write, View};
+use crate::prelude::slice_from_ptr;
 
 // C comment (ufbx.c:1853-1854):
 // Lookup data: [0:5] extra bits [5:8] flags [16:32] base value
@@ -121,38 +122,28 @@ pub(crate) struct BitStream {
 // leaves are exposed here; the `bit_*` machinery threads `&BitStreamView` whole.
 pub(crate) type BitStreamView = crate::native::view::View<BitStream>;
 
-impl BitStreamView {
-    #[inline(always)]
-    pub(crate) fn bits(&self) -> u64 {
-        view_read!(self, bits)
-    }
-    #[inline(always)]
-    pub(crate) fn set_bits(&self, bits: u64) {
-        view_write!(self, bits, bits)
-    }
-    #[inline(always)]
-    pub(crate) fn left(&self) -> usize {
-        view_read!(self, left)
-    }
-    #[inline(always)]
-    pub(crate) fn set_left(&self, left: usize) {
-        view_write!(self, left, left)
-    }
-    #[inline(always)]
-    pub(crate) fn chunk_ptr(&self) -> *const u8 {
-        view_read!(self, chunk_ptr)
-    }
-    #[inline(always)]
-    pub(crate) fn set_chunk_ptr(&self, chunk_ptr: *const u8) {
-        view_write!(self, chunk_ptr, chunk_ptr)
-    }
-    #[inline(always)]
-    pub(crate) fn chunk_yield(&self) -> *const u8 {
-        view_read!(self, chunk_yield)
-    }
-    #[inline(always)]
-    pub(crate) fn stop_error(&self) -> i8 {
-        view_read!(self, stop_error)
+view_fields! {
+    BitStream {
+        input_left set_input_left: usize,
+        read_fn set_read_fn: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> usize>,
+        read_user set_read_user: *mut c_void,
+        buffer set_buffer: *mut u8,
+        buffer_size set_buffer_size: usize,
+        chunk_begin set_chunk_begin: *const u8,
+        chunk_ptr set_chunk_ptr: *const u8,
+        chunk_yield set_chunk_yield: *const u8,
+        chunk_end set_chunk_end: *const u8,
+        chunk_real_end set_chunk_real_end: *const u8,
+        num_read_before_chunk set_num_read_before_chunk: usize,
+        progress_bias set_progress_bias: u64,
+        progress_total set_progress_total: u64,
+        progress_interval set_progress_interval: usize,
+        bits set_bits: u64,
+        left set_left: usize,
+        progress_cb set_progress_cb: RawProgressCb,
+        seen_end set_seen_end: bool,
+        stop_error set_stop_error: i8,
+        local_buffer set_local_buffer (local_buffer_view): [u8; 256],
     }
 }
 
@@ -408,67 +399,43 @@ pub(crate) fn bit_reverse(mask: u32, num_bits: u32) -> u32 {
 // ufbx.c:2053-2093 `ufbxi_bit_chunk_refill`
 #[inline(never)]
 pub(crate) unsafe fn bit_chunk_refill(s: &BitStreamView, ptr: *const u8) -> *const u8 {
-    // `s.buffer` may point into `s.local_buffer` (see `bit_stream_init`), i.e.
-    // the `BitStream` holds a raw pointer aliasing one of its own fields. `s` is
-    // threaded as an interior-mutable `&BitStreamView`; field access goes
-    // through the raw `s.get()` (an `UnsafeCell` pointer, no retag) so the
-    // whole-struct — including `local_buffer`'s range — is never retagged and
-    // that interior pointer stays valid, matching the C `s->field` access.
-    // `ptr` is a plain byte position, not a borrow of the stream.
+    // `s.buffer` may point into `s.local_buffer` (see `bit_stream_init`), so the
+    // fields are only accessed one at a time through the interior-mutable view:
+    // no reference ever covers the whole struct. `ptr` is a plain byte position,
+    // not a borrow of the stream.
 
     // Copy any left-over data to the beginning of `buffer`
-    // SAFETY: `chunk_real_end` and `ptr` are two positions in the one input
-    // chunk `s` currently describes (`ptr <= chunk_real_end`), so they share an
-    // object as `offset_from` requires; the field read goes through the live
-    // `s.get()` pointer (see fn header).
-    let mut left = to_size(unsafe { (*s.get()).chunk_real_end.offset_from(ptr) });
+    let mut left = to_size(s.chunk_real_end() as isize - ptr as isize);
     ufbxi_dev_assert!(left < 64);
     if left > 0 {
         // C: memmove(s->buffer, ptr, left)
         // SAFETY: `left < 64 <= buffer_size`, so `s.buffer` has room for `left`
         // bytes and `ptr` addresses that many left-over readable bytes; `copy`
         // (memmove) tolerates the possible overlap.
-        unsafe { core::ptr::copy(ptr, (*s.get()).buffer, left) };
+        unsafe { core::ptr::copy(ptr, s.buffer(), left) };
     }
 
-    // SAFETY: `ptr` and `chunk_begin` bracket the consumed span of the current
-    // chunk (same object), so `offset_from` is in bounds; the field read/write
-    // goes through the live `s.get()` pointer.
-    unsafe {
-        (*s.get()).num_read_before_chunk += to_size(ptr.offset_from((*s.get()).chunk_begin));
-    }
+    s.set_num_read_before_chunk(
+        s.num_read_before_chunk() + to_size(ptr as isize - s.chunk_begin() as isize),
+    );
 
     // Read more user data if the user supplied a `read_fn()`, otherwise
     // we assume the initial data chunk is the whole input buffer.
-    // SAFETY: field reads through the live `s.get()` pointer (see fn header).
-    if unsafe { (*s.get()).read_fn.is_some() && (*s.get()).stop_error == 0 } {
-        // SAFETY: field reads through the live `s.get()` pointer.
-        let to_read = min_sz(
-            unsafe { (*s.get()).input_left },
-            unsafe { (*s.get()).buffer_size } - left,
-        );
+    if s.read_fn().is_some() && s.stop_error() == 0 {
+        let to_read = min_sz(s.input_left(), s.buffer_size() - left);
         if to_read > 0 {
-            // SAFETY: `read_fn` is `Some` (checked above); calling it honours the
-            // C read-callback contract with its paired `read_user`, and
-            // `buffer.add(left)` stays within the `buffer_size`-byte buffer since
-            // `to_read <= buffer_size - left`.
+            // SAFETY: calling `read_fn` honours the C read-callback contract with
+            // its paired `read_user`, and `buffer.add(left)` has room for
+            // `to_read <= buffer_size - left` bytes.
             let mut num_read = unsafe {
-                ((*s.get()).read_fn.unwrap())(
-                    (*s.get()).read_user,
-                    (*s.get()).buffer.add(left) as *mut c_void,
-                    to_read,
-                )
+                (s.read_fn().unwrap())(s.read_user(), s.buffer().add(left) as *mut c_void, to_read)
             };
             // TODO: IO error, should unify with (currently broken) cancel logic
             if num_read > to_read {
                 num_read = 0;
             }
-            // SAFETY: field read through the live `s.get()` pointer.
-            ufbxi_dev_assert!(unsafe { (*s.get()).input_left } >= num_read);
-            // SAFETY: field read/write through the live `s.get()` pointer.
-            unsafe {
-                (*s.get()).input_left -= num_read;
-            }
+            ufbxi_dev_assert!(s.input_left() >= num_read);
+            s.set_input_left(s.input_left() - num_read);
             left += num_read;
         }
     }
@@ -476,44 +443,33 @@ pub(crate) unsafe fn bit_chunk_refill(s: &BitStreamView, ptr: *const u8) -> *con
     // Pad the rest with zeros, leaving at least 64 zeros of slack.
     // If we end up here again after padding once, we're reading past EOF.
     if left < 64 {
-        // SAFETY: field reads/writes through the live `s.get()` pointer.
-        unsafe {
-            if (*s.get()).seen_end {
-                (*s.get()).stop_error = -31;
-            }
-            (*s.get()).seen_end = true;
+        if s.seen_end() {
+            s.set_stop_error(-31);
         }
+        s.set_seen_end(true);
         // C: memset(s->buffer + left, 0, 128 - left)
         // SAFETY: `left < 64` and the buffer holds at least 256 bytes (the
         // `local_buffer`, or a caller buffer `bit_stream_init` accepted only
         // because it is larger), so `buffer + left` and the `128 - left`
         // bytes written stay within it.
-        unsafe { core::ptr::write_bytes((*s.get()).buffer.add(left), 0, 128 - left) };
+        unsafe { core::ptr::write_bytes(s.buffer().add(left), 0, 128 - left) };
         left = 128;
     }
 
-    // SAFETY: field reads/writes through the live `s.get()` pointer;
     // `64 <= left <= buffer_size` here (padded up to 128, or the read capped at
-    // `buffer_size - left`), so `buffer + (left - 8)` and `buffer + left` are
-    // in-bounds one-past positions.
-    unsafe {
-        (*s.get()).chunk_begin = (*s.get()).buffer;
-        (*s.get()).chunk_ptr = (*s.get()).buffer;
-        (*s.get()).chunk_end = (*s.get()).buffer.add(left - 8);
-        (*s.get()).chunk_real_end = (*s.get()).buffer.add(left);
-        (*s.get()).buffer
-    }
+    // `buffer_size - left`), so both ends are positions of the buffer.
+    s.set_chunk_begin(s.buffer());
+    s.set_chunk_ptr(s.buffer());
+    s.set_chunk_end(s.buffer().wrapping_add(left - 8));
+    s.set_chunk_real_end(s.buffer().wrapping_add(left));
+    s.buffer()
 }
 
 // ufbx.c:2095-2147 `ufbxi_bit_stream_init`
 #[inline(never)]
 unsafe fn bit_stream_init(s: &BitStreamView, input: &InflateInput) {
-    // `s.buffer` may point into `s.local_buffer` (set below), i.e. the
-    // `BitStream` holds a raw pointer aliasing one of its own fields, so `s` is
-    // an interior-mutable `&BitStreamView` and is derefed via the raw `s.get()`
-    // (`UnsafeCell`, no retag) as `(*s.get()).field` to avoid a whole-struct
-    // retag invalidating that interior pointer. `input` is only read while its
-    // raw data, buffer, and callback fields are copied into the stream.
+    // `s.buffer` may point into `s.local_buffer` (set below), see
+    // `bit_chunk_refill`.
 
     let mut data_size = input.data_size;
     if data_size > input.total_size {
@@ -522,204 +478,123 @@ unsafe fn bit_stream_init(s: &BitStreamView, input: &InflateInput) {
 
     // C: struct assignment `s->progress_cb = input->progress_cb` (memcpy);
     // `RawProgressCb` has no `Copy` derive in generated.rs — field-wise copy.
-    // SAFETY: field writes through the live `s.get()` pointer (see fn header);
-    // `add_ptr` offsets are within the caller's `data`/`data_size` window.
-    unsafe {
-        (*s.get()).read_fn = input.read_fn;
-        (*s.get()).read_user = input.read_user;
-        (*s.get()).progress_cb = RawProgressCb {
-            fn_: input.progress_cb.fn_,
-            user: input.progress_cb.user,
-        };
-        (*s.get()).chunk_begin = input.data as *const u8;
-        (*s.get()).chunk_ptr = input.data as *const u8;
-        (*s.get()).chunk_end =
-            add_ptr(input.data as *mut u8, max_sz(8, data_size) - 8) as *const u8;
-        (*s.get()).chunk_real_end = add_ptr(input.data as *mut u8, data_size) as *const u8;
-        (*s.get()).input_left = input.total_size - data_size;
-    }
+    s.set_read_fn(input.read_fn);
+    s.set_read_user(input.read_user);
+    s.set_progress_cb(RawProgressCb {
+        fn_: input.progress_cb.fn_,
+        user: input.progress_cb.user,
+    });
+    let data = input.data as *const u8;
+    s.set_chunk_begin(data);
+    s.set_chunk_ptr(data);
+    s.set_chunk_end(data.wrapping_add(max_sz(8, data_size) - 8));
+    s.set_chunk_real_end(data.wrapping_add(data_size));
+    s.set_input_left(input.total_size - data_size);
 
     // Use the user buffer if it's large enough, otherwise `local_buffer`
     if input.buffer_size > size_of::<[u8; 256]>() {
-        // SAFETY: field writes through the live `s.get()` pointer.
-        unsafe {
-            (*s.get()).buffer = input.buffer as *mut u8;
-            (*s.get()).buffer_size = input.buffer_size;
-        }
+        s.set_buffer(input.buffer as *mut u8);
+        s.set_buffer_size(input.buffer_size);
     } else {
-        // SAFETY: field writes through the live `s.get()` pointer; `buffer` is
-        // pointed at `s`'s own `local_buffer` field (the self-reference the fn
-        // header describes).
-        unsafe {
-            (*s.get()).buffer = (*s.get()).local_buffer.as_mut_ptr();
-            (*s.get()).buffer_size = size_of::<[u8; 256]>();
-        }
+        s.set_buffer(s.local_buffer_view().get() as *mut u8);
+        s.set_buffer_size(size_of::<[u8; 256]>());
     }
     // C: `input->total_size + input->progress_size_before + input->progress_size_after`
     // in uint64_t (wraps on overflow of user-supplied sizes).
-    // SAFETY: field writes through the live `s.get()` pointer.
-    unsafe {
-        (*s.get()).num_read_before_chunk = 0;
-        (*s.get()).progress_bias = input.progress_size_before;
-        (*s.get()).progress_total = (input.total_size as u64)
+    s.set_num_read_before_chunk(0);
+    s.set_progress_bias(input.progress_size_before);
+    s.set_progress_total(
+        (input.total_size as u64)
             .wrapping_add(input.progress_size_before)
-            .wrapping_add(input.progress_size_after);
-    }
-    // SAFETY: field read through the live `s.get()` pointer.
-    if unsafe { (*s.get()).progress_cb.fn_.is_none() }
-        || input.progress_interval_hint >= usize::MAX as u64
-    {
-        // SAFETY: field write through the live `s.get()` pointer.
-        unsafe {
-            (*s.get()).progress_interval = usize::MAX;
-        }
+            .wrapping_add(input.progress_size_after),
+    );
+    if s.progress_cb().fn_.is_none() || input.progress_interval_hint >= usize::MAX as u64 {
+        s.set_progress_interval(usize::MAX);
     } else if input.progress_interval_hint > 0 {
-        // SAFETY: field write through the live `s.get()` pointer.
-        unsafe {
-            (*s.get()).progress_interval = input.progress_interval_hint as usize;
-        }
+        s.set_progress_interval(input.progress_interval_hint as usize);
     } else {
-        // SAFETY: field write through the live `s.get()` pointer.
-        unsafe {
-            (*s.get()).progress_interval = 0x4000;
-        }
+        s.set_progress_interval(0x4000);
     }
 
-    // SAFETY: field writes through the live `s.get()` pointer.
-    unsafe {
-        (*s.get()).seen_end = false;
-        (*s.get()).stop_error = 0;
-    }
+    s.set_seen_end(false);
+    s.set_stop_error(0);
 
     // Clear the initial bit buffer
-    // SAFETY: field writes through the live `s.get()` pointer.
-    unsafe {
-        (*s.get()).bits = 0;
-        (*s.get()).left = 0;
-    }
+    s.set_bits(0);
+    s.set_left(0);
 
     // If the initial data buffer is not large enough to be read directly
     // from refill the chunk once.
     if data_size < 64 {
-        // SAFETY: `bit_chunk_refill` takes this same `&BitStreamView` and a
-        // position pointer; `chunk_begin` is read through the live `s.get()`
-        // pointer and points at the start of the current chunk.
-        unsafe { bit_chunk_refill(s, (*s.get()).chunk_begin) };
+        // SAFETY: `chunk_begin` is the start of the current chunk.
+        unsafe { bit_chunk_refill(s, s.chunk_begin()) };
     }
 
     // C-parity: `s->progress_interval + 8` wraps in size_t when
     // progress_interval == SIZE_MAX (progress_cb set + hint >= SIZE_MAX,
     // ufbx.c:2122-2123); the pointer `+` likewise wraps in practice.
-    // SAFETY: field reads through the live `s.get()` pointer; `chunk_end` and
-    // `chunk_ptr` are two positions in the same chunk, so `offset_from` is in
-    // bounds.
-    if unsafe {
-        (*s.get()).progress_cb.fn_.is_some()
-            && to_size((*s.get()).chunk_end.offset_from((*s.get()).chunk_ptr))
-                > (*s.get()).progress_interval.wrapping_add(8)
-    } {
-        // SAFETY: field read/write through the live `s.get()` pointer.
-        unsafe {
-            (*s.get()).chunk_yield = (*s.get())
-                .chunk_ptr
-                .wrapping_add((*s.get()).progress_interval);
-        }
+    if s.progress_cb().fn_.is_some()
+        && to_size(s.chunk_end() as isize - s.chunk_ptr() as isize)
+            > s.progress_interval().wrapping_add(8)
+    {
+        s.set_chunk_yield(s.chunk_ptr().wrapping_add(s.progress_interval()));
     } else {
-        // SAFETY: field read/write through the live `s.get()` pointer.
-        unsafe {
-            (*s.get()).chunk_yield = (*s.get()).chunk_end;
-        }
+        s.set_chunk_yield(s.chunk_end());
     }
 }
 
 // ufbx.c:2149-2182 `ufbxi_bit_yield`
 #[inline(never)]
 pub(crate) unsafe fn bit_yield(s: &BitStreamView, ptr: *const u8) -> *const u8 {
-    // `s.buffer` may point into `s.local_buffer` (see `bit_stream_init`), i.e.
-    // the `BitStream` holds a raw pointer aliasing one of its own fields, so `s`
-    // is an interior-mutable `&BitStreamView` derefed via the raw `s.get()`
-    // (`UnsafeCell`, no retag) as `(*s.get()).field` to avoid a whole-struct
-    // retag invalidating that interior pointer.
+    // `s.buffer` may point into `s.local_buffer`, see `bit_chunk_refill`.
 
     let mut ptr = ptr;
-    // SAFETY: `chunk_end` read through the live `s.get()` pointer (see fn header).
-    if ptr > unsafe { (*s.get()).chunk_end } {
-        // SAFETY: `bit_chunk_refill` takes this same `&BitStreamView` and the
-        // current position `ptr`.
+    if ptr > s.chunk_end() {
+        // SAFETY: `ptr` is the current position in the chunk (fn contract).
         ptr = unsafe { bit_chunk_refill(s, ptr) };
     }
 
-    // SAFETY: `progress_cb.fn_` read through the live `s.get()` pointer.
-    if unsafe { (*s.get()).progress_cb.fn_.is_some() } {
-        // SAFETY: field reads through the live `s.get()` pointer; `ptr` and
-        // `chunk_begin` are positions in the same chunk, so `offset_from` is in
-        // bounds.
-        let num_read = unsafe {
-            (*s.get()).num_read_before_chunk + to_size(ptr.offset_from((*s.get()).chunk_begin))
-        };
+    if s.progress_cb().fn_.is_some() {
+        let num_read = s.num_read_before_chunk() + to_size(ptr as isize - s.chunk_begin() as isize);
 
         // C: `ufbx_progress progress = { s->progress_bias + num_read, s->progress_total };`
-        // SAFETY: `progress_bias`/`progress_total` read through the live
-        // `s.get()` pointer.
-        let progress = unsafe {
-            Progress {
-                bytes_read: (*s.get()).progress_bias.wrapping_add(num_read as u64),
-                bytes_total: (*s.get()).progress_total,
-            }
+        let progress = Progress {
+            bytes_read: s.progress_bias().wrapping_add(num_read as u64),
+            bytes_total: s.progress_total(),
         };
         // C: `(uint32_t)s->progress_cb.fn(...)` — the raw fn type returns
         // RawEnum<ProgressResult> so a contract-violating callback is not UB.
-        // SAFETY: `fn_` is `Some` (checked above); calling it honours the C
-        // progress-callback contract with its paired `user`, and `&progress` is
-        // a live local; the fields are read through the live `s.get()` pointer.
-        let result = unsafe {
-            ((*s.get()).progress_cb.fn_.unwrap())((*s.get()).progress_cb.user, &progress).as_raw()
-        };
+        // SAFETY: calling `fn_` honours the C progress-callback contract with its
+        // paired `user`, and `&progress` is a live local.
+        let result =
+            unsafe { (s.progress_cb().fn_.unwrap())(s.progress_cb().user, &progress).as_raw() };
         ufbx_assert!(
             result == ProgressResult::Continue as u32 || result == ProgressResult::Cancel as u32
         );
         if result == ProgressResult::Cancel as u32 {
+            let size = size_of::<[u8; 256]>();
+            let buffer = s.local_buffer_view().get() as *mut u8;
+            s.set_stop_error(-28);
+            ptr = buffer;
+            s.set_buffer(buffer);
+            s.set_buffer_size(size);
+            s.set_chunk_begin(ptr);
+            s.set_chunk_ptr(ptr);
+            s.set_chunk_end(ptr.wrapping_add(size - 8));
+            s.set_chunk_real_end(ptr.wrapping_add(size));
             // C: memset(s->local_buffer, 0, sizeof(s->local_buffer))
-            // SAFETY: field reads/writes through the live `s.get()` pointer;
-            // `ptr` is set to `local_buffer`'s start, so `ptr + (256 - 8)` and
-            // `ptr + 256` stay within that 256-byte field, which is also the
-            // `write_bytes` target and length.
-            unsafe {
-                (*s.get()).stop_error = -28;
-                ptr = (*s.get()).local_buffer.as_ptr();
-                (*s.get()).buffer = (*s.get()).local_buffer.as_mut_ptr();
-                (*s.get()).buffer_size = size_of::<[u8; 256]>();
-                (*s.get()).chunk_begin = ptr;
-                (*s.get()).chunk_ptr = ptr;
-                (*s.get()).chunk_end = ptr.add(size_of::<[u8; 256]>() - 8);
-                (*s.get()).chunk_real_end = ptr.add(size_of::<[u8; 256]>());
-                core::ptr::write_bytes(
-                    (*s.get()).local_buffer.as_mut_ptr(),
-                    0,
-                    size_of::<[u8; 256]>(),
-                );
-            }
+            s.set_local_buffer([0; 256]);
         }
     }
 
     // C-parity: wrapping `+ 8` / pointer add for progress_interval == SIZE_MAX
     // (see `bit_stream_init`).
-    // SAFETY: field reads through the live `s.get()` pointer; `chunk_end` and
-    // `ptr` are positions in the same chunk, so `offset_from` is in bounds.
-    if unsafe {
-        (*s.get()).progress_cb.fn_.is_some()
-            && to_size((*s.get()).chunk_end.offset_from(ptr))
-                > (*s.get()).progress_interval.wrapping_add(8)
-    } {
-        // SAFETY: field read/write through the live `s.get()` pointer.
-        unsafe {
-            (*s.get()).chunk_yield = ptr.wrapping_add((*s.get()).progress_interval);
-        }
+    if s.progress_cb().fn_.is_some()
+        && to_size(s.chunk_end() as isize - ptr as isize) > s.progress_interval().wrapping_add(8)
+    {
+        s.set_chunk_yield(ptr.wrapping_add(s.progress_interval()));
     } else {
-        // SAFETY: field read/write through the live `s.get()` pointer.
-        unsafe {
-            (*s.get()).chunk_yield = (*s.get()).chunk_end;
-        }
+        s.set_chunk_yield(s.chunk_end());
     }
 
     ptr
@@ -733,12 +608,6 @@ pub(crate) unsafe fn bit_refill(
     p_data: &mut *const u8,
     s: &BitStreamView,
 ) {
-    // `s.buffer` may point into `s.local_buffer` (see `bit_stream_init`), i.e.
-    // the `BitStream` holds a raw pointer aliasing one of its own fields, so `s`
-    // is an interior-mutable `&BitStreamView` derefed via the raw `s.get()`
-    // (`UnsafeCell`, no retag) as `(*s.get()).field` to avoid a whole-struct
-    // retag invalidating that interior pointer.
-
     if *p_data > s.chunk_yield() {
         // SAFETY: `bit_yield` takes this same `&BitStreamView` and the current
         // position `*p_data`.
@@ -750,11 +619,11 @@ pub(crate) unsafe fn bit_refill(
     ufbxi_regression_assert!(*p_left <= 64);
     // SAFETY: `*p_data` addresses the current chunk position, which the refill
     // machinery keeps at least 8 bytes before `chunk_real_end`, so a 64-bit read
-    // is in bounds.
-    *p_bits |= unsafe { read_u64(crate::prelude::slice_from_ptr(*p_data, 8)) } << *p_left;
-    // SAFETY: `(63 - *p_left) >> 3` is at most 7 bytes and the current chunk has
-    // at least that much headroom before `chunk_real_end`.
-    *p_data = unsafe { (*p_data).add((63 - *p_left) >> 3) };
+    // and an advance of at most 7 bytes are in bounds.
+    unsafe {
+        *p_bits |= read_u64(slice_from_ptr(*p_data, 8)) << *p_left;
+        *p_data = (*p_data).add((63 - *p_left) >> 3);
+    }
     *p_left |= 56;
 }
 
@@ -773,34 +642,24 @@ pub(crate) use macro_bit_refill_fast;
 // ufbx.c:2207-2251 `ufbxi_bit_copy_bytes`
 #[inline(never)]
 pub(crate) unsafe fn bit_copy_bytes(dst: *mut c_void, s: &BitStreamView, len: usize) -> i32 {
-    // `s.buffer` may point into `s.local_buffer` (see `bit_stream_init`), i.e.
-    // the `BitStream` holds a raw pointer aliasing one of its own fields, so `s`
-    // is an interior-mutable `&BitStreamView` derefed via the raw `s.get()`
-    // (`UnsafeCell`, no retag) as `(*s.get()).field` to avoid a whole-struct
-    // retag invalidating that interior pointer.
+    // `s.buffer` may point into `s.local_buffer`, see `bit_chunk_refill`.
 
-    // SAFETY: `left` read through the live `s.get()` pointer (see fn header).
-    ufbx_assert!(unsafe { (*s.get()).left } % 8 == 0);
+    ufbx_assert!(s.left() % 8 == 0);
     let mut len = len;
     let mut ptr = dst as *mut u8;
 
     // Copy the buffered bits first
-    // SAFETY: `left` read through the live `s.get()` pointer.
-    while len > 0 && unsafe { (*s.get()).left } > 0 {
+    while len > 0 && s.left() > 0 {
         // C: `*ptr++ = (char)(uint8_t)s->bits;`
         // SAFETY: this arm runs at most `len` times against the caller's
-        // `len`-byte destination, so `*ptr` and the following `ptr + 1` stay in
-        // bounds; `bits` read through the live `s.get()` pointer.
+        // `len`-byte destination.
         unsafe {
-            *ptr = (*s.get()).bits as u8;
+            *ptr = s.bits() as u8;
             ptr = ptr.add(1);
         }
         len -= 1;
-        // SAFETY: `bits`/`left` read-modify-write through the live `s.get()` pointer.
-        unsafe {
-            (*s.get()).bits >>= 8;
-            (*s.get()).left -= 8;
-        }
+        s.set_bits(s.bits() >> 8);
+        s.set_left(s.left() - 8);
     }
 
     // Copied fully from buffer
@@ -810,58 +669,38 @@ pub(crate) unsafe fn bit_copy_bytes(dst: *mut c_void, s: &BitStreamView, len: us
 
     // We need to clear the top bits as there may be data
     // read ahead past `s->left` in some cases
-    // SAFETY: `bits` write through the live `s.get()` pointer.
-    unsafe {
-        (*s.get()).bits = 0;
-    }
+    s.set_bits(0);
 
     // Copy the current chunk
-    // SAFETY: `chunk_real_end` and `chunk_ptr` are two positions in the same
-    // chunk buffer, so `offset_from` is in bounds; reads through the live
-    // `s.get()` pointer.
-    let chunk_left =
-        to_size(unsafe { (*s.get()).chunk_real_end.offset_from((*s.get()).chunk_ptr) });
+    let chunk_left = to_size(s.chunk_real_end() as isize - s.chunk_ptr() as isize);
+    // C writes the two `memcpy()` calls out in the branches below.
+    let num_copy = min_sz(chunk_left, len);
+    // SAFETY: `chunk_ptr` has `chunk_left` readable bytes and `ptr` addresses the
+    // caller's remaining `len`-byte destination, a distinct object.
+    unsafe {
+        core::ptr::copy_nonoverlapping(s.chunk_ptr(), ptr, num_copy);
+        ptr = ptr.add(num_copy);
+    }
+    s.set_chunk_ptr(s.chunk_ptr().wrapping_add(num_copy));
     if chunk_left >= len {
-        // C: memcpy(ptr, s->chunk_ptr, len)
-        // SAFETY: `chunk_left >= len`, so `chunk_ptr` has `len` readable bytes
-        // and `ptr` addresses the caller's remaining `len`-byte destination
-        // (distinct objects); the advance stays within the chunk.
-        unsafe {
-            core::ptr::copy_nonoverlapping((*s.get()).chunk_ptr, ptr, len);
-            (*s.get()).chunk_ptr = (*s.get()).chunk_ptr.add(len);
-        }
         return 1;
     } else {
-        // SAFETY: `chunk_left < len`, so `chunk_ptr` has `chunk_left` readable
-        // bytes copied to the destination; `chunk_ptr` is advanced to its end
-        // and `ptr` past the bytes just written (both in bounds).
-        unsafe {
-            core::ptr::copy_nonoverlapping((*s.get()).chunk_ptr, ptr, chunk_left);
-            (*s.get()).chunk_ptr = (*s.get()).chunk_ptr.add(chunk_left);
-            ptr = ptr.add(chunk_left);
-        }
         len -= chunk_left;
     }
 
     // Read extra bytes from user
-    // SAFETY: `input_left` read through the live `s.get()` pointer.
-    if len > unsafe { (*s.get()).input_left } {
+    if len > s.input_left() {
         return 0;
     }
     let mut num_read = 0usize;
-    // SAFETY: `read_fn` read through the live `s.get()` pointer.
-    if unsafe { (*s.get()).read_fn.is_some() } {
+    if s.read_fn().is_some() {
         // C-parity: no clamp on `num_read` here (unlike ufbxi_bit_chunk_refill,
         // ufbx.c:2070); a misbehaving read_fn wraps `input_left` in size_t and
         // the function returns 0 below.
-        // SAFETY: `read_fn` is `Some` (checked above); calling it honours the C
-        // read-callback contract with its paired `read_user`, and `ptr`/`len`
-        // are the unconsumed tail of the caller's destination; `input_left`
-        // read/write through the live `s.get()` pointer.
-        unsafe {
-            num_read = ((*s.get()).read_fn.unwrap())((*s.get()).read_user, ptr as *mut c_void, len);
-            (*s.get()).input_left = (*s.get()).input_left.wrapping_sub(num_read);
-        }
+        // SAFETY: calling `read_fn` honours the C read-callback contract with its
+        // paired `read_user`; `ptr`/`len` are the caller's unfilled tail.
+        num_read = unsafe { (s.read_fn().unwrap())(s.read_user(), ptr as *mut c_void, len) };
+        s.set_input_left(s.input_left().wrapping_sub(num_read));
     }
     (num_read == len) as i32
 }
@@ -1175,14 +1014,7 @@ fn huff_decode_bits(tree: &HuffTree, bits: u64, fast_bits: u32, fast_mask: u32) 
 // ufbx.c:2513-2541 `ufbxi_init_static_huff`
 // `input` may be absent during eager retain initialization.
 #[inline(never)]
-unsafe fn init_static_huff(trees: *mut Trees, input: Option<&InflateInput>) {
-    // `trees` is the sole raw pointer to that `Trees` in this function (rule
-    // 4): local exclusive borrow in place of repeated `(*trees).field`
-    // derefs. The optional input descriptor is only read while selecting the
-    // static table width.
-    // SAFETY: the caller's contract is that `trees` points at a valid, uniquely
-    // owned `Trees` for this call.
-    let trees = unsafe { &mut *trees };
+fn init_static_huff(trees: &mut Trees, input: Option<&InflateInput>) {
     let mut err: isize = 0;
 
     // Override `fast_bits` if necessary, this must always be valid as it's checked in the beginning of `ufbx_inflate()`.
@@ -1550,21 +1382,51 @@ pub(crate) fn adler32(data: &[u8]) -> u32 {
     ((b << 16) | (a & 0xffff)) as u32
 }
 
+// Rust-port helper: the match copy written out in both block functions below.
+// Returns `dst + length`. C copies in 16-byte steps if `distance` allows it and
+// the output has `16` bytes of slack after the match (`has_slack`).
+//
+// # Safety
+// `dst - distance` and `dst + length` must lie inside the output buffer, plus 16
+// writable bytes if `has_slack`.
+#[inline(always)]
+unsafe fn copy_match(dst: *mut u8, distance: u32, mut length: u32, has_slack: bool) -> *mut u8 {
+    // SAFETY: the fn contract bounds both walks. `copy_16_bytes` is an
+    // overlap-tolerant load-then-store, and `distance >= min_dist` guarantees
+    // that the first `length` bytes, the only ones relied upon, copy correctly
+    // even when `distance < 16` lets the windows overlap.
+    unsafe {
+        let mut src: *const u8 = dst.sub(distance as usize);
+        let mut dst = dst;
+        let end = dst.add(length as usize);
+        let min_dist = if length < 16 { length } else { 16 };
+        if has_slack && distance >= min_dist {
+            copy_16_bytes(dst, src);
+            while length > 16 {
+                src = src.add(16);
+                dst = dst.add(16);
+                length -= 16;
+                copy_16_bytes(dst, src);
+            }
+        } else {
+            while dst != end {
+                // C: `*dst++ = *src++;`
+                *dst = *src;
+                dst = dst.add(1);
+                src = src.add(1);
+            }
+        }
+        end
+    }
+}
+
 // ufbx.c:2808-2908 `ufbxi_inflate_block_slow`
 #[inline(never)]
 pub(crate) unsafe fn inflate_block_slow(
     dc: &DeflateContext,
-    trees: *mut Trees,
+    trees: &Trees,
     max_symbols: usize,
 ) -> i32 {
-    // `(*dc.get()).stream` holds a self-referential `buffer`→`local_buffer` pointer (see
-    // `bit_stream_init`), so `dc` stays raw and is derefed as `(*dc.get()).field` to
-    // avoid a whole-struct retag invalidating that interior pointer. `trees` is
-    // not self-referential and only ever read here, so a shared borrow suffices.
-    // SAFETY: the caller's contract is that `trees` points at a valid, fully
-    // built `Trees` that stays borrowable for this call.
-    let trees = unsafe { &*trees };
-
     let mut max_symbols = max_symbols;
     let mut out_ptr = dc.out_ptr();
     let out_begin = dc.out_begin();
@@ -1649,69 +1511,17 @@ pub(crate) unsafe fn inflate_block_slow(
         let distance = (dist_shift_base >> 16)
             + (wrap_shr64(sym_bits, dist_shift_base + sym0 as u32) & dist_mask as u64) as u32;
 
-        // Bounds checking
-        // SAFETY: `out_ptr`/`out_end` and `out_begin`/`out_ptr` are pairs of
-        // positions in the one output buffer, so `offset_from` is in bounds.
-        let out_space = to_size(unsafe { out_end.offset_from(out_ptr) });
-        if distance as isize > unsafe { out_ptr.offset_from(out_begin) }
-            || length as usize > out_space
+        let out_space = to_size(out_end as isize - out_ptr as isize);
+        if distance as isize > out_ptr as isize - out_begin as isize || length as usize > out_space
         {
             return -12;
         }
 
         // Copy the match
         // SAFETY: the bounds check above guarantees `distance <= out_ptr -
-        // out_begin` and `length <= out_space`, so `out_ptr - distance` and
-        // `out_ptr + length` both land inside the output buffer.
-        let mut src: *const u8 = unsafe { out_ptr.sub(distance as usize) };
-        let mut dst = out_ptr;
-        let end = unsafe { dst.add(length as usize) };
-        out_ptr = unsafe { out_ptr.add(length as usize) };
-
-        let mut length = length;
-        if out_space >= length as usize + 16 {
-            let min_dist = if length < 16 { length } else { 16 };
-            if distance >= min_dist {
-                // SAFETY: `out_space >= length + 16` gives 16 bytes of slack at
-                // `dst`; `copy_16_bytes` is an overlap-tolerant load-then-store,
-                // and `distance >= min_dist` guarantees the first `length` bytes
-                // — the only ones relied upon — copy correctly even when
-                // `distance < 16` lets the 16-byte windows overlap.
-                unsafe { copy_16_bytes(dst, src) };
-                while length > 16 {
-                    // SAFETY: `length > 16` bytes remain and the 16-byte slack
-                    // keeps `src + 16`/`dst + 16` within the buffer.
-                    unsafe {
-                        src = src.add(16);
-                        dst = dst.add(16);
-                    }
-                    length -= 16;
-                    // SAFETY: same 16-byte-slack invariant as the first copy.
-                    unsafe { copy_16_bytes(dst, src) };
-                }
-            } else {
-                while dst != end {
-                    // C: `*dst++ = *src++;`
-                    // SAFETY: `dst != end` keeps `dst` inside the `length`-byte
-                    // match region and `src` inside its earlier source region.
-                    unsafe {
-                        *dst = *src;
-                        dst = dst.add(1);
-                        src = src.add(1);
-                    }
-                }
-            }
-        } else {
-            while dst != end {
-                // SAFETY: `dst != end` keeps `dst` inside the `length`-byte match
-                // region and `src` inside its earlier source region.
-                unsafe {
-                    *dst = *src;
-                    dst = dst.add(1);
-                    src = src.add(1);
-                }
-            }
-        }
+        // out_begin` and `length <= out_space`.
+        out_ptr =
+            unsafe { copy_match(out_ptr, distance, length, out_space >= length as usize + 16) };
     }
 
     dc.set_out_ptr(out_ptr);
@@ -1731,42 +1541,20 @@ const _: () = assert!(HUFF_FAST_BITS + HUFF_MAX_LONG_BITS >= 15); // Largest cod
 // Has a lot of assumptions (see asserts) and does not call _any_ (even forceinlined) functions.
 #[inline(never)]
 #[allow(unused_assignments)] // trailing `refill_bits` write of the C macro
-pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: *mut Trees) -> i32 {
-    // `(*dc.get()).stream` holds a self-referential `buffer`→`local_buffer` pointer (see
-    // `bit_stream_init`), so `dc` stays raw and is derefed as `(*dc.get()).field` to
-    // avoid a whole-struct retag invalidating that interior pointer. `trees` is
-    // not self-referential and only ever read here, so a shared borrow suffices.
-    // `tree_lit_length`/`tree_dist` are the two overlay members of that same
-    // borrow, so every `fast_sym`/`long_sym` lookup below — in the refill/decode
-    // macro and at its open-coded expansions — is a safe fixed-array index.
-    // SAFETY: the caller's contract is that `trees` points at a valid, fully
-    // built `Trees` that stays borrowable for this call.
-    let trees = unsafe { &*trees };
-
+pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: &Trees) -> i32 {
     ufbxi_dev_assert!(dc.stream_view().stop_error() == 0);
     ufbxi_dev_assert!(trees.fast_bits == HUFF_FAST_BITS);
-    // SAFETY: `chunk_yield` and `chunk_ptr` are two positions in the same chunk,
-    // so `offset_from` is in bounds.
     ufbxi_dev_assert!(
-        unsafe {
-            dc.stream_view()
-                .chunk_yield()
-                .offset_from(dc.stream_view().chunk_ptr())
-        } >= INFLATE_FAST_MIN_IN as isize
+        dc.stream_view().chunk_yield() as isize - dc.stream_view().chunk_ptr() as isize
+            >= INFLATE_FAST_MIN_IN as isize
     );
-    // SAFETY: `out_end`/`out_ptr` are positions in the one output buffer, so
-    // `offset_from` is in bounds.
     ufbxi_dev_assert!(
-        unsafe { dc.out_end().offset_from(dc.out_ptr()) } >= INFLATE_FAST_MIN_OUT as isize
+        dc.out_end() as isize - dc.out_ptr() as isize >= INFLATE_FAST_MIN_OUT as isize
     );
 
     let mut out_ptr = dc.out_ptr();
     let out_begin: *mut u8 = dc.out_begin();
-    // SAFETY: the caller's contract (checked for real by `inflate`'s
-    // `fast_viable` guard; the dev asserts above only re-state it) gives at
-    // least `INFLATE_FAST_MIN_OUT` writable bytes between `out_ptr` and
-    // `out_end`, so backing `out_end` up by that count stays within the buffer.
-    let out_end: *mut u8 = unsafe { dc.out_end().sub(INFLATE_FAST_MIN_OUT) };
+    let out_end: *mut u8 = dc.out_end().wrapping_sub(INFLATE_FAST_MIN_OUT);
 
     let tree_lit_length: &HuffTree = trees.lit_length();
     let tree_dist: &HuffTree = trees.dist();
@@ -1774,24 +1562,26 @@ pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: *mut Trees) 
     let mut bits = dc.stream_view().bits();
     let mut left = dc.stream_view().left();
     let mut data = dc.stream_view().chunk_ptr();
-    // SAFETY: the caller's contract (checked for real at the call site in
-    // `inflate`; the dev assert above only re-states it) gives at least
-    // `INFLATE_FAST_MIN_IN` bytes between `chunk_ptr` and `chunk_yield`, so
-    // backing `chunk_yield` up by that count stays within the chunk.
-    let data_end: *const u8 = unsafe { dc.stream_view().chunk_yield().sub(INFLATE_FAST_MIN_IN) };
+    let data_end: *const u8 = dc
+        .stream_view()
+        .chunk_yield()
+        .wrapping_sub(INFLATE_FAST_MIN_IN);
 
     let mut sym01_bits: u64;
     let mut sym0: HuffSym;
     let mut sym1: HuffSym;
     // SAFETY: `data` is the current chunk position, kept at least 8 bytes before
     // `chunk_real_end`, so a 64-bit read is in bounds.
-    let mut refill_bits = unsafe { read_u64(crate::prelude::slice_from_ptr(data, 8)) };
+    let mut refill_bits = unsafe { read_u64(slice_from_ptr(data, 8)) };
 
     // C: `#define ufbxi_fast_inflate_refill_and_decode()` (function-local macro;
     // the free identifiers resolve to the locals above at each expansion site).
     macro_rules! fast_inflate_refill_and_decode {
         () => {{
-            macro_bit_refill_fast!(bits, left, data, refill_bits);
+            // SAFETY: a step advances `data` by at most 7 bytes, and
+            // `fast_inflate_should_continue!()` checked that the 8-byte reads of the
+            // next iteration end before `chunk_yield`.
+            unsafe { macro_bit_refill_fast!(bits, left, data, refill_bits) };
             sym01_bits = bits;
             sym0 = tree_lit_length.fast_sym[(sym01_bits as usize) & HUFF_FAST_MASK];
             sym1 = (if (sym0 as u32 & HUFF_SYM_MATCH) != 0 {
@@ -1800,22 +1590,18 @@ pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: *mut Trees) 
                 tree_lit_length
             })
             .fast_sym[(wrap_shr64(sym01_bits, sym0 as u32) as usize) & HUFF_FAST_MASK];
-            refill_bits = read_u64(crate::prelude::slice_from_ptr(data, 8));
+            refill_bits = unsafe { read_u64(slice_from_ptr(data, 8)) };
         }};
     }
 
     // C: `#define ufbxi_fast_inflate_should_continue()`
     macro_rules! fast_inflate_should_continue {
         () => {
-            (data_end.offset_from(data) | out_end.offset_from(out_ptr)) >= 0
+            ((data_end as isize - data as isize) | (out_end as isize - out_ptr as isize)) >= 0
         };
     }
 
-    // SAFETY: the macro's only unsafe step is the refill of `bits` from `data`,
-    // which the chunk bookkeeping keeps 8+ bytes before the chunk end; the two
-    // `fast_sym` lookups it performs are safe fixed-array indices on the
-    // borrowed `trees`.
-    unsafe { fast_inflate_refill_and_decode!() };
+    fast_inflate_refill_and_decode!();
 
     loop {
         if ((sym0 as u32 & sym1 as u32) & HUFF_SYM_FAST) != 0 {
@@ -1837,12 +1623,8 @@ pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: *mut Trees) 
                     out_ptr = out_ptr.add(2);
                 }
 
-                // SAFETY: as at the first invocation — the unsafe step is the
-                // refill from `data`, kept 8+ bytes before the chunk end.
-                unsafe { fast_inflate_refill_and_decode!() };
-                // SAFETY: the macro compares `data_end`/`data` and
-                // `out_end`/`out_ptr`, each a pair in one object.
-                if unsafe { fast_inflate_should_continue!() } {
+                fast_inflate_refill_and_decode!();
+                if fast_inflate_should_continue!() {
                     continue;
                 }
                 break;
@@ -1936,12 +1718,8 @@ pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: *mut Trees) 
                     out_ptr = out_ptr.add(1);
                 }
 
-                // SAFETY: as at the first invocation — the unsafe step is the
-                // refill from `data`, kept 8+ bytes before the chunk end.
-                unsafe { fast_inflate_refill_and_decode!() };
-                // SAFETY: the macro compares `data_end`/`data` and
-                // `out_end`/`out_ptr`, each a pair in one object.
-                if unsafe { fast_inflate_should_continue!() } {
+                fast_inflate_refill_and_decode!();
+                if fast_inflate_should_continue!() {
                     continue;
                 }
                 break;
@@ -1951,7 +1729,7 @@ pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: *mut Trees) 
         let sym0_value = huff_sym_value(sym0);
         let len_shift_base = trees.lit_length().extra_shift_base[sym0_value as usize];
         let len_mask = trees.lit_length().extra_mask[sym0_value as usize];
-        let mut length = (len_shift_base >> 16)
+        let length = (len_shift_base >> 16)
             + (wrap_shr64(sym01_bits, len_shift_base) & len_mask as u64) as u32;
 
         let sym1_value = huff_sym_value(sym1);
@@ -1960,66 +1738,23 @@ pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: *mut Trees) 
         let distance = (dist_shift_base >> 16)
             + (wrap_shr64(sym01_bits, dist_shift_base + sym0 as u32) & dist_mask as u64) as u32;
 
-        // SAFETY: as at the first invocation — the unsafe step is the refill
-        // from `data`, kept 8+ bytes before the chunk end.
-        unsafe { fast_inflate_refill_and_decode!() };
+        fast_inflate_refill_and_decode!();
 
         // Bounds checking: We don't actually handle the error here, just bail out to the slow implementation
-        // SAFETY: `out_end`/`out_ptr` and `out_begin`/`out_ptr` are pairs of
-        // positions in the one output buffer, so `offset_from` is in bounds.
-        let dst_space = unsafe { out_end.offset_from(out_ptr) } - length as isize
-            + INFLATE_FAST_MIN_OUT as isize;
-        let src_space = unsafe { out_ptr.offset_from(out_begin) } - distance as isize;
+        let dst_space =
+            (out_end as isize - out_ptr as isize) - length as isize + INFLATE_FAST_MIN_OUT as isize;
+        let src_space = (out_ptr as isize - out_begin as isize) - distance as isize;
         if (dst_space | src_space) < 0 {
             return -12;
         }
 
-        // SAFETY: `src_space >= 0` gives `distance <= out_ptr - out_begin`, and
-        // `dst_space >= 0` gives exactly `length` bytes of room up to the real
-        // buffer end (the `INFLATE_FAST_MIN_OUT` backed out of `out_end` is
-        // folded back into `dst_space`), so `out_ptr - distance` and `out_ptr +
-        // length` land inside the output buffer.
-        let mut src: *const u8 = unsafe { out_ptr.sub(distance as usize) };
-        let mut dst = out_ptr;
-        let end = unsafe { dst.add(length as usize) };
-        out_ptr = unsafe { out_ptr.add(length as usize) };
-
         // Copy the match
+        // SAFETY: the check above keeps `out_ptr - distance` and `out_ptr +
+        // length` inside the output buffer, and `dst_space` counts the bytes after
+        // the match.
+        out_ptr = unsafe { copy_match(out_ptr, distance, length, dst_space >= 16) };
 
-        let min_dist = if length < 16 { length } else { 16 };
-        if distance >= min_dist as u32 && dst_space >= 16 {
-            // SAFETY: `dst_space >= 16` gives 16 bytes of slack at `dst`;
-            // `copy_16_bytes` is an overlap-tolerant load-then-store, and
-            // `distance >= min_dist` guarantees the first `length` bytes — the
-            // only ones relied upon — copy correctly even when `distance < 16`
-            // lets the 16-byte windows overlap.
-            unsafe { copy_16_bytes(dst, src) };
-            while length > 16 {
-                // SAFETY: `length > 16` bytes remain and the 16-byte slack keeps
-                // `src + 16`/`dst + 16` within the buffer.
-                unsafe {
-                    src = src.add(16);
-                    dst = dst.add(16);
-                }
-                length -= 16;
-                // SAFETY: same 16-byte-slack invariant as the first copy.
-                unsafe { copy_16_bytes(dst, src) };
-            }
-        } else {
-            while dst != end {
-                // SAFETY: `dst != end` keeps `dst` inside the `length`-byte match
-                // region and `src` inside its earlier source region.
-                unsafe {
-                    *dst = *src;
-                    dst = dst.add(1);
-                    src = src.add(1);
-                }
-            }
-        }
-
-        // SAFETY: the macro compares `data_end`/`data` and `out_end`/`out_ptr`,
-        // each a pair in one object.
-        if unsafe { fast_inflate_should_continue!() } {
+        if fast_inflate_should_continue!() {
             continue;
         }
         break;
@@ -2032,19 +1767,33 @@ pub(crate) unsafe fn inflate_block_fast(dc: &DeflateContext, trees: *mut Trees) 
     1
 }
 
-// ufbx.c:3098-3105 `ufbxi_inflate_init_retain`
-pub(crate) unsafe fn inflate_init_retain(retain: *mut InflateRetain) {
-    // SAFETY: the caller provides writable `InflateRetain` storage large
-    // enough for `InflateRetainImp` (layout asserted at ufbx.c:2030). Keep the
-    // projection raw so initializing the cached tree does not assert an
-    // exclusive Rust borrow over caller-owned retain storage.
-    let ret_imp = retain.cast::<InflateRetainImp>();
-    if !unsafe { (*ret_imp).initialized } {
-        unsafe {
-            init_static_huff(&raw mut (*ret_imp).static_trees, None);
-            (*ret_imp).initialized = true;
+type InflateRetainImpView = View<InflateRetainImp>;
+
+view_fields! {
+    InflateRetainImp {
+        initialized set_initialized: bool,
+    }
+}
+
+impl InflateRetainImpView {
+    /// C: `if (!ret_imp->initialized) { ufbxi_init_static_huff(&ret_imp->static_trees,
+    /// input); ret_imp->initialized = true; }`
+    fn init_static_trees(&self, input: Option<&InflateInput>) {
+        if !self.initialized() {
+            // SAFETY: the trees are fields of the live viewed storage, which no
+            // stream uses before `initialized` is set.
+            init_static_huff(unsafe { &mut (*self.get()).static_trees }, input);
+            self.set_initialized(true);
         }
     }
+}
+
+// ufbx.c:3098-3105 `ufbxi_inflate_init_retain`
+pub(crate) unsafe fn inflate_init_retain(retain: *mut InflateRetain) {
+    // SAFETY: the caller provides writable `InflateRetain` storage, which
+    // `InflateRetainImp` fits (layout asserted at ufbx.c:2030).
+    let ret_imp = unsafe { InflateRetainImpView::from_ptr(retain.cast()) };
+    ret_imp.init_static_trees(None);
 }
 
 // C comment (ufbx.c:3107-3134):
@@ -2084,17 +1833,10 @@ pub(crate) unsafe fn inflate(
     input: *const InflateInput,
     retain: *mut InflateRetain,
 ) -> isize {
-    let ret_imp = retain as *mut InflateRetainImp;
-
-    // `input` is unconditionally dereferenced throughout this function (no
-    // NULL check on the public entry point), so a local shared borrow is
-    // sound (rule 4) in place of repeated `(*input).field` derefs. `ret_imp`
-    // is left as a raw pointer: it aliases the `trees` pointer threaded
-    // through the block loop below across iterations, so an exclusive
-    // borrow here would not obviously stay sound for the whole function.
-    // SAFETY: the public entry dereferences `input` unconditionally (never NULL
-    // on this path), so a shared borrow over it is sound.
-    let input = unsafe { &*input };
+    // SAFETY: `input` is dereferenced unconditionally (no NULL check on the public
+    // entry point), and `retain` is writable `InflateRetain` storage, which
+    // `InflateRetainImp` fits (layout asserted at ufbx.c:2030).
+    let (input, ret_imp) = unsafe { (&*input, InflateRetainImpView::from_ptr(retain.cast())) };
 
     let mut err: isize;
     // C: `ufbxi_deflate_context dc;` (uninitialized). C never reads a field
@@ -2105,9 +1847,7 @@ pub(crate) unsafe fn inflate(
     unsafe { bit_stream_init(dc.stream_view(), input) };
     dc.set_out_begin(dst as *mut u8);
     dc.set_out_ptr(dst as *mut u8);
-    // SAFETY: the caller's contract is that `dst` addresses `dst_size` writable
-    // bytes, so `dst + dst_size` is its one-past-the-end pointer.
-    dc.set_out_end(unsafe { (dst as *mut u8).add(dst_size) });
+    dc.set_out_end((dst as *mut u8).wrapping_add(dst_size));
     if input.internal_fast_bits != 0 {
         dc.set_fast_bits(input.internal_fast_bits as u32);
         if dc.fast_bits() < 1 || dc.fast_bits() == 9 || dc.fast_bits() > 10 {
@@ -2175,9 +1915,7 @@ pub(crate) unsafe fn inflate(
             if (len ^ nlen) != 0xffff {
                 return -4;
             }
-            // SAFETY: `out_end`/`out_ptr` are positions in the one output buffer,
-            // so `offset_from` is in bounds.
-            if unsafe { dc.out_end().offset_from(dc.out_ptr()) } < len as isize {
+            if (dc.out_end() as isize - dc.out_ptr() as isize) < len as isize {
                 return -6;
             }
             bits >>= 32;
@@ -2195,9 +1933,7 @@ pub(crate) unsafe fn inflate(
                 return -5;
             }
 
-            // SAFETY: `len` bytes fit before `out_end` (the `-6` guard), so
-            // advancing `out_ptr` by `len` stays within the output buffer.
-            dc.set_out_ptr(unsafe { dc.out_ptr().add(len) });
+            dc.set_out_ptr(dc.out_ptr().wrapping_add(len));
         } else if type_ <= 2 {
             dc.stream_view().set_bits(bits);
             dc.stream_view().set_left(left);
@@ -2206,62 +1942,41 @@ pub(crate) unsafe fn inflate(
             // C: `ufbxi_trees tree_data;` — zero-init (see `dc` note above;
             // `ufbxi_init_dynamic_huff` writes everything that is later read).
             let mut tree_data: Trees = crate::native::zeroed::zeroed(); // ufbxi_uninit
-            let trees: *mut Trees; // ufbxi_uninit
+            let trees: &Trees; // ufbxi_uninit
             if type_ == 1 {
                 // Static Huffman: Initialize the trees once and cache them in `retain`.
-                // SAFETY: `ret_imp` is the caller's `retain` reinterpreted as
-                // `InflateRetainImp` (layout static-asserted); field reads/writes
-                // and the raw address of `static_trees` go through this live
-                // pointer; `init_static_huff` accepts the `input` borrow.
-                if !unsafe { (*ret_imp).initialized } {
-                    unsafe {
-                        init_static_huff(&raw mut (*ret_imp).static_trees, Some(input));
-                        (*ret_imp).initialized = true;
-                    }
-                }
-                // SAFETY: `ret_imp` is live; `&raw mut` projects the cached tree
-                // without manufacturing a temporary reference.
-                trees = unsafe { &raw mut (*ret_imp).static_trees };
+                ret_imp.init_static_trees(Some(input));
+                // SAFETY: the initialized trees are not written anymore.
+                trees = unsafe { &(*ret_imp.get()).static_trees };
             } else {
                 // Dynamic Huffman
                 err = init_dynamic_huff(&dc, &mut tree_data);
                 if err != 0 {
                     return err;
                 }
-                trees = &raw mut tree_data;
+                trees = &tree_data;
             }
 
             loop {
-                // SAFETY: `trees` points either at the retain's `static_trees` or
-                // the live local `tree_data`; `out_end`/`out_ptr` are positions in
-                // the one output buffer, so `offset_from` is in bounds.
-                let fast_viable = unsafe { (*trees).fast_bits } == HUFF_FAST_BITS
-                    && unsafe { dc.out_end().offset_from(dc.out_ptr()) }
+                let fast_viable = trees.fast_bits == HUFF_FAST_BITS
+                    && dc.out_end() as isize - dc.out_ptr() as isize
                         >= INFLATE_FAST_MIN_OUT as isize;
 
                 // `ufbxi_inflate_block_fast()` needs a bit more upfront setup, see asserts on top of the function
-                // SAFETY: `chunk_ptr` is in the current chunk; `chunk_yield` is
-                // too EXCEPT in the C-parity wrapped `progress_interval` case
-                // (progress cb + hint >= `usize::MAX`, see `bit_stream_init`),
-                // where it is `ptr - 1` and may sit one below the chunk — the
-                // same-allocation precondition of `offset_from` is inherited
-                // from C's raw pointer subtraction, not independently
-                // established here.
-                if fast_viable
-                    && unsafe {
-                        dc.stream_view()
-                            .chunk_yield()
-                            .offset_from(dc.stream_view().chunk_ptr())
-                    } >= INFLATE_FAST_MIN_IN as isize
-                {
-                    // SAFETY: `&dc` is the live context and `trees` the built trees.
-                    err = unsafe { inflate_block_fast(&dc, trees) } as isize;
-                } else {
-                    // SAFETY: `&dc` is the live context and `trees` the built trees.
-                    err = unsafe {
+                let fast = fast_viable
+                    && dc.stream_view().chunk_yield() as isize
+                        - dc.stream_view().chunk_ptr() as isize
+                        >= INFLATE_FAST_MIN_IN as isize;
+                // SAFETY: `&dc` is the live context, whose stream and output
+                // positions were just published, and `fast` checks the headroom
+                // that the fast variant needs.
+                err = unsafe {
+                    if fast {
+                        inflate_block_fast(&dc, trees)
+                    } else {
                         inflate_block_slow(&dc, trees, if fast_viable { 32 } else { usize::MAX })
-                    } as isize;
-                }
+                    }
+                } as isize;
 
                 if err < 0 {
                     return err;
@@ -2312,9 +2027,9 @@ pub(crate) unsafe fn inflate(
             // decoded so far in one buffer; the temporary slice spans exactly
             // that prefix and is not retained.
             let output = unsafe {
-                crate::prelude::slice_from_ptr(
+                slice_from_ptr(
                     dc.out_begin(),
-                    to_size(dc.out_ptr().offset_from(dc.out_begin())),
+                    to_size(dc.out_ptr() as isize - dc.out_begin() as isize),
                 )
             };
             let checksum = adler32(output);
@@ -2324,9 +2039,7 @@ pub(crate) unsafe fn inflate(
         }
     }
 
-    // SAFETY: `out_ptr`/`out_begin` bracket the decoded output (same buffer), so
-    // `offset_from` is in bounds.
-    unsafe { dc.out_ptr().offset_from(dc.out_begin()) }
+    dc.out_ptr() as isize - dc.out_begin() as isize
 }
 
 // ufbx.c:3283 `#endif // !defined(ufbx_inflate)` — END of the DEFLATE section.

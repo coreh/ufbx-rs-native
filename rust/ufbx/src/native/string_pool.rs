@@ -19,6 +19,7 @@
 //! `non_upper_case_globals` allow.
 #![allow(dead_code, non_upper_case_globals)]
 use crate::native::view::view_project_mut;
+use crate::native::view::Run;
 use core::ffi::{c_void, CStr};
 use core::ptr;
 
@@ -113,6 +114,13 @@ impl StringPoolView {
     pub(crate) fn map_view(&self) -> &crate::native::hash::MapView {
         view_project_mut!(self, map)
     }
+    /// `map` with its item and key types: the interned strings, keyed by content.
+    #[inline(always)]
+    pub(crate) fn string_map(&self) -> crate::native::hash::KeyedMap<'_, String, String> {
+        // SAFETY: the pool map only ever stores `String` items, and `map_init`
+        // gives it `map_cmp_string`, which compares the bytes two `String`s name.
+        unsafe { crate::native::hash::KeyedMap::new(self.map_view()) }
+    }
     #[inline(always)]
     pub(crate) fn initial_size(&self) -> usize {
         view_read!(self, initial_size)
@@ -150,6 +158,17 @@ impl StringPoolView {
     #[inline(always)]
     pub(crate) fn temp_str_mut_ptr(&self) -> *mut *mut u8 {
         view_raw_mut!(self, temp_str)
+    }
+
+    /// The sanitizer's scratch buffer, as the run of its `temp_cap` slots.
+    #[inline(always)]
+    pub(crate) fn temp_run(&self) -> Run<'_, u8> {
+        let (temp_str, temp_cap) = (self.temp_str(), self.temp_cap());
+        if temp_cap == 0 {
+            return Run::empty();
+        }
+        // SAFETY: `temp_str`/`temp_cap` are the pair only `grow_temp_str` updates.
+        unsafe { Run::from_raw_parts(temp_str, temp_cap) }
     }
 
     /// C: `ufbxi_grow_array(ator, &temp_str, &temp_cap, n)` on this context's own slots.
@@ -404,22 +423,9 @@ pub(crate) fn remove_prefix_len(str_: &StringView, prefix: &[u8]) -> bool {
     // length) pair is the slice itself.
     let prefix_str: &[u8] = prefix;
     if starts_with(str_.bytes(), prefix_str) {
-        // Preserve the pointer for an empty prefix: a valid zero-length String
-        // may carry C's null pointer, and even `null.add(0)` is invalid in Rust.
-        // Otherwise `starts_with` confirmed `length >= prefix_len`, so the
-        // advance stays within the run (at most one past its end).
-        let data = if prefix.is_empty() {
-            str_.data()
-        } else {
-            // SAFETY: the non-empty matched prefix proves a live run of at
-            // least `prefix.len()` bytes.
-            unsafe { str_.data().add(prefix.len()) }
-        };
+        // `starts_with` confirmed `length >= prefix_len`.
         let length = str_.length() - prefix.len();
-        // SAFETY: a suffix of the string this view already holds (the matched
-        // prefix proves `prefix.len() <= length`), so it inherits that run's
-        // liveness.
-        str_.set(unsafe { String::new_c(data, length) });
+        str_.set(str_.substr(prefix.len(), length));
         return true;
     }
     false
@@ -432,13 +438,9 @@ pub(crate) fn remove_suffix_len(str_: &StringView, suffix: &[u8]) -> bool {
     // length) pair is the slice itself.
     let suffix_str: &[u8] = suffix;
     if ends_with(str_.bytes(), suffix_str) {
-        // `ends_with` just confirmed `str_->length >= suffix_len`, so the
-        // shortened length is non-negative.
-        let data = str_.data();
+        // `ends_with` confirmed `length >= suffix_len`.
         let length = str_.length() - suffix.len();
-        // SAFETY: a prefix of the string this view already holds (`ends_with`
-        // proves `suffix.len() <= length`).
-        str_.set(unsafe { String::new_c(data, length) });
+        str_.set(str_.substr(0, length));
         return true;
     }
     false
@@ -526,106 +528,89 @@ pub(crate) unsafe fn string_pool_temp_free(pool: &StringPoolView) {
 }
 
 // ufbx.c:5043-5069 `ufbxi_push_string_entry`
+// C's in-out `p_data` is `str_`'s pointer and the returned string's.
 //
 // # Safety
 //
-// `*p_data` must be readable for `length` bytes, and when `copy` is false
-// those bytes must outlive every use of the pool's interned strings — the
-// pointer itself is stored in the map entry and handed back.
+// `str_` must be readable for this call, and when `copy` is false its bytes
+// must outlive every use of the pool's interned strings: the descriptor itself
+// is stored in the map entry and handed back.
 #[inline(never)]
 pub(crate) unsafe fn push_string_entry(
     pool: &StringPoolView,
-    p_data: &mut *const u8,
-    length: usize,
+    str_: String,
     hash: u32,
     copy: bool,
-) -> Result<(), Fail> {
+) -> Result<String, Fail> {
+    let length = str_.length;
     if length == 0 {
-        *p_data = EMPTY_CHAR.as_ptr();
-        return Ok(());
+        return Ok(String::empty());
     }
 
-    // SAFETY: `*p_data` is readable for `length` bytes (fn contract); `ref_`
-    // is only a lookup key for this call.
-    let ref_ = unsafe { String::new_c(*p_data, length) };
+    let ref_ = str_;
+    let map = pool.string_map();
     ufbxi_check_err!(
         pool.error_view(),
-        // SAFETY: the pool map stores `String` items (`map_init` in the pool's
-        // owner, compared by `map_cmp_string`).
-        unsafe { pool.map_view().grow::<String>(pool.initial_size()) },
+        map.grow(pool.initial_size()),
         "ufbxi_map_grow_size((&pool->map), sizeof(ufbx_string), (pool->initial_size))"
     );
-    // SAFETY: the pool map stores `String` items compared by `map_cmp_string`;
-    // `ref_` describes the `length` readable bytes at `*p_data`.
-    let mut entry: *mut String = unsafe { pool.map_view().find::<String, _>(hash, &ref_) };
-    if entry.is_null() {
-        // SAFETY: as for the `find` above — same map, same key run.
-        entry = unsafe { pool.map_view().insert::<String, _>(hash, &ref_) };
-        ufbxi_check_err!(pool.error_view(), !entry.is_null(), "entry");
-        // SAFETY: `entry` is the just-inserted non-null map slot — a live
-        // `String` owned by the pool's map, which stays alive, unmoved and
-        // write-capable for the rest of this call.
-        let entry: &StringView = unsafe { StringView::from_ptr(entry) };
-        // C sets `entry->length` here and `entry->data` in the branches
-        // below; the pair is published as one descriptor instead, since
-        // `data`/`length` is the run every reader of a pooled string trusts
-        // together. The only path that could observe the difference is the
-        // `dst` allocation failure below, which fails the load without
-        // reading the entry back.
-        if copy {
-            let dst: *mut u8 = pool.buf_view().push::<u8>(length + 1);
-            ufbxi_check_err!(pool.error_view(), !dst.is_null(), "dst");
-            // SAFETY: `dst` is a non-null run of `length + 1` bytes just
-            // pushed onto the pool's arena, so it is writable for the
-            // `length` copied bytes plus the trailing NUL; `ref_.data` is
-            // readable for `length` bytes and distinct from the fresh arena
-            // run.
-            unsafe {
-                ptr::copy_nonoverlapping(ref_.data, dst, length);
-                *dst.add(length) = b'\0';
-            }
-            // SAFETY: `dst` is the fresh pool-arena copy of `length` bytes
-            // plus a NUL; pool memory outlives every string interned in it.
-            entry.set(unsafe { String::new_c(dst, length) });
-        } else {
-            // On this no-copy path the caller keeps the run alive for the
-            // pool's lifetime (fn contract), which is what `ref_` already
-            // describes.
-            entry.set(ref_);
-        }
+    let entry = map.find(hash, &ref_);
+    if let Some(entry) = entry {
+        return Ok(entry.get());
     }
-
-    // SAFETY: `entry` is a non-null map slot addressing a live `String`.
-    *p_data = unsafe { (*entry).data };
-    Ok(())
+    let entry = map.insert(hash, &ref_);
+    ufbxi_check_err!(pool.error_view(), entry.is_some(), "entry");
+    let entry = entry.unwrap();
+    // C sets `entry->length` here and `entry->data` in the branches below; the
+    // pair is published as one descriptor instead. The only path that could
+    // observe the difference is the `dst` allocation failure below, which fails
+    // the load without reading the entry back.
+    if copy {
+        let dst = pool.buf_view().push_run::<u8>(length + 1);
+        ufbxi_check_err!(pool.error_view(), dst.is_some(), "dst");
+        let dst = dst.unwrap();
+        // SAFETY: `ref_` is readable for `length` bytes (fn contract).
+        dst.subrun(0, length)
+            .copy_from_slice(unsafe { ref_.as_bytes() });
+        dst.write_at(length, b'\0');
+        // SAFETY: `dst` is the fresh pool-arena copy of `length` bytes plus a
+        // NUL; pool memory outlives every string interned in it.
+        Ok(entry
+            .set(unsafe { String::new_c(dst.as_ptr(), length) })
+            .get())
+    } else {
+        // On this no-copy path the caller keeps the run alive for the pool's
+        // lifetime (fn contract).
+        Ok(entry.set(ref_).get())
+    }
 }
 
 // ufbx.c:5072-5101 `ufbxi_add_replacement_char`
 // C: `ufbxi_nodiscard static size_t` — infallible, plain return value.
 // `dst` is the writable sanitizer tail; the selected arm writes up to 3 bytes.
-pub(crate) fn add_replacement_char(pool: &StringPoolView, dst: &mut [u8], c: u8) -> usize {
+pub(crate) fn add_replacement_char(pool: &StringPoolView, dst: Run<'_, u8>, c: u8) -> usize {
     match pool.error_handling() {
         UnicodeErrorHandling::ReplacementCharacter => {
-            dst[0] = 0xefu8;
-            dst[1] = 0xbfu8;
-            dst[2] = 0xbdu8;
+            dst.write_at(0, 0xefu8);
+            dst.write_at(1, 0xbfu8);
+            dst.write_at(2, 0xbdu8);
             3
         }
 
         UnicodeErrorHandling::Underscore => {
-            dst[0] = b'_';
+            dst.write_at(0, b'_');
             1
         }
 
         UnicodeErrorHandling::QuestionMark => {
-            dst[0] = b'?';
+            dst.write_at(0, b'?');
             1
         }
 
         UnicodeErrorHandling::Remove => 0,
 
         UnicodeErrorHandling::UnsafeIgnore => {
-            dst[0] = c;
+            dst.write_at(0, c);
             1
         }
 
@@ -681,13 +666,11 @@ pub(crate) fn push_sanitized_string_entry(
         pool.grow_temp_str(length + 64),
         "ufbxi_grow_array_size((pool->map.ator), sizeof(**(&pool->temp_str)), (&pool->temp_str), (&pool->temp_cap), (length + 64))"
     );
-    // SAFETY: `grow_array` just ensured `temp_cap >= length + 64`, so
-    // `temp_str` is writable for the `index <= length` copied bytes; `str_` is
-    // a shared slice readable for `index` bytes and a distinct allocation from
-    // the pool's temp buffer, so the copy does not overlap.
-    unsafe { ptr::copy_nonoverlapping(str_.as_ptr(), pool.temp_str(), index) };
+    pool.temp_run()
+        .subrun(0, index)
+        .copy_from_slice(&str_[..index]);
 
-    let mut dst = pool.temp_str();
+    let mut dst = pool.temp_run();
     while index < length {
         let c = str_[index];
         let left = length - index;
@@ -699,17 +682,12 @@ pub(crate) fn push_sanitized_string_entry(
                 pool.grow_temp_str(dst_len + 16),
                 "ufbxi_grow_array_size((pool->map.ator), sizeof(**(&pool->temp_str)), (&pool->temp_str), (&pool->temp_cap), (dst_len + 16))"
             );
-            dst = pool.temp_str();
+            dst = pool.temp_run();
         }
-
-        // SAFETY: `dst` is the current temp buffer pointer and the growth above
-        // keeps it allocated for `temp_cap` bytes. No growth occurs while this
-        // iteration's exclusive slice is live.
-        let dst_bytes = unsafe { core::slice::from_raw_parts_mut(dst, pool.temp_cap()) };
 
         if (c & 0x80) == 0 {
             if c != 0 {
-                dst_bytes[dst_len] = c;
+                dst.write_at(dst_len, c);
                 dst_len += 1;
                 index += 1;
                 continue;
@@ -719,8 +697,8 @@ pub(crate) fn push_sanitized_string_entry(
             let t0 = str_[index + 1];
             let code = (c as u32) << 8 | (t0 as u32) << 0;
             if (code & 0xc0) == 0x80 && code >= 0xc280 {
-                dst_bytes[dst_len] = c;
-                dst_bytes[dst_len + 1] = t0;
+                dst.write_at(dst_len, c);
+                dst.write_at(dst_len + 1, t0);
                 dst_len += 2;
                 index += 2;
                 continue;
@@ -734,9 +712,9 @@ pub(crate) fn push_sanitized_string_entry(
                 && code >= 0xe0a080
                 && (code < 0xeda080 || code >= 0xee8080)
             {
-                dst_bytes[dst_len] = c;
-                dst_bytes[dst_len + 1] = t0;
-                dst_bytes[dst_len + 2] = t1;
+                dst.write_at(dst_len, c);
+                dst.write_at(dst_len + 1, t0);
+                dst.write_at(dst_len + 2, t1);
                 dst_len += 3;
                 index += 3;
                 continue;
@@ -748,33 +726,29 @@ pub(crate) fn push_sanitized_string_entry(
             let t2 = str_[index + 3];
             let code = (c as u32) << 24 | (t0 as u32) << 16 | (t1 as u32) << 8 | (t2 as u32);
             if (code & 0xc0c0c0) == 0x808080 && code >= 0xf0908080u32 && code <= 0xf48fbfbfu32 {
-                dst_bytes[dst_len] = c;
-                dst_bytes[dst_len + 1] = t0;
-                dst_bytes[dst_len + 2] = t1;
-                dst_bytes[dst_len + 3] = t2;
+                dst.write_at(dst_len, c);
+                dst.write_at(dst_len + 1, t0);
+                dst.write_at(dst_len + 2, t1);
+                dst.write_at(dst_len + 3, t2);
                 dst_len += 4;
                 index += 4;
                 continue;
             }
         }
 
-        dst_len += add_replacement_char(pool, &mut dst_bytes[dst_len..], c);
+        dst_len += add_replacement_char(pool, dst.subrun(dst_len, dst.len() - dst_len), c);
         index += 1;
     }
 
     // C: `sanitized->data = pool->temp_str; sanitized->length = dst_len;`
-    let mut data: *const u8 = pool.temp_str();
-    // SAFETY: the loop above wrote `dst_len` initialized bytes at the start
-    // of the pool's temp buffer, which nothing else touches for this borrow.
-    let hash = hash_string(unsafe { crate::prelude::slice_from_ptr(data, dst_len) });
-    // SAFETY: `data` is readable for `dst_len` bytes (as above) and is copied
-    // into the pool (`copy == true`), so it need not outlive this call.
-    unsafe { push_string_entry(pool, &mut data, dst_len, hash, true) }?;
-
-    // SAFETY: `data` is the interned pool copy of the `dst_len` sanitized
-    // (valid UTF-8) bytes, or the shared NUL byte when `dst_len == 0`; pool
-    // memory outlives every string interned in it.
-    Ok(unsafe { String::new_c(data, dst_len) })
+    // SAFETY: the loop above wrote `dst_len` bytes at the start of the pool's
+    // temp buffer, which nothing else touches before the entry is copied into
+    // the pool (`copy == true`).
+    unsafe {
+        let sanitized = String::new_c(pool.temp_str(), dst_len);
+        let hash = hash_string(sanitized.as_bytes());
+        push_string_entry(pool, sanitized, hash, true)
+    }
 }
 
 // ufbx.c:5183-5215 `ufbxi_push_sanitized_string`
@@ -798,25 +772,11 @@ pub(crate) fn push_sanitized_string(
         "length <= UINT32_MAX"
     );
 
-    sanitized.set_raw_data(str_.as_ptr());
+    // SAFETY: `str_` is a live slice, copied into the pool (`copy == true`).
+    let interned =
+        unsafe { push_string_entry(pool, String::new_c(str_.as_ptr(), length), hash, true) }?;
+    sanitized.set_raw_data(interned.data);
     sanitized.set_raw_length(length as u32);
-
-    // C: `ufbxi_push_string_entry(pool, &sanitized->raw_data, ...)` — the
-    // in-out pointer rides in a local and is stored back on success (C leaves
-    // the slot untouched on failure too).
-    let mut raw_data: *const u8 = sanitized.raw_data();
-    // SAFETY: `raw_data` is `str_`'s own pointer, readable for its `length`
-    // bytes, and is copied into the pool (`copy == true`).
-    unsafe {
-        push_string_entry(
-            pool,
-            &mut raw_data,
-            sanitized.raw_length() as usize,
-            hash,
-            true,
-        )
-    }?;
-    sanitized.set_raw_data(raw_data);
 
     if raw {
         sanitized.set_utf8_data(ptr::null());
@@ -848,32 +808,29 @@ pub(crate) fn push_sanitized_string(
 
 // ufbx.c:5217-5240 `ufbxi_push_string_imp`
 // C: `ufbxi_nodiscard static ufbxi_noinline const char *` — NULL on failure.
+// C's `p_out_length` is the returned string's length, which differs from
+// `str_`'s only when the string was sanitized (`raw == false`).
 //
 // # Safety
 //
-// `str_` must be readable for `length` bytes, and when `copy` is false its
-// bytes must outlive every use of the pool's interned strings — the pointer
-// itself is stored in the map entry and returned. When `raw` is false the run
-// must not overlap `pool.temp_str`, which sanitization may grow and write.
-// `p_out_length` must be null or address a live `usize` slot; the sanitize path
-// writes through it unconditionally, so a non-null slot is required whenever
-// `raw` is false.
+// `str_` must be readable for this call, and when `copy` is false its bytes
+// must outlive every use of the pool's interned strings: the descriptor itself
+// is stored in the map entry and returned. When `raw` is false the run must not
+// overlap `pool.temp_str`, which sanitization may grow and write.
 #[inline(never)]
 pub(crate) unsafe fn push_string_imp(
     pool: &StringPoolView,
-    mut str_: *const u8,
-    length: usize,
-    p_out_length: *mut usize,
+    str_: String,
     copy: bool,
     raw: bool,
-) -> *const u8 {
+) -> Option<String> {
+    let length = str_.length;
     if length == 0 {
-        return EMPTY_CHAR.as_ptr();
+        return Some(String::empty());
     }
 
-    // SAFETY: the caller vouches `str_` is readable for `length` bytes and
-    // unwritten for this call.
-    let str_bytes = unsafe { crate::prelude::slice_from_ptr(str_, length) };
+    // SAFETY: `str_` is readable and unwritten for this call (fn contract).
+    let str_bytes = unsafe { str_.as_bytes() };
 
     let hash: u32;
     if raw {
@@ -886,46 +843,61 @@ pub(crate) unsafe fn push_string_imp(
             if valid_length < length {
                 // C: `ufbxi_check_return_err(pool->error,
                 // ufbxi_push_sanitized_string_entry(...), NULL);`
-                // `valid_length < length` (just checked) is the precondition
-                // `push_sanitized_string_entry` asserts.
-                let Ok(sanitized) = push_sanitized_string_entry(pool, str_bytes, valid_length)
-                else {
-                    return ptr::null();
-                };
-                // SAFETY: the caller vouches `p_out_length` addresses a live
-                // `usize` out-param.
-                unsafe { *p_out_length = sanitized.length };
-                return sanitized.data;
+                return push_sanitized_string_entry(pool, str_bytes, valid_length).ok();
             }
         }
     }
 
-    // SAFETY: `str_`/`length`/`copy` carry this fn's own contract, forwarded
-    // unchanged.
-    if unsafe { push_string_entry(pool, &mut str_, length, hash, copy) }.is_err() {
-        return ptr::null();
-    }
-    str_
+    // SAFETY: this fn's own contract, forwarded unchanged.
+    unsafe { push_string_entry(pool, str_, hash, copy) }.ok()
+}
+
+// Rust-port infrastructure: `ufbxi_push_string_imp(pool, str, length, NULL,
+// false, true)` on the leading `length` bytes of a string literal, which C uses
+// to intern its constants without copying them.
+pub(crate) fn push_static_string(
+    pool: &StringPoolView,
+    str_: &'static [u8],
+    length: usize,
+) -> Option<String> {
+    // SAFETY: `'static` bytes outlive the pool.
+    unsafe { push_string_imp(pool, String::from_static(str_, length), false, true) }
 }
 
 // ufbx.c:5242-5245 `ufbxi_push_string`
-//
-// # Safety
-//
-// `str_` must be readable for `length` bytes, and `p_out_length` must be null
-// or address a live `usize` slot, non-null whenever `raw` is false — the
-// `push_string_imp` contract, forwarded unchanged.
 #[inline(always)]
-pub(crate) unsafe fn push_string(
+pub(crate) fn push_string(pool: &StringPoolView, str_: &[u8], raw: bool) -> Option<String> {
+    // SAFETY: `str_` is a live slice, copied into the pool (`copy == true`). A
+    // caller cannot hold a slice of `pool.temp_str`, which this module only
+    // hands out as a run.
+    unsafe { push_string_imp(pool, String::new_c(str_.as_ptr(), str_.len()), true, raw) }
+}
+
+/// `ufbxi_push_string_place_str()` for a scratch run that is not a `ufbx_string` yet;
+/// an empty run becomes the canonical empty string.
+#[inline(always)]
+pub(crate) fn push_string_run(
     pool: &StringPoolView,
-    str_: *const u8,
-    length: usize,
-    p_out_length: *mut usize,
+    bytes: crate::native::view::Run<'_, u8>,
     raw: bool,
-) -> *const u8 {
-    // SAFETY: the caller's `str_`/`length`/`p_out_length` contract is forwarded
-    // unchanged to `push_string_imp`.
-    unsafe { push_string_imp(pool, str_, length, p_out_length, true, raw) }
+) -> Result<String, Fail> {
+    // SAFETY: the unpooled descriptor addresses the run for this call only; the push
+    // below replaces it with the pooled copy, and an error discards it.
+    let mut str_: String = unsafe { String::new_c(bytes.as_ptr(), bytes.len()) };
+    push_string_place_str(pool, StringView::from_mut(&mut str_), raw)?;
+    Ok(str_)
+}
+
+/// `ufbxi_push_string(pool, str, length, NULL, raw)` for a scratch run; `None` is C's
+/// null result.
+#[inline(always)]
+pub(crate) fn push_string_checked(
+    pool: &StringPoolView,
+    bytes: crate::native::view::Run<'_, u8>,
+    raw: bool,
+) -> Option<String> {
+    // SAFETY: the run covers `len` readable bytes, which are copied into the pool.
+    unsafe { push_string_imp(pool, String::new_c(bytes.as_ptr(), bytes.len()), true, raw) }
 }
 
 // ufbx.c:5258-5262 `ufbxi_push_string_place_str`
@@ -939,22 +911,16 @@ pub(crate) fn push_string_place_str(
     // place pointer; a `&StringView` reference cannot be null, so the condition
     // holds by typing.
     let data = p_str.data();
-    let mut length = p_str.length();
+    let length = p_str.length();
     ufbxi_check_err!(
         pool.error_view(),
         !data.is_null() || length == 0,
         "str || length == 0"
     );
 
-    // SAFETY: `data`/`length` are the initialized descriptor read from `p_str`
-    // and describe its readable run; `length` is an unaliased local in-out
-    // slot. The complete result is checked before it is published to `p_str`.
-    let value = unsafe {
-        let data = push_string(pool, data, length, &raw mut length, raw);
-        ufbxi_check_err!(pool.error_view(), !data.is_null(), "str");
-        String::new_c(data, length)
-    };
-    p_str.set(value);
+    let value = push_string(pool, p_str.bytes(), raw);
+    ufbxi_check_err!(pool.error_view(), value.is_some(), "str");
+    p_str.set(value.unwrap());
     Ok(())
 }
 
@@ -969,18 +935,9 @@ pub(crate) fn push_string_place_blob(
         p_blob.set(Blob::empty());
         return Ok(());
     }
-    let data = p_blob.data();
-    let mut size = p_blob.size();
-    // SAFETY: `data`/`size` are the initialized descriptor read from `p_blob`
-    // and describe its readable run; `size` is an unaliased local in-out slot.
-    // The returned pointer is checked before constructing and publishing the
-    // complete pool-owned blob descriptor.
-    let value = unsafe {
-        let data = push_string(pool, data, size, &raw mut size, raw);
-        ufbxi_check_err!(pool.error_view(), !data.is_null(), "p_blob->data");
-        Blob::new_c(data, size)
-    };
-    p_blob.set(value);
+    let value = push_string(pool, p_blob.bytes(), raw);
+    ufbxi_check_err!(pool.error_view(), value.is_some(), "p_blob->data");
+    p_blob.set(Blob::from_string(value.unwrap()));
     Ok(())
 }
 
@@ -1873,19 +1830,8 @@ mod tests {
     }
 
     fn push(fx: &mut Fixture, s: &[u8]) -> (*const u8, usize) {
-        let mut out_len = s.len();
-        // SAFETY: `s.as_ptr()`/`s.len()` describe exactly one live run;
-        // `out_len` is an unaliased local out-param.
-        let ptr_ = unsafe {
-            push_string(
-                StringPoolView::from_mut(&mut fx.pool),
-                s.as_ptr(),
-                s.len(),
-                &mut out_len,
-                false,
-            )
-        };
-        (ptr_, out_len)
+        let r = push_string(StringPoolView::from_mut(&mut fx.pool), s, false).unwrap();
+        (r.data, r.length)
     }
 
     fn s(b: &'static [u8]) -> String {
@@ -1924,17 +1870,9 @@ mod tests {
             assert_eq!(e_len, 0);
 
             // raw=true: bytes are interned untouched even when invalid UTF-8.
-            let mut raw_len = 2usize;
-            let r = push_string(
-                StringPoolView::from_mut(&mut fx.pool),
-                b"\xff\xfe".as_ptr(),
-                2,
-                &mut raw_len,
-                true,
-            );
-            assert!(!r.is_null());
-            assert_eq!(raw_len, 2);
-            assert_eq!(bytes(r, 2), b"\xff\xfe");
+            let r = push_string(StringPoolView::from_mut(&mut fx.pool), b"\xff\xfe", true).unwrap();
+            assert_eq!(r.length, 2);
+            assert_eq!(bytes(r.data, 2), b"\xff\xfe");
 
             free_fixture(&mut fx);
         }
@@ -1998,15 +1936,8 @@ mod tests {
     fn test_push_string_abort_loading() {
         unsafe {
             let mut fx = make_fixture(UnicodeErrorHandling::AbortLoading);
-            let mut out_len = 3usize;
-            let p = push_string(
-                StringPoolView::from_mut(&mut fx.pool),
-                b"a\xffb".as_ptr(),
-                3,
-                &mut out_len,
-                false,
-            );
-            assert!(p.is_null());
+            let p = push_string(StringPoolView::from_mut(&mut fx.pool), b"a\xffb", false);
+            assert!(p.is_none());
             assert_eq!(
                 bytes(fx.err.description.data, fx.err.description.length),
                 b"Invalid UTF-8"
@@ -2342,17 +2273,14 @@ mod tests {
             // reader via `ufbxi_strings`, ufbx.c:11423 / 26609-26622).
             let mut fx = make_fixture(UnicodeErrorHandling::ReplacementCharacter);
             for str_ in STRINGS.0.iter() {
-                let mut out_len = str_.length;
                 let p = push_string(
                     StringPoolView::from_mut(&mut fx.pool),
-                    str_.data,
-                    str_.length,
-                    &mut out_len,
+                    str_.as_bytes(),
                     false,
-                );
-                assert!(!p.is_null());
-                assert_eq!(out_len, str_.length);
-                assert_eq!(bytes(p, out_len), bytes(str_.data, str_.length));
+                )
+                .unwrap();
+                assert_eq!(p.length, str_.length);
+                assert_eq!(p.as_bytes(), str_.as_bytes());
             }
             free_fixture(&mut fx);
         }

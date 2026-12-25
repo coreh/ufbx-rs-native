@@ -4,6 +4,7 @@
 //! `ufbxi_map_cmp_*` comparators). The hash functions are kept first in this
 //! module; the hash map follows below them.
 #![allow(dead_code, unused_macros, unused_imports)]
+use crate::native::view::View;
 use core::ffi::c_void;
 use core::mem::size_of;
 
@@ -370,6 +371,27 @@ impl MapView {
         // that buffer's allocator back-pointer.
         unsafe { (*self.get()).aa_buf.ator }
     }
+    /// Publish the entry/item window of a freshly built block.
+    ///
+    /// # Safety
+    /// `items` has room for `capacity` items, the first `size()` of them copied over,
+    /// and `entries` holds `mask + 1` initialized slots, both within one block of
+    /// `data_size` bytes from the map's allocator. The previous block is freed.
+    #[inline(always)]
+    unsafe fn set_storage(
+        &self,
+        items: *mut c_void,
+        data_size: usize,
+        entries: *mut u64,
+        mask: u32,
+        capacity: u32,
+    ) {
+        view_write!(self, items, items);
+        view_write!(self, data_size, data_size);
+        view_write!(self, entries, entries);
+        view_write!(self, mask, mask);
+        view_write!(self, capacity, capacity);
+    }
     /// Drop the map's entry/item window (`ufbxi_map_free` teardown).
     ///
     /// # Safety
@@ -433,54 +455,27 @@ impl MapView {
         view_project!(self, aa_buf)
     }
 
-    // Safe typed map operations over the view (ufbx.c:4665-4667 macros).
-    //
-    // Two caller disciplines stand behind these wrappers, both of them the C
-    // macros' own (the C `ufbxi_map` is item-type-erased: `items` is a
-    // `void *`, `cmp_fn` takes `const void *`), neither expressible in a
-    // signature:
-    //
-    // * `T` is the map's item type — the `type` argument every C macro on this
-    //   same map passes — so `size_of::<T>()` is the map's element stride.
-    //   The stride sizes the item block, the item copy on growth, and every
-    //   `items + stride * index` address; a `T` unrelated to the map's items
-    //   is an out-of-bounds access.
-    // * `K` is the key type the map's `cmp_fn` was initialized for. Key
-    //   validity: the cmp may dereference pointers *inside* `K` (e.g.
-    //   `map_cmp_const_char_ptr` follows the stored `char *` to a
-    //   NUL-terminated string) — callers must pass keys meeting that pointee
-    //   contract.
-
-    // ufbx.c:4665 `ufbxi_map_grow(map, type, min_size)`
+    /// The item `ufbxi_map_grow_size_imp` placed at `index`, and `cmp_fn(user, value,
+    /// item)` for it.
+    ///
     /// # Safety
-    /// `T` must be this map's item type: `size_of::<T>()` is the element
-    /// stride the map was created and is later indexed with (impl-level note).
+    /// `index` is an item of the map, `item_size` its element stride, and `value` a
+    /// key of the map's own key discipline (see `map_find_size`).
     #[inline(always)]
-    pub(crate) unsafe fn grow<T>(&self, min_size: usize) -> bool {
-        // SAFETY: forwarded from this fn's own contract.
-        unsafe { map_grow::<T>(self, min_size) }
-    }
-
-    // ufbx.c:4666 `ufbxi_map_find(map, type, hash, key)`
-    /// # Safety
-    /// `T` must be this map's item type (element stride), and `key` must meet
-    /// the pointee contract of the comparator the map was initialized with —
-    /// the comparator may dereference pointers stored inside `K`.
-    #[inline(always)]
-    pub(crate) unsafe fn find<T, K>(&self, hash: u32, key: &K) -> *mut T {
-        // SAFETY: forwarded from this fn's own contract.
-        unsafe { map_find::<T>(self, hash, key as *const K as *const c_void) }
-    }
-
-    // ufbx.c:4667 `ufbxi_map_insert(map, type, hash, key)`
-    /// # Safety
-    /// As for [`Self::find`]: `T` is this map's item type and `key` meets the
-    /// comparator's pointee contract.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) unsafe fn insert<T, K>(&self, hash: u32, key: &K) -> *mut T {
-        // SAFETY: forwarded from this fn's own contract.
-        unsafe { map_insert::<T>(self, hash, key as *const K as *const c_void) }
+    unsafe fn cmp_item(
+        &self,
+        value: *const c_void,
+        index: u32,
+        item_size: usize,
+    ) -> (i32, *mut c_void) {
+        // C-parity: C calls through the raw `cmp_fn` pointer without a null check.
+        let cmp_fn = self.cmp_fn().expect("map cmp_fn");
+        // SAFETY: the item is inside `items` (fn contract), and `cmp_fn` is called
+        // with the `cmp_user` stored beside it and two keys of its discipline.
+        unsafe {
+            let item = (self.items() as *mut u8).add(item_size * index as usize) as *mut c_void;
+            (cmp_fn(self.cmp_user(), value, item), item)
+        }
     }
 }
 
@@ -504,8 +499,9 @@ impl<T, K> Clone for KeyedMap<'_, T, K> {
 impl<'a, T: Copy, K> KeyedMap<'a, T, K> {
     /// # Safety
     /// `map` must hold only `T` items and be initialized with a comparator that
-    /// accepts any `K` value, reading nothing beyond the `K` itself. An item
-    /// that has been written must be a valid `T`.
+    /// accepts any `K` value, reading nothing beyond the `K` itself and the bytes
+    /// a `String` in it describes. An item that has been written must be a valid
+    /// `T`.
     #[inline(always)]
     pub(crate) unsafe fn new(map: &'a MapView) -> Self {
         Self {
@@ -518,7 +514,7 @@ impl<'a, T: Copy, K> KeyedMap<'a, T, K> {
     #[inline(always)]
     pub(crate) fn grow(self, min_size: usize) -> bool {
         // SAFETY: `T` is the map's item type (`new`).
-        unsafe { self.map.grow::<T>(min_size) }
+        unsafe { map_grow::<T>(self.map, min_size) }
     }
 
     /// C: `ufbxi_map_find(map, T, hash, key)`; `None` is C's `NULL`.
@@ -526,7 +522,8 @@ impl<'a, T: Copy, K> KeyedMap<'a, T, K> {
     pub(crate) fn find(self, hash: u32, key: &K) -> Option<MapSlot<'a, T, K>> {
         // SAFETY: `T` is the map's item type and `key` is what its comparator
         // expects (`new`).
-        let item: *mut T = unsafe { self.map.find::<T, K>(hash, key) };
+        let item: *mut T =
+            unsafe { map_find::<T>(self.map, hash, key as *const K as *const c_void) };
         self.slot_of(item)
     }
 
@@ -536,8 +533,22 @@ impl<'a, T: Copy, K> KeyedMap<'a, T, K> {
     #[must_use]
     pub(crate) fn insert(self, hash: u32, key: &K) -> Option<NewMapSlot<'a, T, K>> {
         // SAFETY: as for `find`.
-        let item: *mut T = unsafe { self.map.insert::<T, K>(hash, key) };
+        let item: *mut T =
+            unsafe { map_insert::<T>(self.map, hash, key as *const K as *const c_void) };
         self.slot_of(item).map(NewMapSlot)
+    }
+
+    /// C: `(T*)map->items` with `map->size` items, in insertion order. As for any run,
+    /// every inserted slot must have been [`set`](NewMapSlot::set) before it is read.
+    #[inline(always)]
+    pub(crate) fn items_run(self) -> crate::native::view::Run<'a, T> {
+        // SAFETY: the item array holds `size` slots of the map's item type (`new`).
+        unsafe {
+            crate::native::view::Run::from_raw_parts(
+                self.map.items() as *mut T,
+                self.map.size() as usize,
+            )
+        }
     }
 
     #[inline(always)]
@@ -567,29 +578,27 @@ impl<T, K> Clone for MapSlot<'_, T, K> {
     }
 }
 
-impl<T: Copy, K> MapSlot<'_, T, K> {
+impl<'a, T: Copy, K> MapSlot<'a, T, K> {
     #[inline(always)]
-    fn as_ptr(self) -> *mut T {
+    fn view(self) -> &'a View<T> {
         let map = self.map.map;
         assert!(self.index < map.size() as usize);
         // SAFETY: the map's `items` hold `size` contiguous `T`s, and the
         // assertion bounds the index.
-        unsafe { (map.items() as *mut T).add(self.index) }
+        unsafe { View::<T>::from_ptr((map.items() as *mut T).add(self.index)) }
     }
 
-    /// C: reading `entry->field`, as `entry.get().field`.
+    /// C: reading `entry->field`, as `entry.get().field`. The item is initialized:
+    /// slots come from `find`, or from `NewMapSlot::set`.
     #[inline(always)]
     pub(crate) fn get(self) -> T {
-        // SAFETY: `as_ptr` is a live item. It is initialized: slots come from
-        // `find`, or from `NewMapSlot::set`.
-        unsafe { self.as_ptr().read() }
+        self.view().copied()
     }
 
     /// C: assigning the fields of `*entry`.
     #[inline(always)]
     pub(crate) fn set(self, value: T) {
-        // SAFETY: `as_ptr` is a live, writable item.
-        unsafe { self.as_ptr().write(value) }
+        self.view().write_value(value);
     }
 }
 
@@ -652,23 +661,18 @@ pub(crate) unsafe fn map_init(
         {
             let regression_ator = ufbx_malloc(size_of::<Allocator>()) as *mut Allocator;
             ufbx_assert!(!regression_ator.is_null());
-            // SAFETY: `ufbx_malloc` returned a non-null (asserted above) block of
-            // `size_of::<Allocator>()` bytes, so zeroing that many bytes is in
-            // bounds and writable.
+            // SAFETY: a fresh, non-null (asserted above) block of
+            // `size_of::<Allocator>()` bytes.
             unsafe {
-                core::ptr::write_bytes(regression_ator as *mut u8, 0, size_of::<Allocator>())
-            };
-            // SAFETY: `regression_ator` is the freshly allocated, zeroed
-            // `Allocator` just proven non-null; the source reads are single-leaf
-            // reads of the caller's allocator, live per the view's mint
-            // invariant.
-            unsafe {
-                (*regression_ator).name = b"regression\0".as_ptr();
-                (*regression_ator).error = (*ator.get()).error;
-                (*regression_ator).huge_size = (*ator.get()).huge_size;
-                (*regression_ator).max_size = usize::MAX;
-                (*regression_ator).max_allocs = usize::MAX;
-                (*regression_ator).chunk_max = 0x1000000;
+                regression_ator.write(Allocator {
+                    name: b"regression\0".as_ptr(),
+                    error: ator.error(),
+                    huge_size: ator.huge_size(),
+                    max_size: usize::MAX,
+                    max_allocs: usize::MAX,
+                    chunk_max: 0x1000000,
+                    ..crate::native::zeroed::zeroed()
+                });
             }
             // SAFETY: the freshly allocated regression allocator remains live
             // until `map_free()`, which frees `aa_buf` before freeing it; the
@@ -817,24 +821,27 @@ unsafe fn aa_tree_insert_rec(
     };
     let mut node: &AaNodeView = node_ref.view();
 
-    // SAFETY: `node`'s `index` addresses one of the map's `items`, whose
-    // element stride is the matching `item_size` (this fn's contract), so the
-    // computed `entry` lands inside `items`.
-    let entry =
-        unsafe { (map.items() as *mut u8).add(node.index() as usize * item_size) as *mut c_void };
-    // C-parity: C calls through the raw `cmp_fn` pointer without a null check.
-    // SAFETY: `map.cmp_fn` is the non-null comparator installed by `map_init`;
-    // calling it with the map's `cmp_user` and the two same-key-discipline
-    // pointers `value`/`entry` is the C-callback contract.
-    let cmp = unsafe { (map.cmp_fn().expect("map cmp_fn"))(map.cmp_user(), value, entry) };
-    if cmp < 0 {
-        // SAFETY: forwards this fn's key contract (`value`/`item_size` of the
-        // map's own key discipline) to the recursive call.
-        node.set_left(unsafe { aa_tree_insert(map, node.left_ref(), value, index, item_size) });
-    } else if cmp >= 0 {
-        // SAFETY: forwards this fn's key contract (`value`/`item_size` of the
-        // map's own key discipline) to the recursive call.
-        node.set_right(unsafe { aa_tree_insert(map, node.right_ref(), value, index, item_size) });
+    // SAFETY: `node`'s `index` is one of the map's items, and the recursive calls
+    // forward this fn's key contract.
+    unsafe {
+        let (cmp, _) = map.cmp_item(value, node.index(), item_size);
+        if cmp < 0 {
+            node.set_left(aa_tree_insert(
+                map,
+                node.left_ref(),
+                value,
+                index,
+                item_size,
+            ));
+        } else if cmp >= 0 {
+            node.set_right(aa_tree_insert(
+                map,
+                node.right_ref(),
+                value,
+                index,
+                item_size,
+            ));
+        }
     }
 
     // C: `if (node->left && node->left->level == node->level)` — the non-null
@@ -887,17 +894,9 @@ pub(crate) unsafe fn aa_tree_find(
     let mut node = map.aa_root_view();
     // C: `while (node)` — the null check is the `Some` arm.
     while let Some(n) = node {
-        // SAFETY: `n`'s `index` addresses one of the map's `items`, whose
-        // element stride is the matching `item_size` (this fn's contract), so
-        // the computed `entry` lands inside `items`.
-        let entry =
-            unsafe { (map.items() as *mut u8).add(n.index() as usize * item_size) as *mut c_void };
-        // C-parity: C calls through the raw `cmp_fn` pointer without a null check.
-        // SAFETY: `map.cmp_fn` is the non-null comparator installed by
-        // `map_init`; calling it with the map's `cmp_user` and the two
-        // same-key-discipline pointers `value`/`entry` is the C-callback
+        // SAFETY: `n`'s `index` is one of the map's items; the rest is this fn's
         // contract.
-        let cmp = unsafe { (map.cmp_fn().expect("map cmp_fn"))(map.cmp_user(), value, entry) };
+        let (cmp, entry) = unsafe { map.cmp_item(value, n.index(), item_size) };
         if cmp < 0 {
             node = n.left_view();
         } else if cmp > 0 {
@@ -956,19 +955,13 @@ pub(crate) unsafe fn map_grow_size_imp(map: &MapView, item_size: usize, min_size
     );
     let data_size = alloc_size + new_size * item_size;
 
-    // SAFETY: `map.ator` is the map's own allocator — live and unmoved for the
-    // map's lifetime (live `map` per the view's mint invariant) — as
-    // `View::from_ptr` requires.
-    let data = alloc::<u8>(unsafe { AllocatorView::from_ptr(map.ator()) }, data_size);
+    let data = alloc::<u8>(map.ator_view(), data_size);
     ufbxi_check_return_err!(map.ator_view().error_view(), !data.is_null(), false, "data");
 
     // Copy the previous user items over
     let old_entries = map.entries();
     let new_entries = data as *mut u64;
-    // SAFETY: `alloc_size` bytes at the front of the just-allocated `data_size`
-    // block hold the entries; `data + alloc_size` is the in-bounds start of the
-    // item region.
-    let new_items = unsafe { data.add(alloc_size) } as *mut c_void;
+    let new_items = data.wrapping_add(alloc_size) as *mut c_void;
     if map.size() > 0 {
         // SAFETY: the old `items` region holds `size` live elements of
         // `item_size` bytes each; the new item region was just allocated with
@@ -986,16 +979,12 @@ pub(crate) unsafe fn map_grow_size_imp(map: &MapView, item_size: usize, min_size
     // Re-hash the entries
     let old_mask = map.mask();
     let new_mask = (num_entries as u32).wrapping_sub(1);
-    // SAFETY: `new_entries` is the `alloc_size`-byte entry region, room for
-    // `num_entries` `u64`s, so zeroing that many is in bounds.
-    unsafe { core::ptr::write_bytes(new_entries, 0, num_entries) };
-    // The two entry tables as slices — the ONE vouch for the whole re-hash:
-    // `old_entries` holds `old_mask + 1` initialized `u64`s (the map's own
-    // table, exclusively ours until it is freed below) and `new_entries` holds
-    // `num_entries` `u64`s just zeroed, a distinct allocation whose item region
-    // lies beyond the slice. Every index below is then bounds-checked safe code.
-    // SAFETY: as just stated; `old_mask != 0` guards the `null, 0`-length case.
+    // The two entry tables as slices, so every index below is bounds-checked.
+    // SAFETY: `old_entries` holds `old_mask + 1` initialized `u64`s (none if
+    // `old_mask == 0`), the map's own table until it is freed below. `new_entries`
+    // is the `alloc_size`-byte entry region of the new block, zeroed first.
     let (old, new): (&[u64], &mut [u64]) = unsafe {
+        core::ptr::write_bytes(new_entries, 0, num_entries);
         (
             if old_mask != 0 {
                 core::slice::from_raw_parts(old_entries, old_mask as usize + 1)
@@ -1042,31 +1031,16 @@ pub(crate) unsafe fn map_grow_size_imp(map: &MapView, item_size: usize, min_size
     }
 
     // And finally free the previous allocation.
-    //
-    // The view is minted only over a live, writable `Map` (write provenance);
-    // `get()` is the raw pointer the `data_size` read and the coupled field
-    // publications below work through — neither has a leaf accessor.
-    let map_raw: *mut Map = map.get();
-    // SAFETY: `old_entries` is the map's previous combined block of
-    // `(*map_raw).data_size` bytes, allocated from `map`'s own live allocator —
-    // the pairing `free` requires (0/null for a never-grown map, whose null
-    // `ator` slot mints `None`, which `free` tolerates); `map_raw` addresses
-    // the live `Map` per the view's mint invariant.
+    // SAFETY: `old_entries` is the map's previous combined block of `data_size`
+    // bytes from the map's own allocator (0/null for a never-grown map), replaced
+    // by the block built above.
     unsafe {
         free::<u8>(
             AllocatorView::from_ptr_opt(map.ator()),
             old_entries as *mut u8,
-            (*map_raw).data_size,
-        )
-    };
-    // SAFETY: the view's mint invariant — `map_raw` addresses a live, writable
-    // `Map`; these installs publish the freshly built table.
-    unsafe {
-        (*map_raw).items = new_items;
-        (*map_raw).data_size = data_size;
-        (*map_raw).entries = new_entries;
-        (*map_raw).mask = new_mask;
-        (*map_raw).capacity = new_size as u32;
+            map.data_size(),
+        );
+        map.set_storage(new_items, data_size, new_entries, new_mask, new_size as u32);
     }
 
     true
@@ -1084,17 +1058,15 @@ pub(crate) unsafe fn map_grow_size_imp(map: &MapView, item_size: usize, min_size
 pub(crate) unsafe fn map_grow_size(map: &MapView, size: usize, min_size: usize) -> bool {
     #[cfg(feature = "regression")]
     {
-        let ator = map.ator();
+        let ator = map.ator_view();
         ufbxi_check_return_err_msg!(
-            unsafe { crate::native::error::ErrorView::from_ptr((*ator).error) },
-            // SAFETY: `ator` is the map's own live allocator, just read above.
-            unsafe { (*ator).num_allocs < (*ator).max_allocs },
+            ator.error_view(),
+            ator.num_allocs() < ator.max_allocs(),
             false,
             "Allocation limit exceeded",
             "ator->num_allocs < ator->max_allocs"
         );
-        // SAFETY: `ator` is the map's own live, writable allocator.
-        unsafe { (*ator).num_allocs += 1 };
+        ator.set_num_allocs(ator.num_allocs() + 1);
     }
 
     if map.size() < map.capacity() && map.capacity() as usize >= min_size {
@@ -1141,17 +1113,9 @@ pub(crate) unsafe fn map_find_size(
         scan = scan.wrapping_add(1);
         if entry as u32 == ref_.wrapping_add(scan) {
             let index = (entry >> 32u32) as u32;
-            // SAFETY: a stored entry's `index` addresses one of the map's
-            // `items`, whose element stride is the matching `size`, so `data`
-            // lands inside `items`.
-            let data =
-                unsafe { (map.items() as *mut u8).add(size * index as usize) as *mut c_void };
-            // C-parity: C calls through the raw `cmp_fn` pointer without a null check.
-            // SAFETY: `map.cmp_fn` is the non-null comparator installed by
-            // `map_init`; calling it with `cmp_user` and the two
-            // same-key-discipline pointers `value`/`data` is the C-callback
-            // contract.
-            let cmp = unsafe { (map.cmp_fn().expect("map cmp_fn"))(map.cmp_user(), value, data) };
+            // SAFETY: a stored entry's `index` is one of the map's items; the rest
+            // is this fn's contract.
+            let (cmp, data) = unsafe { map.cmp_item(value, index, size) };
             if cmp == 0 {
                 return data;
             }
@@ -1204,24 +1168,17 @@ pub(crate) unsafe fn map_insert_size(
     map.set_size(map.size().wrapping_add(1));
 
     let mask = map.mask();
-    // The entry table as one exclusively held slice — the ONE vouch for every
-    // slot access below: `map_grow_size` above ensured a non-null table of
-    // `mask + 1` initialized `u64` slots (zeroed on growth, then written), the
-    // map's own block, exclusively ours here. Nothing between this borrow and
-    // its last use reaches that block — `aa_tree_insert` touches only the
-    // AA-node buffer and the item region, and no growth happens below. Every
-    // index below is then bounds-checked safe code.
-    // SAFETY: as just stated.
-    let entries: &mut [u64] =
-        unsafe { core::slice::from_raw_parts_mut(map.entries(), mask as usize + 1) };
-    // The item region as one vouched byte run: `map.items()` addresses
-    // `capacity * size` bytes of the combined block `map_grow_size_imp`
-    // allocated (`capacity` elements of stride `size`, the fn contract's
-    // stride), live and unmoved for the rest of this call. The two regions are
-    // disjoint halves of that block.
-    // SAFETY: as just stated.
-    let items = unsafe {
-        Run::<u8>::from_raw_parts(map.items() as *mut u8, map.capacity() as usize * size)
+    // The two disjoint halves of the map's own block: the entry table, so that
+    // every slot access below is bounds-checked, and the item region.
+    // SAFETY: `map_grow_size` above ensured a non-null table of `mask + 1`
+    // initialized slots, followed by `capacity` items of stride `size`. Nothing
+    // below grows the map, and `aa_tree_insert` touches only the AA-node buffer
+    // and the item region, so the table stays exclusively ours.
+    let (entries, items): (&mut [u64], Run<'_, u8>) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(map.entries(), mask as usize + 1),
+            Run::from_raw_parts(map.items() as *mut u8, map.capacity() as usize * size),
+        )
     };
 
     // Scan forward until we find an empty slot, potentially swapping

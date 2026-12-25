@@ -18,13 +18,11 @@ use crate::generated::Error;
 use crate::native::allocator::{free, grow_array, Allocator, AllocatorView};
 use crate::native::api::EMPTY_STRING;
 use crate::native::buf::{buf_free, Buf, BufView};
-use crate::native::error::{
-    c_strcmp, strcmp, ufbxi_check_err, ufbxi_check_err_msg, ufbxi_fail_err, Fail,
-};
+use crate::native::error::{c_strcmp, ufbxi_check_err, ufbxi_check_err_msg, ufbxi_fail_err, Fail};
 use crate::native::platform::{ufbx_assert, IS_REGRESSION};
 use crate::native::view::{view_raw_mut, view_read, view_write};
-use crate::native::view::{SliceViewIter, View};
-use crate::prelude::{String, StringView};
+use crate::native::view::{Run, SliceViewIter, View};
+use crate::prelude::{slice_from_ptr, String, StringView};
 
 // ufbx.c:53 `#define UFBXI_MAX_XML_DEPTH 32` — owned here; the XML tag parser
 // is its only user.
@@ -62,11 +60,6 @@ pub(crate) type XmlTagView = View<XmlTag>;
 
 impl View<XmlTag> {
     #[inline(always)]
-    pub(crate) fn name_data(&self) -> *const u8 {
-        // SAFETY: reading the `name.data` pointer field of a valid arena `XmlTag`.
-        unsafe { (*self.get()).name.data }
-    }
-    #[inline(always)]
     pub(crate) fn name_view(&self) -> &View<String> {
         view_project_mut!(self, name)
     }
@@ -82,22 +75,11 @@ impl View<XmlTag> {
     pub(crate) fn attribs(&self) -> *mut XmlAttrib {
         view_read!(self, attribs)
     }
-    /// Publish the storage backing this tag's `num_attribs` attributes.
-    ///
-    /// # Safety
-    ///
-    /// If `attribs` is non-null, it must retain write-capable provenance for
-    /// `num_attribs` contiguous, initialized `XmlAttrib` values. That
-    /// run must stay live and unmoved for every later traversal through this
-    /// tag, until the owning XML result buffer is freed. A null pointer with a
-    /// non-zero count is permitted only as an allocation-failure sentinel: no
-    /// traversal may observe that state, and control flow must fail or replace
-    /// the pointer immediately after testing it. With a zero count the pointer
-    /// is never offset or dereferenced.
+    /// Publish the storage backing this tag's `num_attribs` items.
     #[inline(always)]
-    pub(crate) unsafe fn set_attribs(&self, attribs: *mut XmlAttrib, num_attribs: usize) {
-        view_write!(self, attribs, attribs);
-        view_write!(self, num_attribs, num_attribs)
+    pub(crate) fn set_attribs(&self, attribs: Run<'_, XmlAttrib>) {
+        view_write!(self, attribs, attribs.as_mut_ptr());
+        view_write!(self, num_attribs, attribs.len())
     }
     #[inline(always)]
     pub(crate) fn num_attribs(&self) -> usize {
@@ -109,35 +91,19 @@ impl View<XmlTag> {
         // Preserve C field-read order: `attribs` before `num_attribs`.
         let attribs = self.attribs();
         let num_attribs = self.num_attribs();
-        // The allocation-failure sentinel (`set_attribs` contract) is never
-        // traversed; assert it rather than offset a null base.
-        assert!(!attribs.is_null() || num_attribs == 0);
-        // SAFETY: `set_attribs` is the pair's only publisher and vouches for
-        // `num_attribs` contiguous, initialized `XmlAttrib` values behind a
-        // non-null `attribs`, live and unmoved for every traversal through
-        // this tag (which this view's own borrow is inside of).
-        unsafe { SliceViewIter::from_raw_parts(attribs, num_attribs) }
+        // SAFETY: the pair is an empty zeroed one or was published together from
+        // a run (`set_attribs`), whose arena slots outlive the tag.
+        unsafe { Run::from_raw_parts(attribs, num_attribs) }.iter()
     }
     #[inline(always)]
     pub(crate) fn children(&self) -> *mut XmlTag {
         view_read!(self, children)
     }
-    /// Publish the storage backing this tag's `num_children` child tags.
-    ///
-    /// # Safety
-    ///
-    /// If `children` is non-null, it must retain write-capable provenance for
-    /// `num_children` contiguous, initialized `XmlTag` values. That run
-    /// must stay live and unmoved for every later traversal through this tag,
-    /// until the owning XML result buffer is freed. A null pointer with a
-    /// non-zero count is permitted only as an allocation-failure sentinel: no
-    /// traversal may observe that state, and control flow must fail or replace
-    /// the pointer immediately after testing it. With a zero count the pointer
-    /// is never offset or dereferenced.
+    /// Publish the storage backing this tag's `num_children` items.
     #[inline(always)]
-    pub(crate) unsafe fn set_children(&self, children: *mut XmlTag, num_children: usize) {
-        view_write!(self, children, children);
-        view_write!(self, num_children, num_children)
+    pub(crate) fn set_children(&self, children: Run<'_, XmlTag>) {
+        view_write!(self, children, children.as_mut_ptr());
+        view_write!(self, num_children, children.len())
     }
     #[inline(always)]
     pub(crate) fn num_children(&self) -> usize {
@@ -149,14 +115,9 @@ impl View<XmlTag> {
         // Preserve C field-read order: `children` before `num_children`.
         let children = self.children();
         let num_children = self.num_children();
-        // The allocation-failure sentinel (`set_children` contract) is never
-        // traversed; assert it rather than offset a null base.
-        assert!(!children.is_null() || num_children == 0);
-        // SAFETY: `set_children` is the pair's only publisher and vouches for
-        // `num_children` contiguous, initialized `XmlTag` values behind a
-        // non-null `children`, live and unmoved for every traversal through
-        // this tag (which this view's own borrow is inside of).
-        unsafe { SliceViewIter::from_raw_parts(children, num_children) }
+        // SAFETY: the pair is an empty zeroed one or was published together from
+        // a run (`set_children`), whose arena slots outlive the tag.
+        unsafe { Run::from_raw_parts(children, num_children) }.iter()
     }
 }
 
@@ -348,6 +309,25 @@ impl XmlContext {
         view_write!(self, pos_end, pos_end);
     }
 
+    /// C: `*xc->pos`
+    #[inline(always)]
+    pub(crate) fn cur(&self) -> u8 {
+        // SAFETY: the published window is non-empty (`set_window`): `xml_advance`
+        // refills exactly when `pos` reaches `pos_end`, and `xml_refill` always
+        // leaves a byte (a data byte, or the terminating NUL on a short read).
+        unsafe { *self.pos() }
+    }
+
+    /// The bytes pushed to the current token.
+    #[inline(always)]
+    pub(crate) fn token(&self) -> Run<'_, u8> {
+        if self.tok_len() == 0 {
+            return Run::empty();
+        }
+        // SAFETY: `tok` holds `tok_len` bytes, which `xml_push_token_char` pushed.
+        unsafe { Run::from_raw_parts(self.tok(), self.tok_len()) }
+    }
+
     // `tok_len` — scalar value accessor.
     #[inline(always)]
     pub(crate) fn tok_len(&self) -> usize {
@@ -533,12 +513,7 @@ pub(crate) fn xml_push_token_char(xc: &XmlContext, c: u8) -> Result<(), Fail> {
 // C returns `int` 1/0; every call site consumes it as a boolean.
 #[inline(never)]
 pub(crate) fn xml_accept(xc: &XmlContext, ch: u8) -> bool {
-    // SAFETY: `pos < pos_end`, so `*pos` is a readable byte. `xml_advance`
-    // refills exactly when `pos` reaches `pos_end`, and `xml_refill` always
-    // leaves `pos < pos_end` (a data byte, or the terminating NUL on a short or
-    // errored read), so every read here lands on a live byte of the current
-    // window (the prefix or the refill buffer).
-    if unsafe { *xc.pos() } == ch {
+    if xc.cur() == ch {
         xml_advance(xc);
         true
     } else {
@@ -549,11 +524,7 @@ pub(crate) fn xml_accept(xc: &XmlContext, ch: u8) -> bool {
 // ufbx.c:7342-7347 `ufbxi_xml_skip_while`
 #[inline(never)]
 pub(crate) fn xml_skip_while(xc: &XmlContext, ctypes: u32) {
-    // SAFETY: `pos < pos_end`, so `*pos` is a readable byte — `xml_advance`
-    // refills at `pos == pos_end` and `xml_refill` always leaves `pos < pos_end`
-    // (a data byte, or the terminating NUL); the NUL is not in `ctypes`, so the
-    // loop stops there rather than advancing past it.
-    while XML_CTYPE[unsafe { *xc.pos() } as usize] as u32 & ctypes != 0 {
+    while XML_CTYPE[xc.cur() as usize] as u32 & ctypes != 0 {
         xml_advance(xc);
     }
 }
@@ -577,26 +548,21 @@ fn xml_publish_token_string(
     let tok_len = xc.tok_len();
     // The token-building paths append a terminator before reaching this helper.
     ufbx_assert!(tok_len > 0);
-    // SAFETY: `tok` contains the `tok_len` bytes pushed into xc's token
-    // allocation, including the trailing NUL. The token allocation and xc's
-    // result-buffer chunks are distinct, so the source cannot overlap the
-    // copied destination.
-    let data = unsafe { xc.result_view().push_copy_raw::<u8>(tok_len, xc.tok()) };
+    let data = xc.result_view().push_copy_run(xc.token());
     match slot {
         XmlTokenStringSlot::Destination => {
-            ufbxi_check_err!(xc.error_view(), !data.is_null(), "dst->data");
+            ufbxi_check_err!(xc.error_view(), data.is_some(), "dst->data");
         }
         XmlTokenStringSlot::TagText => {
-            ufbxi_check_err!(xc.error_view(), !data.is_null(), "tag->text.data");
+            ufbxi_check_err!(xc.error_view(), data.is_some(), "tag->text.data");
         }
     }
 
-    // `data` is the checked-non-null stable result-buffer allocation above,
-    // readable for `tok_len - 1` bytes. Publish both descriptor leaves through
-    // the whole-value setter so no split state is observable.
-    // SAFETY: `data` is the checked-non-null result-buffer allocation above,
+    // Publish both descriptor leaves through the whole-value setter so no split
+    // state is observable.
+    // SAFETY: `data` is the checked-non-null result-buffer copy of the token,
     // readable for `tok_len - 1` bytes and alive as long as the document.
-    dst.set(unsafe { String::new_c(data, tok_len - 1) });
+    dst.set(unsafe { String::new_c(data.unwrap().as_ptr(), tok_len - 1) });
     Ok(())
 }
 
@@ -618,12 +584,7 @@ pub(crate) fn xml_skip_until_string(
     let wrap_mask: usize = buf.len() - 1;
     ufbx_assert!(suffix_len < buf.len());
     loop {
-        // SAFETY: `pos < pos_end`, so `*pos` is a readable byte of the current
-        // window (prefix or refill buffer) — `xml_advance` refills at
-        // `pos == pos_end` and `xml_refill` always leaves `pos < pos_end`; the
-        // `c != 0` check below stops the loop at the NUL a short/errored refill
-        // appends, before another read can run past the data.
-        let c: u8 = unsafe { *xc.pos() };
+        let c: u8 = xc.cur();
         ufbxi_check_err_msg!(xc.error_view(), c != 0, "Truncated file");
         xml_advance(xc);
         if ix >= suffix_len {
@@ -667,21 +628,13 @@ pub(crate) fn xml_read_until(
 ) -> Result<(), Fail> {
     xc.set_tok_len(0);
     loop {
-        // SAFETY: `pos < pos_end`, so `*pos` is a readable byte of the current
-        // window (prefix or refill buffer) — `xml_advance` refills at
-        // `pos == pos_end` and `xml_refill` always leaves `pos < pos_end`; the
-        // NUL a short/errored refill appends is not in `ctypes` (and the `&`
-        // path's `c != 0` check catches it), so the walk stops before running past.
-        let mut c: u8 = unsafe { *xc.pos() };
+        let mut c: u8 = xc.cur();
 
         if c == b'&' {
             let entity_begin: usize = xc.tok_len();
             loop {
                 xml_advance(xc);
-                // SAFETY: `pos < pos_end` as above (the preceding `xml_advance`
-                // refilled if needed), so `*pos` is a readable byte; the
-                // `c != '\0'` check stops at the terminating NUL.
-                c = unsafe { *xc.pos() };
+                c = xc.cur();
                 ufbxi_check_err!(xc.error_view(), c != b'\0', "c != '\\0'");
                 if c == b';' {
                     break;
@@ -775,11 +728,11 @@ pub(crate) fn xml_read_until(
 // regression a thread-local depth guard wraps the recursive body; otherwise
 // the macro is empty and the wrapper is a plain call.
 #[inline(never)]
-pub(crate) unsafe fn xml_parse_tag(
+pub(crate) fn xml_parse_tag(
     xc: &XmlContext,
     depth: usize,
-    p_closing: *mut bool,
-    opening: *const u8,
+    p_closing: &mut bool,
+    opening: Option<&[u8]>,
 ) -> Result<(), Fail> {
     #[cfg(feature = "regression")]
     {
@@ -790,29 +743,23 @@ pub(crate) unsafe fn xml_parse_tag(
             ufbx_assert!((d.get() as usize) < MAX_XML_DEPTH + 1);
             d.set(d.get() + 1);
         });
-        // SAFETY: `p_closing` and `opening` are forwarded unchanged, so this
-        // fn's raw-param contract is exactly the callee's.
-        let ret = unsafe { xml_parse_tag_rec(xc, depth, p_closing, opening) };
+        let ret = xml_parse_tag_rec(xc, depth, p_closing, opening);
         UFBXI_RECURSION_DEPTH.with(|d| d.set(d.get() - 1));
         ret
     }
-    // SAFETY: `p_closing` and `opening` are forwarded unchanged, so this fn's
-    // raw-param contract is exactly the callee's.
     #[cfg(not(feature = "regression"))]
-    unsafe {
-        xml_parse_tag_rec(xc, depth, p_closing, opening)
-    }
+    xml_parse_tag_rec(xc, depth, p_closing, opening)
 }
 
 // ufbx.c:7464-7579 `ufbxi_xml_parse_tag` body (the `_rec` half of the
 // `ufbxi_recursive_function` body; see the wrapper above)
 #[allow(unused_assignments)]
 #[inline(never)]
-unsafe fn xml_parse_tag_rec(
+fn xml_parse_tag_rec(
     xc: &XmlContext,
     depth: usize,
-    p_closing: *mut bool,
-    opening: *const u8,
+    p_closing: &mut bool,
+    opening: Option<&[u8]>,
 ) -> Result<(), Fail> {
     ufbxi_check_err!(
         xc.error_view(),
@@ -821,25 +768,15 @@ unsafe fn xml_parse_tag_rec(
     );
 
     if !xml_accept(xc, b'<') {
-        // SAFETY: `pos < pos_end`, so `*pos` is a readable byte of the current
-        // window (prefix or refill buffer) — `xml_advance` refills at
-        // `pos == pos_end` and `xml_refill` always leaves `pos < pos_end`; this
-        // read tests for the terminating NUL itself.
-        if unsafe { *xc.pos() } == b'\0' {
-            // SAFETY: `p_closing` is the caller's live `bool` out-param (fn
-            // raw-param contract).
-            unsafe { *p_closing = true };
+        if xc.cur() == b'\0' {
+            *p_closing = true;
         } else {
             // C: a null `dst` — the "discard the token" sentinel.
             xml_read_until(xc, None, XML_CTYPE_TAG_START | XML_CTYPE_END_OF_FILE)?;
             let mut has_text: bool = false;
             let mut i: usize = 0;
             while i < xc.tok_len() {
-                // SAFETY: `i < tok_len <= tok_cap`, so the offset addresses a
-                // byte the token buffer holds.
-                if (XML_CTYPE[unsafe { *xc.tok().add(i) } as usize] as u32 & XML_CTYPE_WHITESPACE)
-                    == 0
-                {
+                if (XML_CTYPE[xc.token().copy_at(i) as usize] as u32 & XML_CTYPE_WHITESPACE) == 0 {
                     has_text = true;
                     break;
                 }
@@ -863,19 +800,19 @@ unsafe fn xml_parse_tag_rec(
         xml_read_until(xc, None, XML_CTYPE_NAME_END)?;
         ufbxi_check_err!(
             xc.error_view(),
-            // SAFETY: `strcmp` runs only once `opening` is known non-null, and
-            // both it and xc's token buffer are NUL-terminated (the token by the
-            // `'\0'` `xml_read_until` pushes), which is `strcmp`'s contract.
-            !opening.is_null() && unsafe { strcmp(xc.tok(), opening) } == 0,
+            // SAFETY: the slice of the token dies before the next token byte is
+            // pushed.
+            opening.is_some_and(|opening| c_strcmp(
+                unsafe { slice_from_ptr(xc.tok(), xc.tok_len()) },
+                opening
+            ) == 0),
             "opening && !strcmp(xc->tok, opening)"
         );
         xml_skip_while(xc, XML_CTYPE_WHITESPACE);
         if !xml_accept(xc, b'>') {
             return Err(Fail::unrecorded());
         }
-        // SAFETY: `p_closing` is the caller's live `bool` out-param (fn
-        // raw-param contract).
-        unsafe { *p_closing = true };
+        *p_closing = true;
         return Ok(());
     } else if xml_accept(xc, b'!') {
         if xml_accept(xc, b'[') {
@@ -957,25 +894,20 @@ unsafe fn xml_parse_tag_rec(
         }
     }
 
-    // `push_pop` moves exactly the `num_attribs` attribs this loop stacked on
-    // xc's tmp stack into xc's result buf.
     // C publishes the count, then the pointer, then null-checks it; the port
     // checks first and publishes the pair together (a failed load never
     // exposes the tag).
-    let attribs: *mut XmlAttrib = xc.result_view().push_pop(xc.tmp_stack_view(), num_attribs);
-    ufbxi_check_err!(xc.error_view(), !attribs.is_null(), "tag->attribs");
-    // SAFETY: the non-null `push_pop` result is the initialized contiguous run
-    // of exactly `num_attribs` attribs, stable in xc's result buf.
-    unsafe { tag.set_attribs(attribs, num_attribs) };
+    let attribs = xc
+        .result_view()
+        .push_pop_run::<XmlAttrib>(xc.tmp_stack_view(), num_attribs);
+    ufbxi_check_err!(xc.error_view(), attribs.is_some(), "tag->attribs");
+    tag.set_attribs(attribs.unwrap());
 
     if has_children {
         let children_begin: usize = xc.tmp_stack_view().num_items();
         loop {
             let mut closing: bool = false;
-            // SAFETY: `closing` is an unaliased local out-param; `tag`'s `name`
-            // is the NUL-terminated arena string the callee compares the
-            // closing tag against.
-            unsafe { xml_parse_tag(xc, depth + 1, &raw mut closing, tag.name_data())? };
+            xml_parse_tag(xc, depth + 1, &mut closing, Some(tag.name_view().bytes()))?;
             if closing {
                 break;
             }
@@ -984,11 +916,11 @@ unsafe fn xml_parse_tag_rec(
         // `push_pop` moves exactly the `num_children` tags the loop stacked on
         // xc's tmp stack into xc's result buf.
         let num_children: usize = xc.tmp_stack_view().num_items() - children_begin;
-        let children: *mut XmlTag = xc.result_view().push_pop(xc.tmp_stack_view(), num_children);
-        ufbxi_check_err!(xc.error_view(), !children.is_null(), "tag->children");
-        // SAFETY: the non-null `push_pop` result is the initialized contiguous
-        // run of exactly `num_children` tags, stable in xc's result buf.
-        unsafe { tag.set_children(children, num_children) };
+        let children = xc
+            .result_view()
+            .push_pop_run::<XmlTag>(xc.tmp_stack_view(), num_children);
+        ufbxi_check_err!(xc.error_view(), children.is_some(), "tag->children");
+        tag.set_children(children.unwrap());
     }
 
     Ok(())
@@ -1005,10 +937,8 @@ pub(crate) fn xml_parse_root(xc: &XmlContext) -> Result<(), Fail> {
 
     loop {
         let mut closing: bool = false;
-        // SAFETY: `closing` is an unaliased local out-param; a null `name`
-        // is the "root has no expected closing tag" sentinel the callee reads
-        // as such.
-        unsafe { xml_parse_tag(xc, 0, &raw mut closing, core::ptr::null())? };
+        // C: a null `opening`: the root has no expected closing tag.
+        xml_parse_tag(xc, 0, &mut closing, None)?;
         if closing {
             break;
         }
@@ -1017,21 +947,21 @@ pub(crate) fn xml_parse_root(xc: &XmlContext) -> Result<(), Fail> {
     // `push_pop` moves exactly the `num_items` tags this parse stacked on xc's
     // tmp stack into xc's result buf.
     let num_children: usize = xc.tmp_stack_view().num_items();
-    let children: *mut XmlTag = xc.result_view().push_pop(xc.tmp_stack_view(), num_children);
-    ufbxi_check_err!(xc.error_view(), !children.is_null(), "tag->children");
-    // SAFETY: the non-null `push_pop` result is the initialized contiguous run
-    // of exactly `num_children` tags, stable in xc's result buf.
-    unsafe { tag.set_children(children, num_children) };
+    let children = xc
+        .result_view()
+        .push_pop_run::<XmlTag>(xc.tmp_stack_view(), num_children);
+    ufbxi_check_err!(xc.error_view(), children.is_some(), "tag->children");
+    tag.set_children(children.unwrap());
 
-    xc.set_doc(xc.result_view().push(1));
-    ufbxi_check_err!(xc.error_view(), !xc.doc().is_null(), "xc->doc");
+    let doc = xc.result_view().push_one::<XmlDocument>();
+    ufbxi_check_err!(xc.error_view(), doc.is_some(), "xc->doc");
+    let doc = doc.unwrap();
+    xc.set_doc(doc.get());
 
-    // SAFETY: `xc.doc()` was just checked non-null and is our fresh push, whose
-    // fields we fill before any reader sees it.
-    unsafe {
-        (*xc.doc()).root = tag.get();
-        (*xc.doc()).buf = xc.take_result();
-    }
+    doc.write_value(XmlDocument {
+        root: tag.get(),
+        buf: xc.take_result(),
+    });
 
     Ok(())
 }
@@ -1066,33 +996,26 @@ pub(crate) unsafe fn load_xml(opts: *mut XmlLoadOpts, error: *mut Error) -> *mut
     // initializer zeroes the whole (4 KiB) context.
     let xc: XmlContext = crate::native::zeroed::zeroed();
     // SAFETY: `opts` points at a live `XmlLoadOpts` the caller owns for the
-    // duration of the call. Its allocator meets this function's non-null,
-    // write-provenance, and lifetime contract, including remaining live until
-    // `free_xml()` on success. The field reads preserve C publication order.
+    // duration of the call.
+    let opts: &XmlLoadOpts = unsafe { &*opts };
+    // SAFETY: the allocator meets this function's non-null, write-provenance, and
+    // lifetime contract, including remaining live until `free_xml()` on success.
+    // Both buffers are empty here; tmp is freed before return, while result and
+    // the same allocator lifetime are transferred to the returned document.
     unsafe {
-        xc.set_ator((*opts).ator);
-        xc.set_read_fn((*opts).read_fn);
-        xc.set_read_user((*opts).read_user);
+        xc.set_ator(opts.ator);
+        xc.tmp_stack_view().set_ator(opts.ator);
+        xc.result_view().set_ator(opts.ator);
     }
-
-    // SAFETY: `xc.ator()` is the live allocator vouched by this function's
-    // contract. Both buffers are empty here; tmp is freed before return, while
-    // result and the same allocator lifetime are transferred to the returned
-    // document on success.
-    unsafe {
-        xc.tmp_stack_view().set_ator(xc.ator());
-        xc.result_view().set_ator(xc.ator());
-    }
+    xc.set_read_fn(opts.read_fn);
+    xc.set_read_user(opts.read_user);
 
     xc.result_view().set_unordered(true);
 
-    // SAFETY: reading a scalar field of the live `opts`.
-    if unsafe { (*opts).prefix_length } > 0 {
-        // SAFETY: `opts` is live; `prefix`/`prefix_length` describe one caller-
-        // owned run, non-empty per the check above and live for the parse.
-        unsafe {
-            xc.set_window((*opts).prefix, (*opts).prefix.add((*opts).prefix_length));
-        }
+    if opts.prefix_length > 0 {
+        // SAFETY: `prefix`/`prefix_length` describe one caller-owned run,
+        // non-empty per the check above and live for the parse.
+        unsafe { xc.set_window(opts.prefix, opts.prefix.add(opts.prefix_length)) };
     } else {
         xml_refill(&xc);
     }

@@ -35,11 +35,14 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+use crate::native::parse::ArrayElem;
+use crate::native::parse::ValueNum;
+use crate::native::view::view_fields;
 use core::ffi::c_void;
 
 use crate::generated::{Exporter, WarningType};
 use crate::native::allocator::ZERO_SIZE_BUFFER;
-use crate::native::buf::{pop_size, push, push_pop_size, push_size, push_size_zero, Buf, BufView};
+use crate::native::buf::{pop_size, push, push_pop_size, push_size, push_size_zero, BufView};
 use crate::native::error::{
     memchr, memcmp, ufbxi_check, ufbxi_check_msg, ufbxi_check_return, ufbxi_check_return_msg,
     ufbxi_fail, ufbxi_fail_msg, Fail, EMPTY_CHAR,
@@ -55,14 +58,12 @@ use crate::native::parse::{
     ARRAY_FLAG_TMP_BUF, MAX_NODE_DEPTH, MAX_NON_ARRAY_VALUES,
 };
 use crate::native::platform::{
-    add_ptr, f64_to_i32, f64_to_i64, max_sz, min32, to_size, ufbx_assert, ufbxi_dev_assert,
+    f64_to_i32, f64_to_i64, max_sz, min32, to_size, ufbx_assert, ufbxi_dev_assert,
     MIN_THREADED_ASCII_VALUES,
 };
-use crate::native::string_pool::{
-    push_sanitized_string, push_string, push_string_place_str, SanitizedStringView,
-};
+use crate::native::string_pool::{push_sanitized_string, push_string, push_string_place_str};
 use crate::native::thread::{thread_pool_create_task, thread_pool_run_task, Task};
-use crate::native::view::{view_read, view_write, Const, Mut, Run, View};
+use crate::native::view::{Mut, Run, View};
 use crate::native::warnings::ufbxi_warnf;
 use crate::prelude::{slice_from_ptr, Real, String};
 
@@ -199,20 +200,16 @@ pub(crate) fn ascii_yield(uc: &Context) -> u8 {
         ret = unsafe { *ua.src() };
     }
 
-    if to_size(ua.src_end() as isize - ua.src() as isize) < uc.progress_interval() {
-        // SAFETY: `src_end` is the window's own end.
-        unsafe { ua.set_src_yield(ua.src_end()) };
-    } else {
-        // SAFETY: this branch has `src_end - src >= progress_interval`, so the
-        // yield cursor lands at or before `src_end`, inside the source window.
-        unsafe { ua.set_src_yield(ua.src().add(uc.progress_interval())) };
+    // SAFETY: `src..src_end` is the published window, and the comparison keeps
+    // `src + progress_interval` inside it; the parser cursor follows `src`.
+    unsafe {
+        if to_size(ua.src_end() as isize - ua.src() as isize) < uc.progress_interval() {
+            ua.set_src_yield(ua.src_end());
+        } else {
+            ua.set_src_yield(ua.src().add(uc.progress_interval()));
+        }
+        uc.set_data(ua.src());
     }
-
-    // TODO: Unify these properly
-    // SAFETY: mirrors the scan cursor into the parser cursor, sizes left
-    // stale; nothing reads through the parser window in ASCII mode (see
-    // `ascii_refill`), the mirror feeds the progress offset only.
-    unsafe { uc.set_data(ua.src()) };
     ufbxi_check_return!(
         uc,
         report_progress(uc).is_ok(),
@@ -381,6 +378,45 @@ pub(crate) fn ascii_skip_whitespace(uc: &Context) -> u8 {
     c
 }
 
+/// C: `ufbxi_grow_array(&uc->ator_tmp, &token->str_data, &token->str_cap, len)`
+#[inline(always)]
+fn ascii_grow_token(uc: &Context, token: &AsciiTokenView, len: usize) -> bool {
+    // SAFETY: `str_data`/`str_cap` are the paired buffer/capacity slots of the
+    // token, only ever grown here through `uc`'s own temp allocator.
+    unsafe {
+        crate::native::allocator::grow_array::<u8>(
+            uc.ator_tmp_view(),
+            token.str_data_mut_ptr(),
+            token.str_cap_mut_ptr(),
+            len,
+        )
+    }
+}
+
+impl AsciiView {
+    /// Number of bytes in `src..src_yield`.
+    #[inline(always)]
+    fn buffered(&self) -> usize {
+        to_size(self.src_yield() as isize - self.src() as isize)
+    }
+    /// C: `memchr(ua->src, c, ua->src_yield - ua->src)`, as an offset from `src`.
+    #[inline(always)]
+    fn find_buffered(&self, c: u8) -> Option<usize> {
+        // SAFETY: `src..src_yield` is one readable run (`set_src`), which
+        // nothing refills during this call.
+        let bytes = unsafe { slice_from_ptr(self.src(), self.buffered()) };
+        let match_: *const u8 = memchr(bytes, c);
+        (!match_.is_null()).then(|| to_size(match_ as isize - self.src() as isize))
+    }
+    /// C: `ua->src += n;` within the buffered bytes.
+    #[inline(always)]
+    fn advance(&self, n: usize) {
+        assert!(n <= self.buffered());
+        // SAFETY: the checked advance keeps `src` in the published window.
+        unsafe { self.set_src(self.src().add(n)) }
+    }
+}
+
 // ufbx.c:9609-9620 `ufbxi_ascii_push_token_char`
 #[inline(always)]
 pub(crate) fn ascii_push_token_char(
@@ -393,19 +429,7 @@ pub(crate) fn ascii_push_token_char(
         let len: usize = max_sz(token.str_len() + 1, 256);
         ufbxi_check!(
             uc,
-            // SAFETY: `grow_array` is an `unsafe fn` over a paired pointer/cap
-            // slot pair; the two projections address `token`'s own
-            // `str_data`/`str_cap` fields through its view (write-capable by
-            // its mint), and the allocator is `uc`'s own temp allocator (uc
-            // construction invariant).
-            unsafe {
-                crate::native::allocator::grow_array::<u8>(
-                    uc.ator_tmp_view(),
-                    token.str_data_mut_ptr(),
-                    token.str_cap_mut_ptr(),
-                    len
-                )
-            },
+            ascii_grow_token(uc, token, len),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&token->str_data)), (&token->str_data), (&token->str_cap), (len))"
         );
     }
@@ -423,35 +447,19 @@ pub(crate) fn ascii_push_token_char(
 }
 
 // ufbx.c:9622-9634 `ufbxi_ascii_push_token_string`
-///
-/// # Safety
-/// `data` must address a readable run of `length` bytes — an untypeable run
-/// contract the caller vouches for.
 #[inline(always)]
-pub(crate) unsafe fn ascii_push_token_string(
+pub(crate) fn ascii_push_token_string(
     uc: &Context,
     token: &AsciiTokenView,
-    data: *const u8,
-    length: usize,
+    data: &[u8],
 ) -> Result<(), Fail> {
+    let length = data.len();
     // Grow the string data buffer if necessary
     if token.str_len() + length >= token.str_cap() {
         let len: usize = max_sz(token.str_len() + length, 256);
         ufbxi_check!(
             uc,
-            // SAFETY: `grow_array` is an `unsafe fn` over a paired pointer/cap
-            // slot pair; the two projections address `token`'s own
-            // `str_data`/`str_cap` fields through its view (write-capable by
-            // its mint), and the allocator is `uc`'s own temp allocator (uc
-            // construction invariant).
-            unsafe {
-                crate::native::allocator::grow_array::<u8>(
-                    uc.ator_tmp_view(),
-                    token.str_data_mut_ptr(),
-                    token.str_cap_mut_ptr(),
-                    len
-                )
-            },
+            ascii_grow_token(uc, token, len),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&token->str_data)), (&token->str_data), (&token->str_cap), (len))"
         );
     }
@@ -459,10 +467,13 @@ pub(crate) unsafe fn ascii_push_token_string(
     // SAFETY: the guard/grow above guarantees `str_len + length <= str_cap`
     // (the grow requests exactly that many bytes, so the capacity can land on
     // it), so the `length`-byte copy lands inside `token`'s string buffer
-    // starting at `str_data + str_len`; `data` is the caller's readable source
-    // run of `length` bytes (this fn's own contract).
+    // starting at `str_data + str_len`.
     unsafe {
-        core::ptr::copy_nonoverlapping(data, token.str_data().add(token.str_len()), length);
+        core::ptr::copy_nonoverlapping(
+            data.as_ptr(),
+            token.str_data().add(token.str_len()),
+            length,
+        );
     }
     // The advance stays within capacity by the same argument.
     token.set_str_len(token.str_len() + length);
@@ -476,20 +487,12 @@ pub(crate) fn ascii_skip_until(uc: &Context, dst: u8) -> Result<(), Fail> {
     let ua: &AsciiView = uc.ascii_view();
 
     loop {
-        let buffered: usize = to_size(ua.src_yield() as isize - ua.src() as isize);
-        // SAFETY: `buffered` is exactly the `src..src_yield` run, which is
-        // readable (source window invariant `src <= src_yield <= src_end`);
-        // `memchr` returns a pointer inside it, and the `else` advance by
-        // `buffered` lands on `src_yield`.
-        unsafe {
-            let buffered_bytes = crate::prelude::slice_from_ptr(ua.src(), buffered);
-            let match_: *const u8 = memchr(buffered_bytes, dst);
-            if !match_.is_null() {
-                ua.set_src(match_);
-                break;
-            } else {
-                ua.set_src(ua.src().add(buffered));
-            }
+        let buffered: usize = ua.buffered();
+        if let Some(match_) = ua.find_buffered(dst) {
+            ua.advance(match_);
+            break;
+        } else {
+            ua.advance(buffered);
         }
         if buffered == 0 {
             let c: u8 = ascii_yield(uc);
@@ -520,61 +523,35 @@ pub(crate) fn ascii_store_array(uc: &Context, tmp_buf: &BufView) -> Result<(), F
     loop {
         // `src`/`src_yield` bracket the readable source window
         // (`src <= src_yield`).
-        let buffered: usize = to_size(ua.src_yield() as isize - ua.src() as isize);
+        let buffered: usize = ua.buffered();
         if buffered == 0 {
             let c: u8 = ascii_yield(uc);
             ufbxi_check!(uc, c != b'\0', "c != '\\0'");
             continue;
         }
 
-        // The `src` cursor points inside the source window.
         let begin: *const u8 = ua.src();
-        let end: *const u8;
-        // SAFETY: `begin` is the live `src` cursor and `buffered` is the readable
-        // `src..src_yield` run.
-        let buffered_bytes = unsafe { crate::prelude::slice_from_ptr(begin, buffered) };
-        let match_: *const u8 = memchr(buffered_bytes, b'}');
-        if !match_.is_null() {
-            end = match_;
-        } else {
-            // SAFETY: `buffered` is the length of the readable `begin` run, so
-            // `begin + buffered` is its one-past-the-end (== `src_yield`).
-            end = unsafe { begin.add(buffered) };
-        }
-        // SAFETY: `end` lands in `[begin, src_yield]`, still within the
-        // source window.
-        unsafe { ua.set_src(end) };
+        let match_: Option<usize> = ua.find_buffered(b'}');
+        let mut length: usize = match_.unwrap_or(buffered);
+        ua.advance(length);
 
-        let mut length: usize = to_size(end as isize - begin as isize);
-        let span: *mut AsciiSpan = uc.tmp_ascii_spans_view().push::<AsciiSpan>(1);
-        ufbxi_check!(uc, !span.is_null(), "span");
-        // Store the trailing '}' for parsing
-        if !match_.is_null() {
+        let span = uc.tmp_ascii_spans_view().push_one::<AsciiSpan>();
+        ufbxi_check!(uc, span.is_some(), "span");
+        let span = span.unwrap();
+        if match_.is_some() {
             length += 1;
         }
-        // SAFETY: `span` is the freshly pushed `AsciiSpan` slot checked non-null
-        // above; writes its own `length` field.
-        unsafe {
-            (*span).length = length;
+        // C assigns `span->length` first and `span->source` in the branches.
+        let mut source: *const u8 = begin;
+        if !(ua.src_is_retained() || uc.read_fn().is_none()) {
+            // SAFETY: `begin..begin+length` is inside the buffered window; the
+            // match counted by the extra byte is one of its bytes.
+            source = unsafe { tmp_buf.push_copy_raw::<u8>(length, begin) };
+            ufbxi_check!(uc, !source.is_null(), "span->source");
         }
-        if ua.src_is_retained() || uc.read_fn().is_none() {
-            // SAFETY: `span` is the live pushed slot; `begin` points into the
-            // retained/inline source window, kept alive for the span's lifetime.
-            unsafe {
-                (*span).source = begin;
-            }
-        } else {
-            // SAFETY: `span` is the live pushed slot; `begin` is readable for
-            // `length` bytes (the `src` run just scanned) and `tmp_buf` is a live
-            // buf, so `push_copy` copies that run into a fresh slot.
-            unsafe {
-                (*span).source = tmp_buf.push_copy_raw::<u8>(length, begin);
-            }
-            // SAFETY: `span` is the live pushed slot; reads back its `source`.
-            ufbxi_check!(uc, !unsafe { (*span).source }.is_null(), "span->source");
-        }
+        span.write_value(AsciiSpan { source, length });
 
-        if !match_.is_null() {
+        if match_.is_some() {
             break;
         }
     }
@@ -725,56 +702,27 @@ pub(crate) fn ascii_next_token(uc: &Context, token: &AsciiTokenView) -> Result<(
         token.set_type_(ASCII_STRING);
         c = ascii_next(uc);
         while c != b'"' {
-            // Optimized string parsing for non-special characters
-            // SAFETY: when the peek/next that produced `c` left a readable byte,
-            // `src < src_yield <= src_end` holds, so `src + 1` is at most the
-            // source window's one-past-the-end; on the exhausted-source path the
-            // cursors are equal and the comparison rejects the fast run before
-            // any byte is read.
-            if unsafe { ua.src().add(1) } < ua.src_yield() {
-                // The `src`/`src_yield` cursors delimit the readable window.
-                let begin: *const u8 = ua.src();
-                let mut end: *const u8 = ua.src_yield();
-                // SAFETY: `[begin, end)` is a sub-run of the readable source
-                // window.
-                let bytes = unsafe {
-                    crate::prelude::slice_from_ptr(begin, to_size(end as isize - begin as isize))
-                };
+            if ua.buffered() > 1 {
+                let mut end: usize = ua.buffered();
+                // SAFETY: `src..src_yield` is one readable run (`set_src`), which
+                // nothing refills while `bytes` is used.
+                let bytes = unsafe { slice_from_ptr(ua.src(), end) };
                 let quot: *const u8 = memchr(bytes, b'"');
                 if !quot.is_null() {
-                    end = quot;
+                    end = to_size(quot as isize - bytes.as_ptr() as isize);
                 }
-                // `end` only shrank toward `begin`, so the prefix remains a
-                // readable sub-run.
-                let esc_len = to_size(end as isize - begin as isize);
-                let esc: *const u8 = memchr(&bytes[..esc_len], b'&');
+                let esc: *const u8 = memchr(&bytes[..end], b'&');
                 if !esc.is_null() {
-                    end = esc;
+                    end = to_size(esc as isize - bytes.as_ptr() as isize);
                 }
 
-                if begin < end {
-                    // SAFETY: `[begin, end)` is a readable run of the source
-                    // window, so `begin` addresses that many readable bytes.
-                    unsafe {
-                        ascii_push_token_string(
-                            uc,
-                            token,
-                            begin,
-                            to_size(end as isize - begin as isize),
-                        )
-                    }?;
-                    // SAFETY: `end` lands inside the readable window, a valid
-                    // `src` cursor.
-                    unsafe { ua.set_src(end) };
+                if 0 < end {
+                    ascii_push_token_string(uc, token, &bytes[..end])?;
+                    ua.advance(end);
                     c = ascii_peek(uc);
                     continue;
                 }
             }
-
-            // Escape XML-like elements, funny enough there is no way to escape '&' itself, there is no `&amp`.
-            // '&quot;' -> '"'
-            // '&cr;' -> '\r'
-            // '&lf;' -> '\n'
             if c == b'&' {
                 // C: `const char *entity` — the NUL-terminated literal carried
                 // as its own `(pointer, count)` run, so every byte below is a
@@ -912,7 +860,7 @@ pub(crate) fn ascii_read_int_array(
     // initialized bytes. The window stays live, unmoved and unwritten for the
     // scan: the loop only pushes values onto `uc`'s temp stack and never
     // refills or retokenizes the source.
-    let window = unsafe { Run::<u8, Const>::from_const_raw_parts(base, window_len) };
+    let window: &[u8] = unsafe { slice_from_ptr(base, window_len) };
     let mut src: usize = 0;
     let mut src_scan: usize = 0;
 
@@ -922,37 +870,31 @@ pub(crate) fn ascii_read_int_array(
         // The `src_scan != window_len` guard short-circuits before the read, so
         // the index stays inside the window run; the advance then lands at or
         // before its end.
-        while src_scan != window_len && is_space(window.copy_at(src_scan)) {
+        while src_scan != window_len && is_space(window[src_scan]) {
             src_scan += 1;
         }
         // As above — `src_scan != window_len` guards the read.
-        if src_scan == window_len || window.copy_at(src_scan) != b',' {
+        if src_scan == window_len || window[src_scan] != b',' {
             break;
         }
         // Reached only when `src_scan != window_len`, so `+1` lands at or before
         // the end of the source window.
         src_scan += 1;
         // As the first scan — guarded read, advance stays within window.
-        while src_scan != window_len && is_space(window.copy_at(src_scan)) {
+        while src_scan != window_len && is_space(window[src_scan]) {
             src_scan += 1;
         }
 
         // Found comma, commit to the position and push the previous value to the array
         src = src_scan;
         if type_ == b'i' {
-            let v: *mut i32 = uc.tmp_stack_view().push_fast::<i32>(1);
-            ufbxi_check!(uc, !v.is_null(), "v");
-            // SAFETY: `v` is the freshly pushed, non-null `i32` slot.
-            unsafe {
-                *v = val as i32;
-            }
+            let v = uc.tmp_stack_view().push_fast_one::<i32>();
+            ufbxi_check!(uc, v.is_some(), "v");
+            v.unwrap().write_value(val as i32);
         } else if type_ == b'l' {
-            let v: *mut i64 = uc.tmp_stack_view().push_fast::<i64>(1);
-            ufbxi_check!(uc, !v.is_null(), "v");
-            // SAFETY: `v` is the freshly pushed, non-null `i64` slot.
-            unsafe {
-                *v = val;
-            }
+            let v = uc.tmp_stack_view().push_fast_one::<i64>();
+            ufbxi_check!(uc, v.is_some(), "v");
+            v.unwrap().write_value(val);
         }
 
         // Try to parse the next value, we don't commit this until we find a comma after it above.
@@ -961,9 +903,7 @@ pub(crate) fn ascii_read_int_array(
             break;
         }
 
-        // SAFETY: `src_scan + left == window_len`, so `base + src_scan` is inside
-        // the window and `left >= 32` bytes are readable there.
-        let input = unsafe { core::slice::from_raw_parts(base.add(src_scan), left) };
+        let input = &window[src_scan..];
         let mut num_end: *const u8 = core::ptr::null();
         val = parse_int64(input, &mut num_end);
         if num_end.is_null() {
@@ -978,9 +918,7 @@ pub(crate) fn ascii_read_int_array(
     // C: `if (src != ua->src)` — `src` starts at `ua->src` and only ever moves
     // forward within the window, so a nonzero offset is exactly that test.
     if src != 0 {
-        // SAFETY: `src` is an offset inside the source window, so `base + src`
-        // is a valid cursor to store back.
-        unsafe { ua.set_src(base.add(src)) };
+        ua.advance(src);
         // `uc`'s own `ascii.token` is retokenized in place.
         ascii_next_token(uc, uc.ascii_view().token_view())?;
     }
@@ -1001,33 +939,58 @@ pub(crate) struct AsciiArrayTask {
     pub offset: usize,
 }
 
+view_fields! {
+    AsciiArrayTask {
+        arr_data set_arr_data: *mut c_void,
+        arr_type set_arr_type: u8,
+        arr_size set_arr_size: usize,
+        spans set_spans: *const AsciiSpan,
+        num_spans set_num_spans: usize,
+        offset set_offset: usize,
+    }
+}
+
+impl AsciiArrayTask {
+    /// # Safety
+    /// `arr_data` must address `arr_size` writable elements of `arr_type` (as
+    /// [`ArrayElem`] lays them out), and every span must describe a readable
+    /// byte run, for as long as the task or a copy of it is used.
+    unsafe fn new(
+        arr_data: *mut c_void,
+        arr_type: u8,
+        arr_size: usize,
+        spans: Run<'_, AsciiSpan>,
+    ) -> Self {
+        AsciiArrayTask {
+            arr_data,
+            arr_type,
+            arr_size,
+            num_spans: spans.len(),
+            spans: spans.as_ptr(),
+            offset: 0,
+        }
+    }
+}
+
 impl View<AsciiArrayTask> {
-    pub(crate) fn arr_data(&self) -> *mut c_void {
-        view_read!(self, arr_data)
+    /// C: `(T*)t->arr_data`, as the run of its `arr_size` slots.
+    #[inline(always)]
+    fn dst_run<T: ArrayElem>(&self) -> Run<'_, T> {
+        const { assert!(T::N == 1) };
+        assert!(T::accepts(self.arr_type()));
+        // SAFETY: the task was built over `arr_size` elements of `arr_type`
+        // (`AsciiArrayTask::new`).
+        unsafe { Run::from_raw_parts(self.arr_data() as *mut T, self.arr_size()) }
     }
-
-    pub(crate) fn arr_type(&self) -> u8 {
-        view_read!(self, arr_type)
-    }
-
-    pub(crate) fn arr_size(&self) -> usize {
-        view_read!(self, arr_size)
-    }
-
-    pub(crate) fn spans(&self) -> *const AsciiSpan {
-        view_read!(self, spans)
-    }
-
-    pub(crate) fn num_spans(&self) -> usize {
-        view_read!(self, num_spans)
-    }
-
-    pub(crate) fn offset(&self) -> usize {
-        view_read!(self, offset)
-    }
-
-    pub(crate) fn set_offset(&self, value: usize) {
-        view_write!(self, offset, value);
+    /// The task's spans, each as the byte run it describes.
+    #[inline(always)]
+    fn span_bytes(&self, ix: usize) -> &[u8] {
+        assert!(ix < self.num_spans());
+        // SAFETY: `spans` holds `num_spans` readable runs (`AsciiArrayTask::new`).
+        unsafe {
+            let span: AsciiSpan = *self.spans().add(ix);
+            slice_from_ptr(span.source, span.length)
+        }
     }
 }
 
@@ -1036,37 +999,27 @@ impl View<AsciiArrayTask> {
 /// Parses comma-separated floats out of `src` into the task's destination
 /// array, returning the offset within `src` of the byte after the last
 /// committed comma, or `None` for C's `NULL` (destination array full).
-///
-/// # Safety
-/// `t`'s `arr_data` / `arr_size` / `arr_type` fields must describe a live
-/// destination run: `arr_data` is the base of an array of at least `arr_size`
-/// elements of the type `arr_type` names (`'f'` -> `f32`, `'d'` -> `f64`), of
-/// which the first `offset` are already written. That `(pointer, count)` run is
-/// a caller vouch the view type cannot carry.
 #[inline(never)]
-pub(crate) unsafe fn ascii_array_task_parse_floats(
+pub(crate) fn ascii_array_task_parse_floats(
     t: &View<AsciiArrayTask, Mut>,
     src: &[u8],
     parse_flags: u32,
 ) -> Option<usize> {
     let mut src_ix: usize = 0;
     let mut offset: usize = t.offset();
-    // When the task type is `'f'`/`'d'`, `arr_data` is the base of the matching
-    // destination array and `offset` is the count already written, so `add_ptr`
-    // addresses its next slot.
-    let (mut dst_float, mut dst_double): (*mut f32, *mut f64) = (
+    let (dst_float, dst_double): (Run<f32>, Run<f64>) = (
         if t.arr_type() == b'f' {
-            add_ptr(t.arr_data() as *mut f32, offset)
+            t.dst_run()
         } else {
-            core::ptr::null_mut()
+            Run::empty()
         },
         if t.arr_type() == b'd' {
-            add_ptr(t.arr_data() as *mut f64, offset)
+            t.dst_run()
         } else {
-            core::ptr::null_mut()
+            Run::empty()
         },
     );
-    ufbx_assert!(!dst_float.is_null() || !dst_double.is_null());
+    ufbx_assert!(dst_float.len() != 0 || dst_double.len() != 0);
     let mut src_begin: usize = src_ix;
 
     while src_ix != src.len() {
@@ -1100,21 +1053,10 @@ pub(crate) unsafe fn ascii_array_task_parse_floats(
         if offset >= t.arr_size() {
             return None;
         }
-        if !dst_double.is_null() {
-            // SAFETY: `offset < arr_size` (checked above), so `dst_double` (base +
-            // offset) is a live slot of the `f64` destination array; advance stays
-            // within it.
-            unsafe {
-                *dst_double = val;
-                dst_double = dst_double.add(1);
-            }
+        if dst_double.len() != 0 {
+            dst_double.write_at(offset, val);
         } else {
-            // SAFETY: `offset < arr_size`, so `dst_float` is a live slot of the
-            // `f32` destination array; advance stays within it.
-            unsafe {
-                *dst_float = val as f32;
-                dst_float = dst_float.add(1);
-            }
+            dst_float.write_at(offset, val as f32);
         }
         offset += 1;
     }
@@ -1128,36 +1070,26 @@ pub(crate) unsafe fn ascii_array_task_parse_floats(
 /// Parses comma-separated integers out of `src` into the task's destination
 /// array, returning the offset within `src` of the byte after the last
 /// committed comma, or `None` for C's `NULL` (destination array full).
-///
-/// # Safety
-/// `t`'s `arr_data` / `arr_size` / `arr_type` fields must describe a live
-/// destination run: `arr_data` is the base of an array of at least `arr_size`
-/// elements of the type `arr_type` names (`'i'` -> `i32`, `'l'` -> `i64`), of
-/// which the first `offset` are already written. That `(pointer, count)` run is
-/// a caller vouch the view type cannot carry.
 #[inline(never)]
-pub(crate) unsafe fn ascii_array_task_parse_ints(
+pub(crate) fn ascii_array_task_parse_ints(
     t: &View<AsciiArrayTask, Mut>,
     src: &[u8],
 ) -> Option<usize> {
     let mut src_ix: usize = 0;
     let mut offset: usize = t.offset();
-    // When the task type is `'i'`/`'l'`, `arr_data` is the base of the matching
-    // destination array and `offset` is the count already written, so `add_ptr`
-    // addresses its next slot.
-    let (mut dst32, mut dst64): (*mut i32, *mut i64) = (
+    let (dst32, dst64): (Run<i32>, Run<i64>) = (
         if t.arr_type() == b'i' {
-            add_ptr(t.arr_data() as *mut i32, offset)
+            t.dst_run()
         } else {
-            core::ptr::null_mut()
+            Run::empty()
         },
         if t.arr_type() == b'l' {
-            add_ptr(t.arr_data() as *mut i64, offset)
+            t.dst_run()
         } else {
-            core::ptr::null_mut()
+            Run::empty()
         },
     );
-    ufbx_assert!(!dst32.is_null() || !dst64.is_null());
+    ufbx_assert!(dst32.len() != 0 || dst64.len() != 0);
     let mut src_begin: usize = src_ix;
 
     while src_ix != src.len() {
@@ -1190,21 +1122,10 @@ pub(crate) unsafe fn ascii_array_task_parse_ints(
         if offset >= t.arr_size() {
             return None;
         }
-        if !dst32.is_null() {
-            // SAFETY: `offset < arr_size` (checked above), so `dst32` (base +
-            // offset) is a live slot of the `i32` destination array; advance stays
-            // within it.
-            unsafe {
-                *dst32 = val as i32;
-                dst32 = dst32.add(1);
-            }
+        if dst32.len() != 0 {
+            dst32.write_at(offset, val as i32);
         } else {
-            // SAFETY: `offset < arr_size`, so `dst64` is a live slot of the `i64`
-            // destination array; advance stays within it.
-            unsafe {
-                *dst64 = val;
-                dst64 = dst64.add(1);
-            }
+            dst64.write_at(offset, val);
         }
         offset += 1;
     }
@@ -1218,25 +1139,13 @@ pub(crate) unsafe fn ascii_array_task_parse_ints(
 /// Dispatches to the float or int worker by the task's `arr_type`, returning
 /// the offset within `src` of the byte after the last committed comma, or
 /// `None` for C's `NULL`.
-///
-/// # Safety
-/// `t`'s `arr_data` / `arr_size` / `arr_type` fields must describe a live
-/// destination run, exactly as the workers this dispatches to document: that
-/// `(pointer, count)` run is a caller vouch the view type cannot carry.
 #[inline(never)]
-pub(crate) unsafe fn ascii_array_task_parse(
-    t: &View<AsciiArrayTask, Mut>,
-    src: &[u8],
-) -> Option<usize> {
+pub(crate) fn ascii_array_task_parse(t: &View<AsciiArrayTask, Mut>, src: &[u8]) -> Option<usize> {
     if t.arr_type() == b'f' || t.arr_type() == b'd' {
         let flags: u32 = parse_double_init_flags();
-        // SAFETY: `t` carries the destination-run vouch the float worker
-        // documents, forwarded from this function's own contract.
-        unsafe { ascii_array_task_parse_floats(t, src, flags) }
+        ascii_array_task_parse_floats(t, src, flags)
     } else {
-        // SAFETY: `t` carries the destination-run vouch the int worker
-        // documents, forwarded from this function's own contract.
-        unsafe { ascii_array_task_parse_ints(t, src) }
+        ascii_array_task_parse_ints(t, src)
     }
 }
 
@@ -1255,17 +1164,10 @@ pub(crate) enum AsciiScanState {
 /// Scans the task's spans, parsing their comma-separated values into the task's
 /// destination array; returns C's `false` on a parse error or a destination the
 /// spans do not fill exactly.
-///
-/// # Safety
-/// `t`'s `spans` / `num_spans` fields must describe a live span array, each of
-/// whose `source` / `length` pairs is a readable byte run, and its `arr_data` /
-/// `arr_size` / `arr_type` fields must describe a live destination run exactly
-/// as the parse helper this forwards to documents. Both are `(pointer, count)`
-/// runs the view type cannot carry.
 #[inline(never)]
 // C shape kept: the trailing early return reads as upstream writes it.
 #[allow(clippy::needless_bool)]
-pub(crate) unsafe fn ascii_array_task_imp(t: &View<AsciiArrayTask, Mut>) -> bool {
+pub(crate) fn ascii_array_task_imp(t: &View<AsciiArrayTask, Mut>) -> bool {
     // Temporary buffer for parsing between spans
     // C: uninitialized; only `buffer[0..buffer_len]` is ever read back (and the
     // parse helpers stop at the trailing ',' the state machine writes), so the
@@ -1275,22 +1177,11 @@ pub(crate) unsafe fn ascii_array_task_imp(t: &View<AsciiArrayTask, Mut>) -> bool
     let mut buffer_value: bool = false;
 
     let mut state: AsciiScanState = AsciiScanState::Whitespace;
-    // C: `ufbxi_for(const ufbxi_ascii_span, span, t->spans, t->num_spans)`
-    // SAFETY: `t`'s `spans`/`num_spans` are the task's span array (this fn's own
-    // contract): `num_spans` contiguous, initialized `AsciiSpan` values that stay
-    // alive, unmoved and unwritten for this call — nothing here pushes to the
-    // span buffer. That single vouch carries the whole `ufbxi_for` walk below.
-    let spans = unsafe { Run::<AsciiSpan, Const>::from_const_raw_parts(t.spans(), t.num_spans()) };
     let mut span_ix: usize = 0;
-    while span_ix != spans.len() {
+    while span_ix != t.num_spans() {
         // `span_ix < num_spans` (loop guard), so this reads a live span.
-        let span: AsciiSpan = spans.copy_at(span_ix);
+        let src_run: &[u8] = t.span_bytes(span_ix);
         span_ix += 1;
-        // The scan below walks this span's bytes by offset: `src` is C's `src`
-        // cursor as an index into the run and `end` its `source + length`.
-        // SAFETY: `source`/`length` describe the span's readable byte run (the
-        // task's span contract), alive and unwritten for this call.
-        let src_run: &[u8] = unsafe { slice_from_ptr(span.source, span.length) };
         let end: usize = src_run.len();
         let mut src: usize = 0;
 
@@ -1350,13 +1241,8 @@ pub(crate) unsafe fn ascii_array_task_imp(t: &View<AsciiArrayTask, Mut>) -> bool
             if state == AsciiScanState::Comma {
                 // Parse a value from the buffer
                 if buffer_value {
-                    // SAFETY: `t` carries the destination-run vouch the parse
-                    // helper documents, forwarded from this function's own
-                    // contract; `buffer[..buffer_len]` is the local `buffer`'s
-                    // written prefix (`buffer_len <= 127`), a readable parse
-                    // run.
                     let buffer_end: Option<usize> =
-                        unsafe { ascii_array_task_parse(t, &buffer[..buffer_len]) };
+                        ascii_array_task_parse(t, &buffer[..buffer_len]);
                     if buffer_end.is_none() || buffer_end == Some(0) {
                         return false;
                     }
@@ -1377,11 +1263,8 @@ pub(crate) unsafe fn ascii_array_task_imp(t: &View<AsciiArrayTask, Mut>) -> bool
                         parse_end -= 1;
                     }
                     if src < parse_end {
-                        // SAFETY: `t` carries the destination-run vouch the
-                        // parse helper documents, forwarded from this
-                        // function's own contract.
                         let src_begin: Option<usize> =
-                            unsafe { ascii_array_task_parse(t, &src_run[src..parse_end]) };
+                            ascii_array_task_parse(t, &src_run[src..parse_end]);
                         match src_begin {
                             // `src_begin` is an offset at or before
                             // `parse_end - src`, so it lands inside the run.
@@ -1411,16 +1294,12 @@ pub(crate) unsafe fn ascii_array_task_imp(t: &View<AsciiArrayTask, Mut>) -> bool
 pub(crate) unsafe extern "C" fn ascii_array_task_fn(task: *mut Task) -> bool {
     // SAFETY: `task` points to a valid, live `Task` (thread-pool contract); its
     // `data` field is the `AsciiArrayTask` this entry point was created with.
-    let t: *mut AsciiArrayTask = unsafe { (*task).data } as *mut AsciiArrayTask;
-    // SAFETY: `t` is the task's own live, write-capable `AsciiArrayTask`
-    // payload, so it mints the task view, and its span/destination fields carry
-    // the runs `ascii_array_task_imp` documents.
-    if !unsafe { ascii_array_task_imp(View::<AsciiArrayTask, Mut>::from_ptr(t)) } {
-        // SAFETY: `task` points to a valid, live `Task`; writes its `error` field
-        // to a static string literal.
-        unsafe {
-            (*task).error = b"Threaded ASCII parse error\0".as_ptr();
-        }
+    let (task, t) = unsafe {
+        let task = View::<Task>::from_ptr(task);
+        (task, View::<AsciiArrayTask>::from_ptr(task.data().cast()))
+    };
+    if !ascii_array_task_imp(t) {
+        task.set_error(b"Threaded ASCII parse error\0".as_ptr());
         return false;
     }
     true
@@ -1464,7 +1343,7 @@ pub(crate) fn ascii_read_float_array(
     // initialized bytes. The window stays live, unmoved and unwritten for the
     // scan: the loop only pushes values onto `uc`'s temp stack and never
     // refills or retokenizes the source.
-    let window = unsafe { Run::<u8, Const>::from_const_raw_parts(base, window_len) };
+    let window: &[u8] = unsafe { slice_from_ptr(base, window_len) };
 
     let parse_flags: u32 = uc.double_parse_flags();
 
@@ -1477,47 +1356,36 @@ pub(crate) fn ascii_read_float_array(
         // The `src_scan != window_len` guard short-circuits before the read, so
         // the index stays inside the window run; the advance then lands at or
         // before its end.
-        while src_scan != window_len && is_space(window.copy_at(src_scan)) {
+        while src_scan != window_len && is_space(window[src_scan]) {
             src_scan += 1;
         }
         // As above — `src_scan != window_len` guards the read.
-        if src_scan == window_len || window.copy_at(src_scan) != b',' {
+        if src_scan == window_len || window[src_scan] != b',' {
             break;
         }
         // Reached only when `src_scan != window_len`, so `+1` lands at or before
         // the end of the source window.
         src_scan += 1;
         // As the first scan — guarded read, advance stays within window.
-        while src_scan != window_len && is_space(window.copy_at(src_scan)) {
+        while src_scan != window_len && is_space(window[src_scan]) {
             src_scan += 1;
         }
 
         // Found comma, commit to the position and push the previous value to the array
         src = src_scan;
         if type_ == b'd' {
-            let v: *mut f64 = uc.tmp_stack_view().push_fast::<f64>(1);
-            ufbxi_check!(uc, !v.is_null(), "v");
-            // SAFETY: `v` is the freshly pushed, non-null `f64` slot.
-            unsafe {
-                *v = val;
-            }
+            let v = uc.tmp_stack_view().push_fast_one::<f64>();
+            ufbxi_check!(uc, v.is_some(), "v");
+            v.unwrap().write_value(val);
         } else if type_ == b'f' {
-            let v: *mut f32 = uc.tmp_stack_view().push_fast::<f32>(1);
-            ufbxi_check!(uc, !v.is_null(), "v");
-            // SAFETY: `v` is the freshly pushed, non-null `f32` slot.
-            unsafe {
-                *v = val as f32;
-            }
+            let v = uc.tmp_stack_view().push_fast_one::<f32>();
+            ufbxi_check!(uc, v.is_some(), "v");
+            v.unwrap().write_value(val as f32);
         }
 
         // Try to parse the next value, we don't commit this until we find a comma after it above.
         let mut num_end: *const u8 = core::ptr::null();
-        let left: usize = window_len - src_scan;
-        // SAFETY: `src_scan + left == window_len`, so `base + src_scan` is a
-        // cursor at or inside the window and `left` is its readable tail length.
-        // `from_raw_parts` preserves that cursor as the base of the zero-length
-        // one-past span, which the C-style end pointer below must retain.
-        let input = unsafe { core::slice::from_raw_parts(base.add(src_scan), left) };
+        let input = &window[src_scan..];
         val = parse_double(input, &mut num_end, parse_flags);
         if num_end.is_null() || num_end == input.as_ptr() || num_end >= end {
             break;
@@ -1532,9 +1400,7 @@ pub(crate) fn ascii_read_float_array(
     // C: `if (src != ua->src)` — `src` starts at `ua->src` and only ever moves
     // forward within the window, so a nonzero offset is exactly that test.
     if src != 0 {
-        // SAFETY: `src` is an offset inside the source window, so `base + src`
-        // is a valid cursor to store back.
-        unsafe { ua.set_src(base.add(src)) };
+        ua.advance(src);
         // `uc`'s own `ascii.token` is retokenized in place.
         ascii_next_token(uc, uc.ascii_view().token_view())?;
     }
@@ -1583,7 +1449,7 @@ pub(crate) fn setup_base64(uc: &Context) -> Result<(), Fail> {
 #[inline(never)]
 pub(crate) fn decode_base64(
     uc: &Context,
-    dst: &mut [u8],
+    dst: Run<'_, u8>,
     src: &[u8],
     p_failed: &mut bool,
 ) -> Result<usize, Fail> {
@@ -1607,9 +1473,9 @@ pub(crate) fn decode_base64(
         pad_error = error_mask;
         error_mask |= a | b | c | d;
 
-        dst[dst_len + 0] = (a << 2 | b >> 4) as u8;
-        dst[dst_len + 1] = (b << 4 | c >> 2) as u8;
-        dst[dst_len + 2] = (c << 6 | d) as u8;
+        dst.write_at(dst_len + 0, (a << 2 | b >> 4) as u8);
+        dst.write_at(dst_len + 1, (b << 4 | c >> 2) as u8);
+        dst.write_at(dst_len + 2, (c << 6 | d) as u8);
         dst_len += 3;
 
         i += 4;
@@ -1723,31 +1589,24 @@ fn ascii_parse_node_rec(
     // union member is live.
     let name_len: usize = ua.prev_token_view().value_name_len();
     ufbxi_check!(uc, name_len <= 0xff, "name_len <= 0xff");
-    // SAFETY: `prev_token.str_data` holds `str_len` readable name bytes,
-    // interned via `uc`'s own string pool.
-    let name: *const u8 = unsafe {
-        push_string(
-            uc.string_pool_view(),
-            ua.prev_token_view().str_data(),
-            ua.prev_token_view().str_len(),
-            core::ptr::null_mut(),
-            true,
-        )
-    };
-    ufbxi_check!(uc, !name.is_null(), "name");
-
-    // Push the parsed node into the `tmp_stack` buffer, the nodes will be popped by
-    // calling code after its done parsing all of it's children.
+    // SAFETY: the token's text is `str_len` bytes of its own string buffer,
+    // which no token is written to during this call.
+    let name = push_string(
+        uc.string_pool_view(),
+        unsafe {
+            slice_from_ptr(
+                ua.prev_token_view().str_data(),
+                ua.prev_token_view().str_len(),
+            )
+        },
+        true,
+    );
+    ufbxi_check!(uc, name.is_some(), "name");
     let node = uc.tmp_stack_view().push_zero_one::<Node>();
     ufbxi_check!(uc, node.is_some(), "node");
     let node = node.unwrap();
-    // `name`/`name_len` are a run/length pair `name_bytes()` reads together, so
-    // they are published as one raw write rather than through split setters.
-    // SAFETY: `node.get()` is that live slot; writes exactly its two name fields.
-    unsafe {
-        (*node.get()).name = name;
-        (*node.get()).name_len = name_len as u8;
-    }
+    // A name token has `value.name_len == str_len`.
+    node.set_name(name.unwrap());
 
     let mut in_ascii_array: bool = false;
 
@@ -1755,45 +1614,30 @@ fn ascii_parse_node_rec(
     let mut type_mask: u32 = 0;
 
     let mut arr_type: u8 = 0;
-    let mut arr_buf: *mut Buf = core::ptr::null_mut();
+    let mut arr: Option<&View<ValueArray>> = None;
+    let mut arr_buf: &BufView = tmp_buf;
     let mut arr_elem_size: usize = 0;
     let mut arr_error: bool = false;
 
-    // Check if the values of the node we're parsing currently should be
-    // treated as an array.
-    let mut arr_info = core::mem::MaybeUninit::<ArrayInfo>::uninit();
-    // SAFETY: this frame's own `ArrayInfo` storage, borrowed exclusively for the
-    // rest of the body — nothing else names it; `is_array_node` writes `flags`
-    // before reading it and writes `type_` on every path returning `true`, so
-    // the reads below never touch uninitialized bytes.
-    let arr_info: &mut ArrayInfo = unsafe { &mut *arr_info.as_mut_ptr() };
-    // SAFETY: `name` is the non-null pooled node name checked above, addressing
-    // its `name_len` interned bytes; `is_array_node` compares the run by
-    // interned pointer identity.
-    let name_run: &[u8] = unsafe { slice_from_ptr(name, name_len) };
-    if is_array_node(uc, parent_state, name_run, arr_info) {
+    let mut arr_info = ArrayInfo { type_: 0, flags: 0 };
+    let name_run: &[u8] = node.name_bytes();
+    if is_array_node(uc, parent_state, name_run, &mut arr_info) {
         let flags: u8 = arr_info.flags;
         arr_type = normalize_array_type(arr_info.type_, b'b');
-        arr_buf = tmp_buf.get();
+        arr_buf = tmp_buf;
         if (flags & ARRAY_FLAG_RESULT) != 0 {
-            arr_buf = uc.result_mut_ptr();
+            arr_buf = uc.result_view();
         } else if (flags & ARRAY_FLAG_TMP_BUF) != 0 {
-            arr_buf = uc.tmp_mut_ptr();
+            arr_buf = uc.tmp_view();
         }
 
-        let arr: *mut ValueArray = tmp_buf.push::<ValueArray>(1);
-        ufbxi_check!(uc, !arr.is_null(), "arr");
+        let new_arr = tmp_buf.push_one::<ValueArray>();
+        ufbxi_check!(uc, new_arr.is_some(), "arr");
+        let new_arr = new_arr.unwrap();
         node.set_value_type_mask(ValueType::Array as u16);
-        node.set_content_array(arr);
-        // SAFETY: `arr` is the freshly pushed, non-null `ValueArray` slot in
-        // `tmp_buf`, which only appends, so it stays alive, unmoved and
-        // write-capable for the rest of this call.
-        // `arr_type` elements are what is parsed into its payload below.
-        unsafe { View::<ValueArray>::from_ptr(arr).set_type_(arr_type) };
-
-        // Parse array values using strtof() if the array destination is 32-bit float
-        // since KeyAttrDataFloat packs integer data (!) into floating point values so we
-        // should try to be as exact as possible.
+        node.set_content_array(new_arr.get());
+        new_arr.set_empty(arr_type, core::ptr::null_mut());
+        arr = Some(new_arr);
         if (arr_info.flags & ARRAY_FLAG_ACCURATE_F32) != 0 {
             ua.set_parse_as_f32(true);
         }
@@ -1839,14 +1683,7 @@ fn ascii_parse_node_rec(
     // only the `[0, num_values)` prefix written in the loop below is ever read
     // (by the `ufbxi_push_copy` at the end).
     let mut vals = core::mem::MaybeUninit::<[Value; MAX_NON_ARRAY_VALUES]>::uninit();
-    // SAFETY: `vals.as_mut_ptr()` is this frame's own array storage — exactly
-    // `MAX_NON_ARRAY_VALUES` contiguous, write-capable `Value` slots that stay
-    // alive and unmoved for the rest of the body, with nothing else naming them
-    // (the local is shadowed here). The slots may still be uninitialized, which
-    // the run's `MaybeUninit` element storage tolerates.
-    let vals = unsafe {
-        Run::<Value, Mut>::from_raw_parts(vals.as_mut_ptr() as *mut Value, MAX_NON_ARRAY_VALUES)
-    };
+    let vals: Run<Value> = Run::from_uninit(&mut vals);
 
     let mut deferred_size: u32 = 0;
 
@@ -1870,6 +1707,10 @@ fn ascii_parse_node_rec(
         }
 
         if ascii_accept(uc, ASCII_STRING) {
+            // SAFETY: the token's text is `str_len` bytes of its own string
+            // buffer, which is not written until the next token is read.
+            let str_: String = unsafe { String::new_c(tok.str_data(), tok.str_len()) };
+            let str_view = View::from_ref(&str_);
             if arr_type != 0 {
                 if arr_type == b's' || arr_type == b'S' || arr_type == b'C' {
                     let raw: bool = arr_type == b's';
@@ -1882,31 +1723,18 @@ fn ascii_parse_node_rec(
                         } else {
                             tmp_buf
                         };
-                        // `tok`'s base64 source pair.
-                        let (src_data, src_len) = (tok.str_data(), tok.str_len());
-                        let capacity: usize = src_len / 4 * 3 + 3;
-                        let data = buf.push::<u8>(capacity);
-                        ufbxi_check!(uc, !data.is_null(), "v->data");
-                        // SAFETY: the token pair is a readable base64 run and
-                        // `data` is the distinct, freshly pushed `capacity`-byte
-                        // output run.
-                        let (src, dst) = unsafe {
-                            (
-                                slice_from_ptr(src_data, src_len),
-                                core::slice::from_raw_parts_mut(data, capacity),
-                            )
-                        };
-                        let length = decode_base64(uc, dst, src, &mut arr_error)?;
-                        // SAFETY: `data` is the `capacity`-byte result-buffer
-                        // run decoded into above and `length <= capacity` (the
-                        // decoder writes within `dst`).
-                        v.set(unsafe { String::new_c(data, length) });
+                        let src = str_view.bytes();
+                        let capacity: usize = src.len() / 4 * 3 + 3;
+                        let data = buf.push_run::<u8>(capacity);
+                        ufbxi_check!(uc, data.is_some(), "v->data");
+                        let data = data.unwrap();
+                        let length = decode_base64(uc, data, src, &mut arr_error)?;
+                        // SAFETY: `decode_base64` wrote the leading `length`
+                        // bytes of the arena run.
+                        v.set(unsafe { String::new_c(data.as_ptr(), length) });
                         ufbx_assert!(length <= capacity);
                     } else {
-                        // SAFETY: the token's own `str_len` bytes, interned
-                        // (copied) by the push on the next line before the
-                        // token buffer is reused.
-                        v.set(unsafe { String::new_c(tok.str_data(), tok.str_len()) });
+                        v.set(str_);
                         push_string_place_str(uc.string_pool_view(), v, raw)?;
                     }
                 } else {
@@ -1916,37 +1744,28 @@ fn ascii_parse_node_rec(
                 }
             } else if (num_values as usize) < MAX_NON_ARRAY_VALUES {
                 type_mask |= (ValueType::String as u32) << (num_values * 2);
-                // `num_values < MAX_NON_ARRAY_VALUES` (branch guard), so this
-                // indexes a live slot of the local `vals` run.
-                let v: *mut Value = vals.at(num_values as usize).get();
+                let v: &View<Value> = vals.at(num_values as usize);
 
-                let str_: *const u8 = tok.str_data();
-                let length: usize = tok.str_len();
-                ufbxi_check!(uc, !str_.is_null(), "str");
+                let length: usize = str_.length;
+                ufbxi_check!(uc, !str_.data.is_null(), "str");
 
                 if length == 0 {
-                    // SAFETY: `v` is a live `vals` slot; writes its `s` string
-                    // union member to the shared empty-string sentinel.
-                    unsafe {
-                        (*v).s.raw_data = EMPTY_CHAR.as_ptr();
-                        (*v).s.utf8_data = EMPTY_CHAR.as_ptr();
-                        (*v).s.raw_length = 0;
-                        (*v).s.utf8_length = 0;
-                    }
+                    v.write_value(Value {
+                        s: crate::native::string_pool::SanitizedString {
+                            raw_data: EMPTY_CHAR.as_ptr(),
+                            utf8_data: EMPTY_CHAR.as_ptr(),
+                            raw_length: 0,
+                            utf8_length: 0,
+                        },
+                    });
                 } else {
                     let mut non_ascii: bool = false;
-                    // SAFETY: `str_` is the token's readable `length`-byte run,
-                    // unwritten for the borrow — in particular it is not the
-                    // pool's own temp buffer, which the callee writes.
-                    let str_bytes = unsafe { slice_from_ptr(str_, length) };
+                    let str_bytes = str_view.bytes();
                     let hash: u32 = hash_string_check_ascii(str_bytes, &mut non_ascii);
                     let raw: bool = is_raw_string(uc, parent_state, name_run, num_values as usize);
                     push_sanitized_string(
                         uc.string_pool_view(),
-                        // SAFETY: `v` is a live `vals` slot; `&raw mut (*v).s`
-                        // projects its own `s` field — write-capable arena memory
-                        // outliving the call — as the sanitize out-param.
-                        unsafe { SanitizedStringView::from_ptr(&raw mut (*v).s) },
+                        v.s_view(),
                         str_bytes,
                         hash,
                         non_ascii,
@@ -1979,67 +1798,43 @@ fn ascii_parse_node_rec(
 
                     if (num_values as usize) < MAX_NON_ARRAY_VALUES {
                         type_mask |= (ValueType::Number as u32) << (num_values * 2);
-                        // `num_values < MAX_NON_ARRAY_VALUES`, so this indexes
-                        // a live slot of the local `vals` run.
-                        let v: *mut Value = vals.at(num_values as usize).get();
-                        // False positive: `v->f` and `v->i` do not overlap in the union.
-                        // cppcheck-suppress overlappingWriteUnion
-                        // C: `v->f = (double)(v->i = val) * (double)fsign;`
-                        // SAFETY: `v` is a live `vals` slot; writes its `num` union.
-                        unsafe {
-                            (*v).num.i = val;
-                            (*v).num.f = (*v).num.i as f64 * fsign as f64;
-                        }
+                        let v: &View<Value> = vals.at(num_values as usize);
+                        let f = val as f64 * fsign as f64;
+                        v.write_value(Value {
+                            num: ValueNum { f, i: val },
+                        });
                     }
                 }
 
                 b'b' => {
-                    let v: *mut bool = uc.tmp_stack_view().push::<bool>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `bool` slot.
-                    unsafe {
-                        *v = val != 0;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<bool>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val != 0);
                 }
                 b'c' => {
-                    let v: *mut u8 = uc.tmp_stack_view().push::<u8>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `u8` slot.
-                    unsafe {
-                        *v = val as u8;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<u8>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val as u8);
                 }
                 b'i' => {
-                    let v: *mut i32 = uc.tmp_stack_view().push::<i32>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `i32` slot.
-                    unsafe {
-                        *v = val as i32;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<i32>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val as i32);
                 }
                 b'l' => {
-                    let v: *mut i64 = uc.tmp_stack_view().push::<i64>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `i64` slot.
-                    unsafe {
-                        *v = val;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<i64>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val);
                 }
                 b'f' => {
-                    let v: *mut f32 = uc.tmp_stack_view().push::<f32>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `f32` slot.
-                    unsafe {
-                        *v = val as f32 * fsign as f32;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<f32>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val as f32 * fsign as f32);
                 }
                 b'd' => {
-                    let v: *mut f64 = uc.tmp_stack_view().push::<f64>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `f64` slot.
-                    unsafe {
-                        *v = val as f64 * fsign as f64;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<f64>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val as f64 * fsign as f64);
                 }
                 b'-' => {
                     num_values = num_values.wrapping_sub(1);
@@ -2055,72 +1850,43 @@ fn ascii_parse_node_rec(
                 0 => {
                     if (num_values as usize) < MAX_NON_ARRAY_VALUES {
                         type_mask |= (ValueType::Number as u32) << (num_values * 2);
-                        // `num_values < MAX_NON_ARRAY_VALUES`, so this indexes
-                        // a live slot of the local `vals` run.
-                        let v: *mut Value = vals.at(num_values as usize).get();
-                        // False positive: `v->f` and `v->i` do not overlap in the union.
-                        // cppcheck-suppress overlappingWriteUnion
-                        // C: `v->i = ufbxi_f64_to_i64(v->f = val);`
-                        // SAFETY: `v` is a live `vals` slot; writes its `num` union.
-                        unsafe {
-                            (*v).num.f = val;
-                            (*v).num.i = f64_to_i64((*v).num.f);
-                        }
+                        let v: &View<Value> = vals.at(num_values as usize);
+                        let i = f64_to_i64(val);
+                        v.write_value(Value {
+                            num: ValueNum { f: val, i },
+                        });
                     }
                 }
 
                 b'b' => {
-                    let v: *mut bool = uc.tmp_stack_view().push::<bool>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `bool` slot.
-                    unsafe {
-                        *v = val != 0.0;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<bool>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val != 0.0);
                 }
                 b'c' => {
-                    let v: *mut u8 = uc.tmp_stack_view().push::<u8>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // C-parity: C's `(uint8_t)val` on a `double` is UB out of range; the
-                    // x86-64 oracle emits a 32-bit `cvttsd2si` + low-byte narrow. Plain
-                    // `as` (saturating) per the PORTING.md bare-float-cast row — known,
-                    // accepted divergence, same choice as the `ufbxi_cast_u8` appliers in
-                    // parse_binary.rs.
-                    // SAFETY: `v` is the freshly pushed, non-null `u8` slot.
-                    unsafe {
-                        *v = val as u8;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<u8>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val as u8);
                 }
                 b'i' => {
-                    let v: *mut i32 = uc.tmp_stack_view().push::<i32>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `i32` slot.
-                    unsafe {
-                        *v = f64_to_i32(val);
-                    }
+                    let v = uc.tmp_stack_view().push_one::<i32>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(f64_to_i32(val));
                 }
                 b'l' => {
-                    let v: *mut i64 = uc.tmp_stack_view().push::<i64>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `i64` slot.
-                    unsafe {
-                        *v = f64_to_i64(val);
-                    }
+                    let v = uc.tmp_stack_view().push_one::<i64>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(f64_to_i64(val));
                 }
                 b'f' => {
-                    let v: *mut f32 = uc.tmp_stack_view().push::<f32>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `f32` slot.
-                    unsafe {
-                        *v = val as f32;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<f32>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val as f32);
                 }
                 b'd' => {
-                    let v: *mut f64 = uc.tmp_stack_view().push::<f64>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `f64` slot.
-                    unsafe {
-                        *v = val;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<f64>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val);
                 }
                 b'-' => {
                     num_values = num_values.wrapping_sub(1);
@@ -2132,29 +1898,17 @@ fn ascii_parse_node_rec(
             let mut val: i64 = 0;
             let mut val_f: f64 = 0.0;
             if tok.str_len() >= 1 {
-                // C-parity: `tok->str_data` is `char *` and the oracle targets make
-                // C `char` signed, so a byte >= 0x80 converts to a NEGATIVE `int64_t`
-                // here (PORTING.md "`char` (value, where signedness is observable)").
-                // SAFETY: `str_len >= 1`, so `tok->str_data`'s first byte is readable
-                // and reinterpreted as a signed `i8`.
-                val = unsafe { *(tok.str_data() as *const i8) } as i64;
+                // SAFETY: the token's text is `str_len` bytes of its own string
+                // buffer, which is not written until the next token is read.
+                let str_: &[u8] = unsafe { slice_from_ptr(tok.str_data(), tok.str_len()) };
+                val = str_[0] as i8 as i64;
                 val_f = val as f64;
                 if tok.str_len() > 1 && tok.str_len() < 64 {
-                    // Try to parse the bare word as NAN/INF
-                    let mut str_data = core::mem::MaybeUninit::<[u8; 64]>::uninit(); // ufbxi_uninit
-                    let str_data: *mut u8 = str_data.as_mut_ptr() as *mut u8;
-                    let str_len: usize = tok.str_len();
-                    // SAFETY: `str_len < 64`, so copying `str_len` bytes from
-                    // `tok->str_data` into the 64-byte local `str_data` fits, and
-                    // writing the NUL at index `str_len` (< 64) stays in bounds.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(tok.str_data(), str_data, str_len);
-                        *str_data.add(str_len) = b'\0';
-                    }
+                    // C copies the text into a NUL-terminated `str_data[64]`; the
+                    // slice carries the end instead.
                     let mut inf_nan: f64 = 0.0;
                     let mut end: *const u8 = core::ptr::null();
-                    // SAFETY: `str_data` holds the `str_len` copied bytes.
-                    let input = unsafe { crate::prelude::slice_from_ptr(str_data, str_len) };
+                    let input = str_;
                     if parse_inf_nan(&mut inf_nan, input, &mut end)
                         && end == input.as_ptr().wrapping_add(input.len())
                     {
@@ -2168,66 +1922,42 @@ fn ascii_parse_node_rec(
                 0 => {
                     if (num_values as usize) < MAX_NON_ARRAY_VALUES {
                         type_mask |= (ValueType::Number as u32) << (num_values * 2);
-                        // `num_values < MAX_NON_ARRAY_VALUES`, so this indexes
-                        // a live slot of the local `vals` run.
-                        let v: *mut Value = vals.at(num_values as usize).get();
-                        // False positive: `v->f` and `v->i` do not overlap in the union.
-                        // cppcheck-suppress overlappingWriteUnion
-                        // SAFETY: `v` is a live `vals` slot; writes its `num` union.
-                        unsafe {
-                            (*v).num.i = val;
-                            (*v).num.f = val_f;
-                        }
+                        let v: &View<Value> = vals.at(num_values as usize);
+                        v.write_value(Value {
+                            num: ValueNum { f: val_f, i: val },
+                        });
                     }
                 }
 
                 b'b' => {
-                    let v: *mut bool = uc.tmp_stack_view().push::<bool>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `bool` slot.
-                    unsafe {
-                        *v = val != 0;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<bool>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val != 0);
                 }
                 b'c' => {
-                    let v: *mut u8 = uc.tmp_stack_view().push::<u8>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `u8` slot.
-                    unsafe {
-                        *v = val as u8;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<u8>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val as u8);
                 }
                 b'i' => {
-                    let v: *mut i32 = uc.tmp_stack_view().push::<i32>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `i32` slot.
-                    unsafe {
-                        *v = val as i32;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<i32>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val as i32);
                 }
                 b'l' => {
-                    let v: *mut i64 = uc.tmp_stack_view().push::<i64>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `i64` slot.
-                    unsafe {
-                        *v = val;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<i64>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val);
                 }
                 b'f' => {
-                    let v: *mut f32 = uc.tmp_stack_view().push::<f32>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `f32` slot.
-                    unsafe {
-                        *v = val_f as f32;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<f32>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val_f as f32);
                 }
                 b'd' => {
-                    let v: *mut f64 = uc.tmp_stack_view().push::<f64>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `f64` slot.
-                    unsafe {
-                        *v = val_f;
-                    }
+                    let v = uc.tmp_stack_view().push_one::<f64>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    v.unwrap().write_value(val_f);
                 }
                 b'-' => {
                     num_values = num_values.wrapping_sub(1);
@@ -2298,14 +2028,10 @@ fn ascii_parse_node_rec(
     ua.set_parse_as_f32(false);
 
     if arr_type != 0 {
-        // `arr_type != 0` means this node was tagged an array above, so `node`'s
-        // live `content.array` union member names the `ValueArray` pushed there.
-        // SAFETY: that slot lives in `tmp_buf`, which only appends, so it stays
-        // alive, unmoved and write-capable for the rest of this call.
-        let arr: &View<ValueArray> = unsafe { View::<ValueArray>::from_ptr(node.array()) };
+        // C: `node->array`, pushed above for every array node.
+        let arr = arr.unwrap();
         if arr_type == b'-' {
-            // SAFETY: an empty payload.
-            unsafe { arr.set_payload(core::ptr::null_mut(), 0) };
+            arr.set_empty(arr_type, core::ptr::null_mut());
         } else {
             let mut arr_data: *mut c_void = core::ptr::null_mut();
 
@@ -2315,12 +2041,8 @@ fn ascii_parse_node_rec(
                     deferred_size < u32::MAX - num_values,
                     "deferred_size < UINT32_MAX - num_values"
                 );
-                // SAFETY: `arr_buf` is a live, initialized `Buf` in
-                // context/arena-owned memory with write-capable provenance (the
-                // tmp/result/tmp_stack buf chosen above) — the
-                // `BufView::from_ptr` mint invariant.
                 arr_data = push_size(
-                    unsafe { BufView::from_ptr(arr_buf) },
+                    arr_buf,
                     arr_elem_size,
                     num_values.wrapping_add(deferred_size) as usize,
                 );
@@ -2340,110 +2062,65 @@ fn ascii_parse_node_rec(
                     }
                 }
             } else if arr_error {
-                // The element size is only known at run time.
-                // SAFETY: a null destination discards the elements.
-                unsafe {
-                    pop_size(
-                        uc.tmp_stack_view(),
-                        arr_elem_size,
-                        num_values as usize,
-                        core::ptr::null_mut(),
-                        false,
-                    );
-                }
+                uc.tmp_stack_view()
+                    .pop_size_discard(arr_elem_size, num_values as usize);
                 num_values = 0;
                 arr_data = ZERO_SIZE_BUFFER.as_ptr() as *mut c_void;
             } else {
-                // SAFETY: `arr_buf` addresses a live, initialized `Buf` in
-                // context/arena-owned memory with write-capable provenance —
-                // the `BufView::from_ptr` mint invariant; `uc`'s temp stack
-                // holds the `num_values` elements moved out of it into
-                // `arr_buf`, `push_pop_size`'s depth obligation.
-                arr_data = unsafe {
-                    push_pop_size(
-                        BufView::from_ptr(arr_buf),
-                        uc.tmp_stack_view(),
-                        arr_elem_size,
-                        num_values as usize,
-                    )
-                };
+                arr_data = push_pop_size(
+                    arr_buf,
+                    uc.tmp_stack_view(),
+                    arr_elem_size,
+                    num_values as usize,
+                );
             }
             ufbxi_check!(uc, !arr_data.is_null(), "arr_data");
-            if (arr_info.flags & ARRAY_FLAG_PAD_BEGIN) != 0 {
-                // SAFETY: `arr_data` holds the parsed and deferred elements of
-                // `arr_type`, the deferred ones written before the node is
-                // read. It starts with the 4-element pad prefix, so skipping
-                // `4 * arr_elem_size` bytes stays inside the run and yields the
-                // real data start; the size drops those 4 pad elements.
-                unsafe {
+            let arr_size = num_values.wrapping_add(deferred_size);
+            // SAFETY: `arr_data` holds `arr_size` elements of `arr_type` (the
+            // deferred ones are filled by the task before the array is read), the
+            // first four of which are padding if `PAD_BEGIN` pushed them.
+            unsafe {
+                if (arr_info.flags & ARRAY_FLAG_PAD_BEGIN) != 0 {
                     arr.set_payload(
                         (arr_data as *mut u8).add(4usize.wrapping_mul(arr_elem_size))
                             as *mut c_void,
-                        num_values.wrapping_add(deferred_size).wrapping_sub(4) as usize,
-                    )
-                };
-            } else {
-                // SAFETY: as above, without a pad prefix.
-                unsafe {
-                    arr.set_payload(arr_data, num_values.wrapping_add(deferred_size) as usize)
-                };
+                        arr_size.wrapping_sub(4) as usize,
+                    );
+                } else {
+                    arr.set_payload(arr_data, arr_size as usize);
+                }
             }
-
-            // Pop alignment helper
-            // SAFETY: pops the single 8-byte alignment element pushed at array
-            // setup off `uc`'s temp stack (null destination run).
-            unsafe {
-                pop_size(uc.tmp_stack_view(), 8, 1, core::ptr::null_mut(), false);
-            }
+            uc.tmp_stack_view().pop_size_discard(8, 1);
 
             // Deferred parsing
             if deferred_size > 0 {
                 let num_spans: usize = uc.tmp_ascii_spans_view().num_items();
-                let spans: *mut AsciiSpan = tmp_buf.push_pop(uc.tmp_ascii_spans_view(), num_spans);
-                ufbxi_check!(uc, !spans.is_null(), "spans");
-
-                let mut t = core::mem::MaybeUninit::<AsciiArrayTask>::uninit(); // ufbxi_uninit
-                let t: *mut AsciiArrayTask = t.as_mut_ptr();
-                // SAFETY: `t` is the local `MaybeUninit<AsciiArrayTask>`'s address;
-                // all its fields are written here. `arr_data` (base of the reserved
-                // run) advanced by `num_values * arr_elem_size` bytes points at the
-                // deferred region the worker fills.
-                unsafe {
-                    (*t).arr_data = (arr_data as *mut u8)
-                        .add((num_values as usize).wrapping_mul(arr_elem_size))
-                        as *mut c_void;
-                    (*t).arr_type = arr_type;
-                    (*t).arr_size = deferred_size as usize;
-                    (*t).num_spans = num_spans;
-                    (*t).spans = spans;
-                    (*t).offset = 0;
-                }
-
-                // TODO: Split these further
-                let task: *mut Task =
-                    thread_pool_create_task(uc.thread_pool_view(), ascii_array_task_fn);
-                if !task.is_null() {
-                    // SAFETY: `task` is the live created task; `t` is the fully
-                    // initialized local task, copied into `tmp_buf` (a live buf) and
-                    // stored as the task's `data`.
-                    unsafe {
-                        (*task).data = tmp_buf.push_copy_raw::<AsciiArrayTask>(1, t) as *mut c_void;
-                    }
-                    // SAFETY: `task` is the live created task; reads back its `data`.
-                    ufbxi_check!(uc, !unsafe { (*task).data }.is_null(), "task->data");
-                    // SAFETY: `task->data` is the `AsciiArrayTask` that
-                    // `ascii_array_task_fn` expects.
-                    unsafe {
-                        thread_pool_run_task(uc.thread_pool_view(), task);
-                    }
+                let spans = tmp_buf.push_pop_run::<AsciiSpan>(uc.tmp_ascii_spans_view(), num_spans);
+                ufbxi_check!(uc, spans.is_some(), "spans");
+                // SAFETY: `arr_data` was pushed with room for `deferred_size`
+                // elements of `arr_type` after the `num_values` popped into it,
+                // and `ascii_store_array` spans describe retained or copied
+                // source bytes. Both live in buffers that outlast the task.
+                let mut t = unsafe {
+                    AsciiArrayTask::new(
+                        (arr_data as *mut u8).add((num_values as usize).wrapping_mul(arr_elem_size))
+                            as *mut c_void,
+                        arr_type,
+                        deferred_size as usize,
+                        spans.unwrap(),
+                    )
+                };
+                let task = thread_pool_create_task(uc.thread_pool_view(), ascii_array_task_fn);
+                if let Some(task) = task {
+                    task.set_data(tmp_buf.push_copy_ref::<AsciiArrayTask>(&t) as *mut c_void);
+                    ufbxi_check!(uc, !task.data().is_null(), "task->data");
+                    // SAFETY: `task->data` is the arena-stable `AsciiArrayTask`
+                    // that `ascii_array_task_fn` expects.
+                    unsafe { thread_pool_run_task(uc.thread_pool_view(), task) };
                 } else {
                     ufbxi_check_msg!(
                         uc,
-                        // SAFETY: `t` is the fully initialized local task, so
-                        // it mints the task view, and its span/destination
-                        // fields carry the runs `ascii_array_task_imp`
-                        // documents; run inline.
-                        unsafe { ascii_array_task_imp(View::<AsciiArrayTask, Mut>::from_ptr(t)) },
+                        ascii_array_task_imp(View::from_mut(&mut t)),
                         "Threaded ASCII parse error",
                         "ufbxi_ascii_array_task_imp(&t)"
                     );
@@ -2453,13 +2130,9 @@ fn ascii_parse_node_rec(
     } else {
         num_values = min32(num_values, MAX_NON_ARRAY_VALUES as u32);
         node.set_value_type_mask(type_mask as u16);
-        // SAFETY: `vals` addresses the `num_values` `Value` entries written by
-        // the loop above (`num_values <= MAX_NON_ARRAY_VALUES`, the run's
-        // length), copied into `tmp_buf`, a live buf.
-        node.set_content_vals(unsafe {
-            tmp_buf.push_copy_raw::<Value>(num_values as usize, vals.as_mut_ptr())
-        });
-        ufbxi_check!(uc, !node.vals().is_null(), "node->vals");
+        let node_vals = tmp_buf.push_copy_run(vals.subrun(0, num_values as usize));
+        ufbxi_check!(uc, node_vals.is_some(), "node->vals");
+        node.set_content_vals(node_vals.unwrap().as_mut_ptr());
     }
 
     // Recursively parse the children of this node. Update the parse state
@@ -2477,19 +2150,9 @@ fn ascii_parse_node_rec(
             }
 
             // Pop children from `tmp_stack` to a contiguous array
-            // `children`/`num_children` are a run/count pair `children_iter()`
-            // reads together, so they stay raw writes rather than split setters.
-            // SAFETY: `node.get()` is the live pushed `Node` slot; moves its
-            // `num_children` parsed children from the temp stack into `tmp_buf`.
-            unsafe {
-                (*node.get()).children =
-                    tmp_buf.push_pop::<Node>(uc.tmp_stack_view(), num_children);
-            }
-            ufbxi_check!(uc, !node.children().is_null(), "node->children");
-            // SAFETY: `node.get()` is that same live slot; completes the pair.
-            unsafe {
-                (*node.get()).num_children = num_children as u32;
-            }
+            let children = tmp_buf.push_pop_run::<Node>(uc.tmp_stack_view(), num_children);
+            ufbxi_check!(uc, children.is_some(), "node->children");
+            node.set_children(children.unwrap());
         }
 
         uc.set_has_next_child(true);

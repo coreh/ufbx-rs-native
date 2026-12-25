@@ -143,66 +143,16 @@ pub(crate) struct CacheTmpChannel {
 pub(crate) type CacheTmpChannelView = crate::native::view::View<CacheTmpChannel>;
 
 #[cfg(feature = "geometry-cache")]
-impl<M: Mode> View<CacheTmpChannel, M> {
-    #[inline(always)]
-    pub(crate) fn name_view(&self) -> &View<String, M> {
-        view_project!(self, name)
-    }
-}
-
-#[cfg(feature = "geometry-cache")]
-impl CacheTmpChannelView {
-    #[inline(always)]
-    pub(crate) fn try_load(&self) -> bool {
-        view_read!(self, try_load)
-    }
-    #[inline(always)]
-    pub(crate) fn set_try_load(&self, try_load: bool) {
-        view_write!(self, try_load, try_load)
-    }
-    #[inline(always)]
-    pub(crate) fn consecutive_fails(&self) -> u32 {
-        view_read!(self, consecutive_fails)
-    }
-    #[inline(always)]
-    pub(crate) fn set_consecutive_fails(&self, consecutive_fails: u32) {
-        view_write!(self, consecutive_fails, consecutive_fails)
-    }
-    #[inline(always)]
-    pub(crate) fn sample_rate(&self) -> u32 {
-        view_read!(self, sample_rate)
-    }
-    #[inline(always)]
-    pub(crate) fn current_time(&self) -> u32 {
-        view_read!(self, current_time)
-    }
-    #[inline(always)]
-    pub(crate) fn set_current_time(&self, current_time: u32) {
-        view_write!(self, current_time, current_time)
-    }
-    #[inline(always)]
-    pub(crate) fn end_time(&self) -> u32 {
-        view_read!(self, end_time)
-    }
-    #[inline(always)]
-    pub(crate) fn interpretation_view(&self) -> &StringView {
-        view_project!(self, interpretation)
-    }
-    #[inline(always)]
-    pub(crate) fn set_sample_rate(&self, sample_rate: u32) {
-        view_write!(self, sample_rate, sample_rate)
-    }
-    #[inline(always)]
-    pub(crate) fn start_time(&self) -> u32 {
-        view_read!(self, start_time)
-    }
-    #[inline(always)]
-    pub(crate) fn set_start_time(&self, start_time: u32) {
-        view_write!(self, start_time, start_time)
-    }
-    #[inline(always)]
-    pub(crate) fn set_end_time(&self, end_time: u32) {
-        view_write!(self, end_time, end_time)
+crate::native::view::view_fields! {
+    CacheTmpChannel {
+        name set_name (name_view): String,
+        interpretation set_interpretation (interpretation_view): String,
+        sample_rate set_sample_rate: u32,
+        start_time set_start_time: u32,
+        end_time set_end_time: u32,
+        current_time set_current_time: u32,
+        consecutive_fails set_consecutive_fails: u32,
+        try_load set_try_load: bool,
     }
 }
 
@@ -215,8 +165,11 @@ pub(crate) type XmlDocumentView = crate::native::view::View<XmlDocument>;
 #[cfg(feature = "geometry-cache")]
 impl XmlDocumentView {
     #[inline(always)]
-    pub(crate) fn root(&self) -> *mut crate::native::xml::XmlTag {
-        view_read!(self, root)
+    pub(crate) fn root_view(&self) -> &XmlTagView {
+        let root = view_read!(self, root);
+        // SAFETY: `load_xml` returns only documents whose `root` it has parsed, in the
+        // document's own arena.
+        unsafe { XmlTagView::from_ptr(root) }
     }
 }
 
@@ -238,6 +191,10 @@ impl<M: crate::native::view::Mode> crate::native::view::View<CacheFrame, M> {
     #[inline(always)]
     pub(crate) fn time(&self) -> f64 {
         view_read_shared!(self, time)
+    }
+    #[inline(always)]
+    pub(crate) fn file_format(&self) -> CacheFileFormat {
+        view_read_shared!(self, file_format)
     }
 }
 
@@ -313,8 +270,8 @@ pub(crate) struct InnerCacheContext {
     pub tmp: Buf,
     pub tmp_stack: Buf,
 
-    pub channels: *mut CacheTmpChannel,
-    pub num_channels: usize,
+    // C: `ufbxi_cache_tmp_channel *channels; size_t num_channels;`
+    pub channels: List<CacheTmpChannel>,
 
     // Temporary array
     pub tmp_arr: *mut u8,
@@ -375,6 +332,11 @@ pub(crate) type GeometryCacheOptsView = crate::native::view::View<RawGeometryCac
 
 #[cfg(feature = "geometry-cache")]
 impl GeometryCacheOptsView {
+    #[inline(always)]
+    pub(crate) fn frames_per_second(&self) -> f64 {
+        view_read!(self, frames_per_second)
+    }
+
     #[inline(always)]
     pub(crate) fn mirror_axis(&self) -> crate::generated::MirrorAxis {
         view_read!(self, mirror_axis)
@@ -530,18 +492,10 @@ impl CacheContext {
     pub(crate) fn stream_view(&self) -> &crate::prelude::RawStreamView {
         view_project_mut!(self, stream)
     }
-    // `buffer` (`[u8; 128]`) — whole-array raw-ptr getters + byte size (mirrors `sizeof`).
+    /// C: `cc->buffer`
     #[inline(always)]
-    pub(crate) fn buffer_ptr(&self) -> *const u8 {
-        unsafe { (&raw mut (*self.get()).buffer) as *const u8 }
-    }
-    #[inline(always)]
-    pub(crate) fn buffer_mut_ptr(&self) -> *mut u8 {
-        unsafe { (&raw mut (*self.get()).buffer) as *mut u8 }
-    }
-    #[inline(always)]
-    pub(crate) fn buffer_size(&self) -> usize {
-        core::mem::size_of::<[u8; 128]>()
+    pub(crate) fn buffer_run(&self) -> Run<'_, u8> {
+        view_project_mut!(self, buffer).elems()
     }
     // `stream_filename` (String) / `xml_type`/`xml_format` (Copy enums) — value getter/setter.
     #[inline(always)]
@@ -624,7 +578,7 @@ impl CacheContext {
         // (and freed through it), starting from `(null, 0)`.
         unsafe {
             grow_array::<u8>(
-                AllocatorView::from_ptr(self.ator_tmp()),
+                self.ator_tmp_view(),
                 self.tmp_arr_mut_ptr(),
                 self.tmp_arr_size_mut_ptr(),
                 n,
@@ -688,7 +642,7 @@ impl CacheContext {
         // (and freed through it), starting from `(null, 0)`.
         unsafe {
             grow_array::<u8>(
-                AllocatorView::from_ptr(self.ator_tmp()),
+                self.ator_tmp_view(),
                 self.name_buf_mut_ptr(),
                 self.name_cap_mut_ptr(),
                 n,
@@ -725,30 +679,28 @@ impl CacheContext {
         view_write!(self, imp, imp)
     }
 
-    // `pos_end` — scalar value accessor.
+    /// C: `cc->pos .. cc->pos_end`, the unread bytes of `buffer`.
     #[inline(always)]
-    pub(crate) fn pos_end(&self) -> *const u8 {
-        view_read!(self, pos_end)
+    pub(crate) fn window(&self) -> Run<'_, u8, Const> {
+        let (pos, pos_end) = (view_read!(self, pos), view_read!(self, pos_end));
+        // SAFETY: only `set_window` and `advance_window` write the pair, and both keep
+        // it an in-order subrange of `buffer`; until then it is a null empty run.
+        unsafe { Run::from_const_raw_parts(pos, pos_end.addr() - pos.addr()) }
     }
 
-    // `pos` — scalar value accessor.
+    /// C: `cc->pos = cc->buffer; cc->pos_end = cc->buffer + size;`
     #[inline(always)]
-    pub(crate) fn pos(&self) -> *const u8 {
-        view_read!(self, pos)
+    pub(crate) fn set_window(&self, size: usize) {
+        let window = self.buffer_run().subrun(0, size);
+        view_write!(self, pos, window.as_ptr());
+        view_write!(self, pos_end, window.as_ptr().wrapping_add(size));
     }
 
-    /// Publish the buffered read window `pos..pos_end` (C writes the two
-    /// fields separately; they are one invariant, so they are published
-    /// together).
-    ///
-    /// # Safety
-    /// `pos..pos_end` must be one readable byte run (`pos <= pos_end`, same
-    /// allocation) that stays live and unwritten until the window is next
-    /// published.
+    /// C: `cc->pos += n;`
     #[inline(always)]
-    pub(crate) unsafe fn set_window(&self, pos: *const u8, pos_end: *const u8) {
-        view_write!(self, pos, pos);
-        view_write!(self, pos_end, pos_end);
+    pub(crate) fn advance_window(&self, n: usize) {
+        let window = self.window();
+        view_write!(self, pos, window.subrun(n, window.len() - n).as_ptr());
     }
 
     // `file_offset` — scalar value accessor.
@@ -760,6 +712,13 @@ impl CacheContext {
     #[inline(always)]
     pub(crate) fn set_file_offset(&self, file_offset: u64) {
         view_write!(self, file_offset, file_offset)
+    }
+
+    /// C: `cc->name_buf`, all `name_cap` bytes of it.
+    #[inline(always)]
+    pub(crate) fn name_buf_run(&self) -> Run<'_, u8> {
+        // SAFETY: the paired buffer/capacity slots written by `grow_name_buf`.
+        unsafe { Run::from_raw_parts(self.name_buf(), self.name_cap()) }
     }
 
     // `name_cap` — scalar value accessor.
@@ -830,29 +789,19 @@ impl CacheContext {
         view_read!(self, tmp_arr)
     }
 
-    // `num_channels` — scalar value accessor.
+    /// C: `cc->channels[0 .. cc->num_channels]`
     #[inline(always)]
-    pub(crate) fn num_channels(&self) -> usize {
-        view_read!(self, num_channels)
+    pub(crate) fn channels_view(&self) -> &crate::prelude::ListView<CacheTmpChannel> {
+        view_project_mut!(self, channels)
     }
 
-    // `channels` — scalar value accessor.
+    /// C: `cc->ator_tmp`, set for the whole load by `set_ator_tmp`.
     #[inline(always)]
-    pub(crate) fn channels(&self) -> *mut CacheTmpChannel {
-        view_read!(self, channels)
-    }
-
-    /// Publish the channel run `(channels, num_channels)` (one invariant, so
-    /// one publisher).
-    ///
-    /// # Safety
-    /// `channels` must address at least `num_channels` contiguous initialized
-    /// `CacheTmpChannel` slots in `tmp` that stay live while the context does;
-    /// null is allowed only with `num_channels == 0`.
-    #[inline(always)]
-    pub(crate) unsafe fn set_channels(&self, channels: *mut CacheTmpChannel, num_channels: usize) {
-        view_write!(self, channels, channels);
-        view_write!(self, num_channels, num_channels);
+    pub(crate) fn ator_tmp_view(&self) -> &AllocatorView {
+        let ator_tmp = self.ator_tmp();
+        ufbx_assert!(!ator_tmp.is_null());
+        // SAFETY: the `set_ator_tmp` contract, for the non-null pointer.
+        unsafe { AllocatorView::from_ptr(ator_tmp) }
     }
 
     // `ator_tmp` — scalar value accessor.
@@ -891,45 +840,24 @@ impl CacheContext {
 // ufbx.c:24120-24162 `ufbxi_cache_read`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
-pub(crate) unsafe fn cache_read(
-    cc: &CacheContext,
-    dst: *mut c_void,
-    mut size: usize,
-    allow_eof: bool,
-) -> Result<(), Fail> {
-    let mut dst: *mut c_void = dst;
-    // SAFETY: `pos` and `pos_end` bracket the same read buffer — `pos_end` is
-    // derived from `pos`'s allocation and never precedes it — so they are two
-    // pointers into one object, which is what `offset_from` requires.
-    let buffered: usize = min_sz(to_size(unsafe { cc.pos_end().offset_from(cc.pos()) }), size);
-    // SAFETY: `buffered` is bounded by `pos_end - pos` readable bytes and by
-    // `size`, the caller's guarantee of writable bytes at `dst`; the read
-    // buffer and the caller's destination are distinct objects.
-    unsafe { core::ptr::copy_nonoverlapping(cc.pos(), dst as *mut u8, buffered) };
-    // SAFETY: `buffered <= pos_end - pos`, so the advanced `pos` lands at or
-    // before the one-past-the-end `pos_end`.
-    unsafe { cc.set_window(cc.pos().add(buffered), cc.pos_end()) };
+pub(crate) fn cache_read(cc: &CacheContext, dst: Run<'_, u8>, allow_eof: bool) -> Result<(), Fail> {
+    let mut size: usize = dst.len();
+    // C advances `char *dst`; `dst_pos` is that offset.
+    let mut dst_pos: usize = 0;
+    let buffered: usize = min_sz(cc.window().len(), size);
+    dst.subrun(0, buffered)
+        .copy_from(cc.window().subrun(0, buffered));
+    cc.advance_window(buffered);
     size -= buffered;
     cc.set_file_offset(cc.file_offset().wrapping_add(buffered as u64));
     if size == 0 {
         return Ok(());
     }
-    // SAFETY: `buffered` bytes of the caller's `size`-byte destination are
-    // consumed, so `dst + buffered` is at most one past its end.
-    dst = unsafe { (dst as *mut u8).add(buffered) } as *mut c_void;
+    dst_pos += buffered;
 
-    if size >= cc.buffer_size() {
-        // SAFETY: the stream's `read_fn` is non-null for the whole lifetime of
-        // an opened `cc.stream` (C: every `ufbx_stream` handed to the cache
-        // reader has one); calling it is the C-callback contract, with `dst`
-        // writable for the `size` bytes the caller guarantees.
-        let num_read: usize = unsafe {
-            (cc.stream_view().read_fn().expect("stream read_fn"))(
-                cc.stream_view().user(),
-                dst,
-                size,
-            )
-        };
+    let buffer: Run<'_, u8> = cc.buffer_run();
+    if size >= buffer.len() {
+        let num_read: usize = cc.stream_view().read(dst.subrun(dst_pos, size));
         ufbxi_check_err_msg!(
             cc.error_view(),
             num_read <= size,
@@ -945,26 +873,13 @@ pub(crate) unsafe fn cache_read(
             );
         }
         cc.set_file_offset(cc.file_offset().wrapping_add(num_read as u64));
-        // `num_read` was checked against the current `size`, so both the
-        // subtraction and following pointer advance stay within the caller's
-        // remaining destination span.
         size -= num_read;
-        // SAFETY: justified immediately above.
-        dst = unsafe { (dst as *mut u8).add(num_read) } as *mut c_void;
+        dst_pos += num_read;
     } else {
-        // SAFETY: the stream's `read_fn` is non-null for the whole lifetime of
-        // an opened `cc.stream`; the destination is `cc`'s own buffer, read
-        // with exactly its own `buffer_size`.
-        let num_read: usize = unsafe {
-            (cc.stream_view().read_fn().expect("stream read_fn"))(
-                cc.stream_view().user(),
-                cc.buffer_mut_ptr() as *mut c_void,
-                cc.buffer_size(),
-            )
-        };
+        let num_read: usize = cc.stream_view().read(buffer);
         ufbxi_check_err_msg!(
             cc.error_view(),
-            num_read <= cc.buffer_size(),
+            num_read <= buffer.len(),
             "IO error",
             "num_read <= sizeof(cc->buffer)"
         );
@@ -976,32 +891,20 @@ pub(crate) unsafe fn cache_read(
                 "num_read >= size"
             );
         }
-        // SAFETY: `buffer_size` is the length of `cc`'s own buffer, so the
-        // window is that whole buffer.
-        unsafe { cc.set_window(cc.buffer_ptr(), cc.buffer_ptr().add(cc.buffer_size())) };
-
-        // SAFETY: this arm runs with `size < cc.buffer_size()`, so `size` bytes
-        // are readable from the freshly refilled buffer at `pos` and writable
-        // at `dst` (the caller's remaining destination); buffer and
-        // destination are distinct objects.
-        unsafe { core::ptr::copy_nonoverlapping(cc.pos(), dst as *mut u8, size) };
-        // SAFETY: `size < cc.buffer_size()`, so the advanced `pos` stays inside
-        // the buffer `pos_end` bounds.
-        unsafe { cc.set_window(cc.pos().add(size), cc.pos_end()) };
+        cc.set_window(buffer.len());
+        dst.subrun(dst_pos, size)
+            .copy_from(cc.window().subrun(0, size));
+        cc.advance_window(size);
         cc.set_file_offset(cc.file_offset().wrapping_add(size as u64));
 
         let num_written: usize = min_sz(size, num_read);
-        // `num_written <= size` before the subtraction, so both it and the
-        // following pointer advance stay within the remaining destination.
         size -= num_written;
-        // SAFETY: justified immediately above.
-        dst = unsafe { (dst as *mut u8).add(num_written) } as *mut c_void;
+        dst_pos += num_written;
     }
 
-    if size > 0 {
-        // SAFETY: `size` tracks the caller's still-unwritten destination bytes,
-        // every advance of `dst` above having been subtracted from it.
-        unsafe { core::ptr::write_bytes(dst as *mut u8, 0, size) };
+    // C: `if (size > 0) { memset(dst, 0, size); }`
+    for i in 0..size {
+        dst.write_at(dst_pos + i, 0);
     }
 
     Ok(())
@@ -1010,14 +913,9 @@ pub(crate) unsafe fn cache_read(
 #[cfg(feature = "geometry-cache")]
 #[inline(always)]
 fn cache_read_array<const N: usize>(cc: &CacheContext, allow_eof: bool) -> Result<[u8; N], Fail> {
-    let mut data = MaybeUninit::<[u8; N]>::uninit();
-    // SAFETY: `data` supplies exactly `N` writable bytes. On success,
-    // `cache_read` initializes the complete destination, zero-filling any
-    // unread tail when EOF is allowed, so the array may then be assumed init.
-    unsafe {
-        cache_read(cc, data.as_mut_ptr() as *mut c_void, N, allow_eof)?;
-        Ok(data.assume_init())
-    }
+    let mut data = [0u8; N]; // ufbxi_uninit
+    cache_read(cc, Run::from_mut_slice(&mut data), allow_eof)?;
+    Ok(data)
 }
 
 // ufbx.c:24164-24200 `ufbxi_cache_skip`
@@ -1030,11 +928,8 @@ pub(crate) fn cache_skip(cc: &CacheContext, mut size: u64) -> Result<(), Fail> {
     // crafted PC2 header reaches this with `size` near `UINT64_MAX`.
     cc.set_file_offset(cc.file_offset().wrapping_add(size));
 
-    // SAFETY: `pos..pos_end` is cc's buffered read window (one allocation, cc
-    // construction invariant); `buffered` is clamped to what remains, so the
-    // advance stays in bounds.
-    let buffered: u64 = unsafe { min64(cc.pos_end().offset_from(cc.pos()) as u64, size) };
-    unsafe { cc.set_window(cc.pos().add(buffered as usize), cc.pos_end()) };
+    let buffered: u64 = min64(cc.window().len() as u64, size);
+    cc.advance_window(buffered as usize);
     size -= buffered;
 
     if cc.stream_view().skip_fn().is_some() {
@@ -1042,15 +937,7 @@ pub(crate) fn cache_skip(cc: &CacheContext, mut size: u64) -> Result<(), Fail> {
             size -= MAX_SKIP_SIZE as u64;
             ufbxi_check_err_msg!(
                 cc.error_view(),
-                // SAFETY: `skip_fn` is Some (checked by the enclosing branch);
-                // invoking a stream callback with its paired `user` pointer is
-                // the C stream contract.
-                unsafe {
-                    (cc.stream_view().skip_fn().expect("stream skip_fn"))(
-                        cc.stream_view().user(),
-                        MAX_SKIP_SIZE - 1,
-                    )
-                },
+                cc.stream_view().skip(MAX_SKIP_SIZE - 1),
                 "Truncated file",
                 "cc->stream.skip_fn(cc->stream.user, UFBXI_MAX_SKIP_SIZE - 1)"
             );
@@ -1058,16 +945,8 @@ pub(crate) fn cache_skip(cc: &CacheContext, mut size: u64) -> Result<(), Fail> {
             // Check that we can read at least one byte in case the file is broken
             // and causes us to seek indefinitely forwards as `fseek()` does not
             // report if we hit EOF...
-            let mut single_byte = MaybeUninit::<[u8; 1]>::uninit(); // ufbxi_uninit
-                                                                    // SAFETY: an open cache stream always has `read_fn` (stream-open
-                                                                    // invariant); local 1-byte buffer; C stream-callback contract.
-            let num_read: usize = unsafe {
-                (cc.stream_view().read_fn().expect("stream read_fn"))(
-                    cc.stream_view().user(),
-                    single_byte.as_mut_ptr() as *mut c_void,
-                    1,
-                )
-            };
+            let mut single_byte = [0u8; 1]; // ufbxi_uninit
+            let num_read: usize = cc.stream_view().read(Run::from_mut_slice(&mut single_byte));
             ufbxi_check_err_msg!(cc.error_view(), num_read <= 1, "IO error", "num_read <= 1");
             ufbxi_check_err_msg!(
                 cc.error_view(),
@@ -1080,35 +959,21 @@ pub(crate) fn cache_skip(cc: &CacheContext, mut size: u64) -> Result<(), Fail> {
         if size > 0 {
             ufbxi_check_err_msg!(
                 cc.error_view(),
-                // SAFETY: `skip_fn` is Some (enclosing branch); C stream
-                // callback contract as above.
-                unsafe {
-                    (cc.stream_view().skip_fn().expect("stream skip_fn"))(
-                        cc.stream_view().user(),
-                        size as usize,
-                    )
-                },
+                cc.stream_view().skip(size as usize),
                 "Truncated file",
                 "cc->stream.skip_fn(cc->stream.user, (size_t)size)"
             );
         }
     } else {
-        let mut skip_buf = MaybeUninit::<[u8; 2048]>::uninit(); // ufbxi_uninit
+        let mut skip_buf = [0u8; 2048]; // ufbxi_uninit
         while size > 0 {
-            let to_skip: usize = min64(size, size_of::<[u8; 2048]>() as u64) as usize;
+            let to_skip: usize = min64(size, skip_buf.len() as u64) as usize;
             size -= to_skip as u64;
             ufbxi_check_err_msg!(
                 cc.error_view(),
-                // SAFETY: an open cache stream always has `read_fn`
-                // (stream-open invariant); local 2048-byte buffer with
-                // `to_skip` clamped to its size; C stream-callback contract.
-                unsafe {
-                    (cc.stream_view().read_fn().expect("stream read_fn"))(
-                        cc.stream_view().user(),
-                        skip_buf.as_mut_ptr() as *mut c_void,
-                        to_skip,
-                    )
-                } != 0,
+                cc.stream_view()
+                    .read(Run::from_mut_slice(&mut skip_buf[..to_skip]))
+                    != 0,
                 "Truncated file",
                 "cc->stream.read_fn(cc->stream.user, skip_buf, to_skip)"
             );
@@ -1264,17 +1129,10 @@ pub(crate) fn cache_load_mc(cc: &CacheContext) -> Result<(), Fail> {
                     cc.grow_name_buf(padded_length),
                     "ufbxi_grow_array_size((cc->ator_tmp), sizeof(**(&cc->name_buf)), (&cc->name_buf), (&cc->name_cap), (padded_length))"
                 );
-                // SAFETY: `name_buf` was just grown to `padded_length`, so it
-                // addresses cc's own storage for that many bytes (cc
-                // construction invariant).
-                unsafe { cache_read(cc, cc.name_buf() as *mut c_void, padded_length, false)? };
-                let channel_name_data = cc.name_buf();
-                let channel_name_length = length;
+                cache_read(cc, cc.name_buf_run().subrun(0, padded_length), false)?;
+                // C strips the trailing NUL: `cc->channel_name.length = length;`
                 cc.channel_name_view()
-                    // SAFETY: `length <= padded_length` bytes were just read
-                    // into cc's `name_buf`; the place is interned (copied) on
-                    // the next line.
-                    .set(unsafe { String::new_c(channel_name_data, channel_name_length) });
+                    .set(String::from_run(cc.name_buf_run(), length));
                 push_string_place_str(cc.string_pool_view(), cc.channel_name_view(), false)?;
             }
             TAG_SIZE => cache_mc_read_u32(cc, &mut count)?,
@@ -1433,8 +1291,7 @@ pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Re
     cc.set_xml_ticks_per_frame(250);
     cc.set_xml_filename(cc.stream_filename());
 
-    // SAFETY: `doc.root()` is a valid arena `XmlTag`, stable for the document.
-    let root: &XmlTagView = unsafe { XmlTagView::from_ptr(doc.root()) };
+    let root: &XmlTagView = doc.root_view();
     if let Some(tag_root) = xml_find_child(root, c"Autodesk_Cache_File") {
         let tag_type = xml_find_child(tag_root, c"cacheType");
         let tag_fps = xml_find_child(tag_root, c"cacheTimePerFrame");
@@ -1449,35 +1306,25 @@ pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Re
             if crate::native::error::c_strcmp(tag.name_view().bytes(), b"extra\0") != 0 {
                 continue;
             }
-            let extra: *mut String = cc.tmp_stack_view().push(1);
-            ufbxi_check_err!(cc.error_view(), !extra.is_null(), "extra");
-            // C: `tag->children[0].text` — `num_children == 1` guarantees the child.
-            // SAFETY: `extra` is the fresh non-null push result; the child is the
-            // first element of a valid arena run of length >= 1.
-            unsafe {
-                *extra = XmlTagView::from_ptr(tag.children()).text();
-            }
-            // SAFETY: `extra` addresses a live, stable `String` slot in cc's tmp
-            // stack, holding the value just written.
-            let extra = unsafe { StringView::from_ptr(extra) };
+            let extra = cc.tmp_stack_view().push_run::<String>(1);
+            ufbxi_check_err!(cc.error_view(), extra.is_some(), "extra");
+            let extra: &StringView = extra.unwrap().at(0);
+            // C: `*extra = tag->children[0].text;`
+            extra.set(tag.children_iter().next().unwrap().text());
             push_string_place_str(cc.string_pool_view(), extra, false)?;
             num_extra += 1;
         }
         // Pops the `num_extra` strings pushed above from cc's tmp stack into
         // cc's result buffer.
-        let extra_info_data: *mut String = cc
-            .result_view()
-            .push_pop::<String>(cc.tmp_stack_view(), num_extra);
         ufbxi_check_err!(
             cc.error_view(),
-            !extra_info_data.is_null(),
+            cc.cache_view().extra_info_view().push_pop(
+                cc.result_view(),
+                cc.tmp_stack_view(),
+                num_extra
+            ),
             "cc->cache.extra_info.data"
         );
-        // SAFETY: `extra_info_data` is the checked, fully initialized
-        // `num_extra`-string run in cc's stable result arena.
-        cc.cache_view()
-            .extra_info_view()
-            .set(unsafe { List::from_raw_parts(extra_info_data, num_extra) });
 
         if let Some(tag_type) = tag_type {
             let type_ = xml_find_attrib(tag_type, c"Type");
@@ -1514,10 +1361,11 @@ pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Re
         }
 
         if let Some(tag_channels) = tag_channels {
-            // SAFETY: an empty run over the fresh zeroed push (or null on
-            // allocation failure, checked next).
-            unsafe { cc.set_channels(cc.tmp_view().push_zero(tag_channels.num_children()), 0) };
-            ufbxi_check_err!(cc.error_view(), !cc.channels().is_null(), "cc->channels");
+            let channels = cc
+                .tmp_view()
+                .push_zero_run::<CacheTmpChannel>(tag_channels.num_children());
+            ufbxi_check_err!(cc.error_view(), channels.is_some(), "cc->channels");
+            let channels = channels.unwrap();
 
             // C: `ufbxi_for(ufbxi_xml_tag, tag, tag_channels->children, tag_channels->num_children)`
             for tag in tag_channels.children_iter() {
@@ -1531,17 +1379,10 @@ pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Re
                 };
 
                 // C: `&cc->channels[cc->num_channels++]`
-                // SAFETY: at most one channel is appended per child tag, so
-                // `num_channels` stays within the `num_children`-element run
-                // pushed above; that fresh in-bounds slot is a live,
-                // arena-owned `ufbxi_cache_tmp_channel` in cc's `tmp` buffer,
-                // unmoved and write-capable for this iteration.
-                let channel: &CacheTmpChannelView =
-                    unsafe { CacheTmpChannelView::from_ptr(cc.channels().add(cc.num_channels())) };
-                // SAFETY: the slot just viewed is inside the zero-initialized
-                // `num_children`-element push, so the run grows by one valid
-                // element.
-                unsafe { cc.set_channels(cc.channels(), cc.num_channels() + 1) };
+                let num_channels: usize = cc.channels_view().count();
+                let channel: &CacheTmpChannelView = channels.at(num_channels);
+                cc.channels_view()
+                    .set_run(channels.subrun(0, num_channels + 1));
                 channel.name_view().set(name.value());
                 channel.interpretation_view().set(interpretation.value());
                 push_string_place_str(cc.string_pool_view(), channel.name_view(), false)?;
@@ -1575,10 +1416,7 @@ pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Re
         }
     }
 
-    // SAFETY: cc's `channels` pointer addresses the `num_channels` entries
-    // populated above (or is null with zero entries when no Channels tag).
-    let channels = unsafe { Run::from_raw_parts(cc.channels(), cc.num_channels()) };
-    cache_sort_tmp_channels(cc, channels)?;
+    cache_sort_tmp_channels(cc, Run::from_list(cc.channels_view()))?;
     Ok(())
 }
 
@@ -1591,9 +1429,8 @@ pub(crate) fn cache_load_xml(cc: &CacheContext) -> Result<(), Fail> {
     opts.ator = cc.ator_tmp();
     opts.read_fn = cc.stream_view().read_fn();
     opts.read_user = cc.stream_view().user();
-    opts.prefix = cc.pos();
-    // SAFETY: `pos..pos_end` is cc's buffered read window (one allocation).
-    opts.prefix_length = unsafe { to_size(cc.pos_end().offset_from(cc.pos())) };
+    opts.prefix = cc.window().as_ptr();
+    opts.prefix_length = cc.window().len();
     // SAFETY: `opts` is a valid local; the error out-pointer is cc's own
     // error storage via its raw-ptr getter.
     let doc: *mut XmlDocument = unsafe { load_xml(&raw mut opts, cc.error_mut_ptr()) };
@@ -1614,26 +1451,15 @@ pub(crate) fn cache_load_xml(cc: &CacheContext) -> Result<(), Fail> {
 // ufbx.c:24501-24524 `ufbxi_cache_load_file`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
-fn cache_load_file(cc: &CacheContext, filename: &[u8]) -> Result<(), Fail> {
-    // SAFETY: `filename` is borrowed for this call and the place is interned
-    // (copied) on the next line, before the borrow ends.
-    cc.set_stream_filename(unsafe { String::new_c(filename.as_ptr(), filename.len()) });
+fn cache_load_file(cc: &CacheContext, filename: String) -> Result<(), Fail> {
+    cc.set_stream_filename(filename);
     push_string_place_str(cc.string_pool_view(), cc.stream_filename_view(), false)?;
 
     // Assume all files have at least 16 bytes of header
-    let Some(read_fn) = cc.stream_view().read_fn() else {
+    if cc.stream_view().read_fn().is_none() {
         ufbxi_fail_err_msg!(cc.error_view(), "cc->stream.read_fn", "IO error");
-    };
-    // SAFETY: the destination is `cc`'s own buffer, which is larger than the
-    // 16-byte header read here. The raw callback is responsible for honoring
-    // that destination length and its own `user` pointer.
-    let magic_len: usize = unsafe {
-        read_fn(
-            cc.stream_view().user(),
-            cc.buffer_mut_ptr() as *mut c_void,
-            16,
-        )
-    };
+    }
+    let magic_len: usize = cc.stream_view().read(cc.buffer_run().subrun(0, 16));
     ufbxi_check_err_msg!(
         cc.error_view(),
         magic_len <= 16,
@@ -1646,15 +1472,11 @@ fn cache_load_file(cc: &CacheContext, filename: &[u8]) -> Result<(), Fail> {
         "Truncated file",
         "magic_len == 16"
     );
-    // SAFETY: `cc`'s buffer is larger than the 16-byte header, so the window
-    // is a prefix of that buffer.
-    unsafe { cc.set_window(cc.buffer_ptr(), cc.buffer_ptr().add(16)) };
+    cc.set_window(16);
 
     cc.set_file_offset(0);
 
-    // SAFETY: the checks above established that the read filled 16 bytes of
-    // `cc`'s buffer.
-    let magic = unsafe { crate::prelude::slice_from_ptr(cc.buffer_ptr(), 16) };
+    let magic: [u8; 16] = core::array::from_fn(|i| cc.buffer_run().copy_at(i));
     if crate::native::error::memcmp(&magic[..11], b"POINTCACHE2") == 0 {
         cache_load_pc2(cc)?;
     } else if crate::native::error::memcmp(&magic[..4], b"FOR4") == 0
@@ -1669,59 +1491,35 @@ fn cache_load_file(cc: &CacheContext, filename: &[u8]) -> Result<(), Fail> {
 }
 
 // ufbx.c:24526-24542 `ufbxi_cache_try_open_file`
-///
-/// # Safety
-/// `filename` must be a live run of `filename.length` readable bytes that is
-/// also NUL-terminated at index `filename.length` — the `strlen` regression
-/// assert and the `open_file` callback both read it as a C string, an
-/// obligation `String`'s `{ data, length }` pair cannot express.
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
-pub(crate) unsafe fn cache_try_open_file(
+pub(crate) fn cache_try_open_file(
     cc: &CacheContext,
     filename: String,
     original_filename: Option<&View<crate::prelude::Blob, Const>>,
     p_found: &mut bool,
 ) -> Result<(), Fail> {
-    // SAFETY: `stream_mut_ptr` addresses `cc`'s own `RawStream` field, so one
-    // `RawStream` worth of bytes is writable there.
-    unsafe { core::ptr::write_bytes(cc.stream_mut_ptr(), 0, 1) };
+    cc.stream_view().write_value(RawStream::default());
     // SAFETY: `filename.data` is a NUL-terminated buffer at every caller —
     // either the `ufbxi_snprintf!`-formatted `name_buf` of
     // `cache_load_frame_files` or the explicitly NUL-terminated arena copy from
     // `cache_load_imp` — so `strlen` stops within `length` bytes.
     ufbxi_regression_assert!(unsafe { strlen(filename.data) } == filename.length);
-    // SAFETY: the callback and stream pointers address `cc`'s own fields, and
-    // `filename.data`/`.length` is a live, NUL-terminated caller buffer (the
-    // formatted `name_buf` or the arena copy) — `open_file`'s contract. The
-    // allocator view is minted from `cc.ator_tmp`, the live temp allocator `cc`
-    // loads through (cc construction stores it and outlives the load).
-    if !unsafe {
-        open_file(
-            cc.open_file_cb_ptr(),
-            cc.stream_mut_ptr(),
-            filename.data,
-            filename.length,
-            original_filename,
-            AllocatorView::from_ptr_opt(cc.ator_tmp()),
-            OpenFileType::GeometryCache,
-        )
-    } {
+    if !open_file(
+        cc.open_file_cb_view(),
+        cc.stream_view(),
+        filename,
+        original_filename,
+        Some(cc.ator_tmp_view()),
+        OpenFileType::GeometryCache,
+    ) {
         return Ok(());
     }
 
-    // SAFETY: the function contract makes `filename.data` readable for
-    // `filename.length` bytes; the slice is only used during this call.
-    let filename_bytes = unsafe { slice_from_ptr(filename.data, filename.length) };
-    let ok = cache_load_file(cc, filename_bytes);
+    let ok = cache_load_file(cc, filename);
     *p_found = true;
 
-    if let Some(close_fn) = cc.stream_view().close_fn() {
-        // SAFETY: the C-callback contract — `close_fn` came from the stream
-        // `open_file` opened above, and is invoked once with that stream's own
-        // `user` pointer.
-        unsafe { close_fn(cc.stream_view().user()) };
-    }
+    cc.stream_view().close();
 
     ok
 }
@@ -1743,8 +1541,9 @@ pub(crate) fn cache_load_frame_files(cc: &CacheContext) -> Result<(), Fail> {
 
     // Ensure worst case space for `path/filenameFrame123Tick456.mcx`
     let name_buf_len: usize = cc.xml_filename_view().length().wrapping_add(64);
-    let name_buf: *mut u8 = cc.tmp_view().push(name_buf_len);
-    ufbxi_check_err!(cc.error_view(), !name_buf.is_null(), "name_buf");
+    let name_buf = cc.tmp_view().push_run::<u8>(name_buf_len);
+    ufbxi_check_err!(cc.error_view(), name_buf.is_some(), "name_buf");
+    let name_buf: Run<'_, u8> = name_buf.unwrap();
 
     // Find the prefix before `.xml`
     let mut prefix_len: usize = cc.xml_filename_view().length();
@@ -1756,51 +1555,35 @@ pub(crate) fn cache_load_frame_files(cc: &CacheContext) -> Result<(), Fail> {
         }
         i -= 1;
     }
-    // SAFETY: `prefix_len <= length` and `name_buf` holds `length + 64` bytes
-    // (the fresh non-null push above), so both source and destination ranges
-    // are in bounds and disjoint.
-    unsafe { core::ptr::copy_nonoverlapping(cc.xml_filename_view().data(), name_buf, prefix_len) };
-
-    // C: `suffix_data`/`suffix_len`, the rest of `name_buf` after the prefix.
-    // Reborrowed per use: `filename` reads the same buffer in between.
+    name_buf
+        .subrun(0, prefix_len)
+        .copy_from_slice(&cc.xml_filename_view().bytes()[..prefix_len]);
+    // C: `snprintf(name_buf + prefix_len, name_buf_len - prefix_len, ...)`
     let suffix = || {
-        // SAFETY: `prefix_len < name_buf_len`, in bounds of the push result,
-        // which nothing else accesses while a format call holds the slice.
-        unsafe {
-            let suffix_data: *mut u8 = name_buf.add(prefix_len);
-            let suffix_len: usize = name_buf_len - prefix_len;
-            core::ptr::write_bytes(suffix_data, 0, suffix_len);
-            core::slice::from_raw_parts_mut(suffix_data, suffix_len)
+        let suffix: Run<'_, u8> = name_buf.subrun(prefix_len, name_buf_len - prefix_len);
+        for i in 0..suffix.len() {
+            suffix.write_at(i, 0);
         }
+        unsafe { core::slice::from_raw_parts_mut(suffix.as_mut_ptr(), suffix.len()) }
     };
 
-    // C: `ufbx_string filename;` — both members are written before any read,
-    // and upstream carries no partial-init marker here. C sets `filename.data`
-    // once here and `filename.length` on every path below; the descriptor
-    // rides as a plain `ufbx_string` value (`String` is `Copy`, C's memcpy
-    // assignment), so no raw slot is needed.
-    // SAFETY: an empty descriptor over the fresh non-null `name_buf` push;
-    // each path below sets `length` to the bytes it formatted into that
-    // buffer.
-    let mut filename: String = unsafe { String::new_c(name_buf, 0) };
-
     if cc.xml_type() == CacheXmlType::SingleFile {
-        filename.length =
+        let filename_len: usize =
             prefix_len.wrapping_add(ufbxi_snprintf!(suffix(), ".%s", extension) as usize);
         let mut found: bool = false;
-        // SAFETY: `filename` is fully initialized by the writes above, and its
-        // `data` addresses the `name_buf` push result, NUL-terminated by the
-        // `snprintf` above — the contract `cache_try_open_file` takes it under.
-        unsafe { cache_try_open_file(cc, filename, None, &mut found)? };
+        cache_try_open_file(
+            cc,
+            String::from_run(name_buf, filename_len),
+            None,
+            &mut found,
+        )?
     } else if cc.xml_type() == CacheXmlType::FilePerFrame {
         let mut lowest_time: u32 = 0;
         loop {
             // Find the first `time >= lowest_time` value that has data in some channel
             let mut time: u32 = u32::MAX;
             // C: `ufbxi_for(ufbxi_cache_tmp_channel, chan, cc->channels, cc->num_channels)`
-            // SAFETY: `cc.channels` is a contiguous `push_zero` run of
-            // `cc.num_channels` `CacheTmpChannel`, stable for this load.
-            let chans = unsafe { SliceViewIter::from_raw_parts(cc.channels(), cc.num_channels()) };
+            let chans = Run::from_list(cc.channels_view()).iter();
             for chan in chans {
                 if !chan.try_load() || chan.consecutive_fails() > 10 {
                     continue;
@@ -1835,33 +1618,33 @@ pub(crate) fn cache_load_frame_files(cc: &CacheContext) -> Result<(), Fail> {
             let frame: u32 = time / cc.xml_ticks_per_frame();
             let tick: u32 = time % cc.xml_ticks_per_frame();
             let mut found: bool = false;
-            // SAFETY: same contract as the SingleFile arm — formats into the
-            // remaining `suffix_len` bytes of `name_buf`, then reads the fully
-            // initialized `filename`.
-            unsafe {
-                if tick == 0 {
-                    filename.length = prefix_len.wrapping_add(ufbxi_snprintf!(
+
+            let filename_len: usize = if tick == 0 {
+                prefix_len.wrapping_add(ufbxi_snprintf!(
                         suffix(),
                         "Frame%u.%s",
                         frame,
                         extension
-                    ) as usize);
-                } else {
-                    filename.length = prefix_len.wrapping_add(ufbxi_snprintf!(
-                        suffix(),
-                        "Frame%uTick%u.%s",
-                        frame,
-                        tick,
-                        extension
-                    ) as usize);
-                }
-                cache_try_open_file(cc, filename, None, &mut found)?;
-            }
+                    ) as usize)
+            } else {
+                prefix_len.wrapping_add(ufbxi_snprintf!(
+                    suffix(),
+                    "Frame%uTick%u.%s",
+                    frame,
+                    tick,
+                    extension
+                ) as usize)
+            };
+            cache_try_open_file(
+                cc,
+                String::from_run(name_buf, filename_len),
+                None,
+                &mut found,
+            )?;
 
             // Update channel status
             // C: `ufbxi_for(ufbxi_cache_tmp_channel, chan, cc->channels, cc->num_channels)`
-            // SAFETY: same contiguous `cc.channels` run as above.
-            let chans = unsafe { SliceViewIter::from_raw_parts(cc.channels(), cc.num_channels()) };
+            let chans = Run::from_list(cc.channels_view()).iter();
             for chan in chans {
                 if chan.current_time() == time {
                     chan.set_consecutive_fails(if found {
@@ -1947,78 +1730,58 @@ static CACHE_INTERPRETATION_NAMES: [CacheInterpretationName; 3] = [
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
 pub(crate) fn cache_setup_channels(cc: &CacheContext) -> Result<(), Fail> {
-    let mut tmp_chan: *mut CacheTmpChannel = cc.channels();
-    let tmp_end: *mut CacheTmpChannel = add_ptr(tmp_chan, cc.num_channels());
+    // C walks `tmp_chan` up to `tmp_end`.
+    let tmp_channels: Run<'_, CacheTmpChannel> = Run::from_list(cc.channels_view());
+    let mut tmp_chan: usize = 0;
+    let frames: Run<'_, CacheFrame> = Run::from_list(cc.cache_view().frames_view());
 
     let mut begin: usize = 0;
     let mut num_channels: usize = 0;
-    while begin < cc.cache_view().frames_view().count() {
-        // SAFETY: `begin < count` (loop guard) and `end` is bounds-checked
-        // before every deref, so the group scan stays inside the cache's
-        // materialized frames run.
-        let (frame, end) = unsafe {
-            let frame: *mut CacheFrame =
-                (cc.cache_view().frames_view().data() as *mut CacheFrame).add(begin);
-            let mut end: usize = begin + 1;
-            while end < cc.cache_view().frames_view().count()
-                && (*(cc.cache_view().frames_view().data() as *mut CacheFrame).add(end))
-                    .channel
-                    .data
-                    == (*frame).channel.data
-            {
-                end += 1;
-            }
-            (frame, end)
-        };
+    while begin < frames.len() {
+        let frame: &CacheFrameView = frames.at(begin);
+        let mut end: usize = begin + 1;
+        while end < frames.len()
+            && frames.at(end).channel_view().data() == frame.channel_view().data()
+        {
+            end += 1;
+        }
 
         let chan = cc.tmp_stack_view().push_zero_one::<CacheChannel>();
         ufbxi_check_err!(cc.error_view(), chan.is_some(), "chan");
         let chan = chan.unwrap();
 
-        // SAFETY: `frame` heads the group's `end - begin` contiguous frames of
-        // the cache's materialized run (bounds-checked above), so its interned
-        // `channel` descriptor is readable and the list it publishes is valid;
-        // `tmp_chan` walks cc's own channels run bounds-checked against
-        // `tmp_end`; the interned channel-name Strings satisfy
-        // `str_less`/`str_equal`; `name` walks the static
-        // `CACHE_INTERPRETATION_NAMES` table and stops at its
-        // one-past-the-end pointer.
-        unsafe {
-            chan.name_view().set((*frame).channel);
-            chan.interpretation_name_view().set(EMPTY_STRING.0);
-            // C writes `chan->frames.data` then `chan->frames.count`; the pair
-            // is published as one descriptor.
-            chan.frames_view()
-                .set(List::from_raw_parts(frame, end - begin));
+        chan.name_view().set(frame.channel_view().value());
+        chan.interpretation_name_view().set(EMPTY_STRING.0);
+        // C: `chan->frames.data = frame; chan->frames.count = end - begin;`
+        chan.frames_view()
+            .set_run(frames.subrun(begin, end - begin));
 
-            while tmp_chan < tmp_end
-                && str_less((*tmp_chan).name.as_bytes(), chan.name_view().bytes())
-            {
-                tmp_chan = tmp_chan.add(1);
-            }
-            if tmp_chan < tmp_end
-                && str_equal((*tmp_chan).name.as_bytes(), chan.name_view().bytes())
-            {
-                chan.interpretation_name_view()
-                    .set((*tmp_chan).interpretation);
-            }
+        while tmp_chan < tmp_channels.len()
+            && str_less(
+                tmp_channels.at(tmp_chan).name_view().bytes(),
+                chan.name_view().bytes(),
+            )
+        {
+            tmp_chan += 1;
+        }
+        if tmp_chan < tmp_channels.len()
+            && str_equal(
+                tmp_channels.at(tmp_chan).name_view().bytes(),
+                chan.name_view().bytes(),
+            )
+        {
+            chan.interpretation_name_view()
+                .set(tmp_channels.at(tmp_chan).interpretation());
+        }
 
-            if (*frame).file_format == CacheFileFormat::Pc2 {
-                chan.set_interpretation(CacheInterpretation::VertexPosition);
-            } else {
-                // C: `ufbxi_for(const ufbxi_cache_interpretation_name, name, ufbxi_cache_interpretation_names, ufbxi_arraycount(...))`
-                // The patterns are NUL-terminated literals in a static array.
-                let mut name: *const CacheInterpretationName = CACHE_INTERPRETATION_NAMES.as_ptr();
-                let name_end: *const CacheInterpretationName =
-                    name.add(CACHE_INTERPRETATION_NAMES.len());
-                while name != name_end {
-                    // `interpretation_name` is either the empty string or an
-                    // interned pool string — a readable span of its own length.
-                    if r#match(chan.interpretation_name_view().bytes(), (*name).pattern) {
-                        chan.set_interpretation((*name).interpretation);
-                        break;
-                    }
-                    name = name.add(1);
+        if frame.file_format() == CacheFileFormat::Pc2 {
+            chan.set_interpretation(CacheInterpretation::VertexPosition);
+        } else {
+            // C: `ufbxi_for(const ufbxi_cache_interpretation_name, name, ufbxi_cache_interpretation_names, ufbxi_arraycount(...))`
+            for name in &CACHE_INTERPRETATION_NAMES {
+                if r#match(chan.interpretation_name_view().bytes(), name.pattern) {
+                    chan.set_interpretation(name.interpretation);
+                    break;
                 }
             }
         }
@@ -2033,16 +1796,7 @@ pub(crate) fn cache_setup_channels(cc: &CacheContext) -> Result<(), Fail> {
         }
         chan.set_mirror_axis(mirror_axis);
         chan.set_scale_factor(scale_factor);
-        // C: `ufbxi_for_list(ufbx_cache_frame, f, chan->frames)`
-        // SAFETY: `chan->frames` is the contiguous `end - begin` slice of the
-        // materialized frames run, stable here.
-        let frames = unsafe {
-            SliceViewIter::from_raw_parts(
-                chan.frames_view().data() as *mut CacheFrame,
-                chan.frames_view().count(),
-            )
-        };
-        for f in frames {
+        for f in Run::from_list(chan.frames_view()).iter() {
             f.set_mirror_axis(mirror_axis);
             f.set_scale_factor(scale_factor);
         }
@@ -2053,19 +1807,15 @@ pub(crate) fn cache_setup_channels(cc: &CacheContext) -> Result<(), Fail> {
 
     // Pops the `num_channels` channels pushed above from cc's tmp stack into
     // cc's result buffer.
-    let channels_data: *mut CacheChannel = cc
-        .result_view()
-        .push_pop::<CacheChannel>(cc.tmp_stack_view(), num_channels);
     ufbxi_check_err!(
         cc.error_view(),
-        !channels_data.is_null(),
+        cc.cache_view().channels_view().push_pop(
+            cc.result_view(),
+            cc.tmp_stack_view(),
+            num_channels
+        ),
         "cc->cache.channels.data"
     );
-    // SAFETY: `channels_data` is the checked, fully initialized
-    // `num_channels`-channel run in cc's stable result arena.
-    cc.cache_view()
-        .channels_view()
-        .set(unsafe { List::from_raw_parts(channels_data, num_channels) });
 
     Ok(())
 }
@@ -2102,31 +1852,19 @@ unsafe fn cache_load_imp(
     // Make sure the filename we pass to `open_file_fn()` is NULL-terminated.
     // The filename run is caller-owned or interned storage, distinct from the
     // temporary buffer grown below.
-    let filename_data: *mut u8 = cc.tmp_view().push(filename.len().wrapping_add(1));
-    ufbxi_check_err!(cc.error_view(), !filename_data.is_null(), "filename_data");
-    // SAFETY: `filename_data` is a fresh non-null `len + 1` byte arena
-    // allocation (checked above), distinct from the borrowed `filename` run.
-    let filename_copy = unsafe {
-        let filename_copy = Run::<u8>::from_raw_parts(filename_data, filename.len() + 1);
-        core::ptr::copy_nonoverlapping(
-            filename.as_ptr(),
-            filename_copy.as_mut_ptr(),
-            filename.len(),
-        );
-        filename_copy
-    };
+    let filename_data = cc.tmp_view().push_run::<u8>(filename.len().wrapping_add(1));
+    ufbxi_check_err!(cc.error_view(), filename_data.is_some(), "filename_data");
+    let filename_copy: Run<'_, u8> = filename_data.unwrap();
+    filename_copy
+        .subrun(0, filename.len())
+        .copy_from_slice(filename);
     filename_copy.write_at(filename.len(), b'\0');
-    // SAFETY: `filename_data` is the tmp copy written above: `filename.len()`
-    // bytes plus the NUL.
-    let filename_copy: String = unsafe { String::new_c(filename_data, filename.len()) };
+    let filename_copy: String = String::from_run(filename_copy, filename.len());
 
     let mut found: bool = false;
-    // SAFETY: `filename_copy` is the NUL-terminated arena copy built just
-    // above.
-    unsafe { cache_try_open_file(cc, filename_copy, None, &mut found)? };
+    cache_try_open_file(cc, filename_copy, None, &mut found)?;
     if !found {
-        // SAFETY: the borrowed filename is readable for its full length.
-        unsafe { set_err_info(Some(cc.error_view()), filename.as_ptr(), filename.len()) };
+        set_err_info(Some(cc.error_view()), filename);
         ufbxi_fail_err_msg!(cc.error_view(), "open_file_fn()", "File not found");
     }
 
@@ -2135,19 +1873,13 @@ unsafe fn cache_load_imp(
     cache_load_frame_files(cc)?;
 
     let num_frames: usize = cc.tmp_stack_view().num_items();
-    let frames_data: *mut CacheFrame = cc
-        .result_view()
-        .push_pop::<CacheFrame>(cc.tmp_stack_view(), num_frames);
     ufbxi_check_err!(
         cc.error_view(),
-        !frames_data.is_null(),
+        cc.cache_view()
+            .frames_view()
+            .push_pop(cc.result_view(), cc.tmp_stack_view(), num_frames),
         "cc->cache.frames.data"
     );
-    // SAFETY: `frames_data` is the checked, fully initialized
-    // `num_frames`-frame run in cc's stable result arena.
-    cc.cache_view()
-        .frames_view()
-        .set(unsafe { List::from_raw_parts(frames_data, num_frames) });
 
     cache_sort_frames(cc, Run::from_list(cc.cache_view().frames_view()))?;
     cache_setup_channels(cc)?;
@@ -2210,7 +1942,7 @@ unsafe fn cache_load(cc: &CacheContext, filename: &[u8]) -> *mut GeometryCache {
     // `cc`'s own, each paired with that allocator and freed once; the context is
     // not used for allocation afterwards.
     unsafe {
-        let ator_tmp = AllocatorView::from_ptr_opt(cc.ator_tmp());
+        let ator_tmp = Some(cc.ator_tmp_view());
         free::<u8>(ator_tmp, cc.name_buf(), cc.name_cap());
         free::<u8>(ator_tmp, cc.tmp_arr(), cc.tmp_arr_size());
     }
@@ -2224,7 +1956,7 @@ unsafe fn cache_load(cc: &CacheContext, filename: &[u8]) -> *mut GeometryCache {
         // SAFETY: `cc.ator_tmp()` is that same live temp allocator, owned by
         // `cc` alone here and unmoved for the duration of the call; this is its
         // single, final teardown.
-        unsafe { free_ator(AllocatorView::from_ptr(cc.ator_tmp())) };
+        unsafe { free_ator(cc.ator_tmp_view()) };
     }
 
     if let Ok(finished_imp) = result {
@@ -2293,11 +2025,10 @@ pub(crate) unsafe fn load_geometry_cache(
     // the same allocator before the local goes out of scope.
     unsafe { cc.set_ator_tmp(&raw mut ator_tmp) };
 
-    // SAFETY: `&opts` is a live local; the read copies this plain-data struct,
-    // which stays valid to use afterwards.
-    cc.set_opts(unsafe { core::ptr::read(&raw const opts) });
+    let open_file_cb = opts.open_file_cb;
+    cc.set_opts(opts);
 
-    cc.set_open_file_cb(opts.open_file_cb);
+    cc.set_open_file_cb(open_file_cb);
 
     // SAFETY: the pool and error sink are fields of the same live, unmoved
     // cache context; the error field remains write-capable for the pool's use.
@@ -2309,7 +2040,7 @@ pub(crate) unsafe fn load_geometry_cache(
     unsafe {
         map_init(
             cc.string_pool_view().map_view(),
-            AllocatorView::from_ptr(cc.ator_tmp()),
+            cc.ator_tmp_view(),
             map_cmp_string,
             core::ptr::null_mut(),
         );
@@ -2329,8 +2060,9 @@ pub(crate) unsafe fn load_geometry_cache(
     // together, while failure frees the buffer before the allocator.
     unsafe { cc.result_view().set_ator(cc.ator_result_mut_ptr()) };
 
-    cc.set_frames_per_second(if opts.frames_per_second > 0.0 {
-        opts.frames_per_second
+    let frames_per_second = cc.opts_view().frames_per_second();
+    cc.set_frames_per_second(if frames_per_second > 0.0 {
+        frames_per_second
     } else {
         30.0
     });
@@ -2349,9 +2081,7 @@ pub(crate) unsafe fn load_geometry_cache(
     } else {
         // C copies `cc`'s error — already `fix_error_type`d by `cache_load` —
         // into the caller's slot; the `Result` shape carries it by value.
-        // SAFETY: `error_mut_ptr` addresses `cc`'s own live `Error`; `Error` is
-        // plain data, so the bitwise read duplicates it without a double-free.
-        Err(unsafe { core::ptr::read(cc.error_mut_ptr()) })
+        Err(cc.error_view().copied())
     }
 }
 
@@ -2599,9 +2329,7 @@ pub(crate) fn load_external_cache(uc: &Context, file: &ExternalFileView) -> Resu
     let mut cache: *mut GeometryCache = unsafe { cache_load(&cc, file.filename_view().bytes()) };
     if cache.is_null() {
         if cc.error_view().type_() == ErrorType::FileNotFound {
-            // SAFETY: `error_mut_ptr` addresses `cc`'s own `Error` field, so
-            // one `Error` worth of bytes is writable there.
-            unsafe { core::ptr::write_bytes(cc.error_mut_ptr(), 0, 1) };
+            cc.error_view().set_zero();
             // SAFETY: a scene-owned failed attempt leaves the borrowed
             // allocators active for this retry; the error was cleared above.
             cache = unsafe { cache_load(&cc, file.absolute_filename_view().bytes()) };
@@ -2641,10 +2369,7 @@ pub(crate) fn load_external_cache(uc: &Context, file: &ExternalFileView) -> Resu
             }
         }
 
-        // SAFETY: both pointers address their context's own `Error` field —
-        // distinct objects — and `Error` is plain data, so the read leaves
-        // `cc`'s copy usable (it is not read again).
-        unsafe { core::ptr::write(uc.error_mut_ptr(), core::ptr::read(cc.error_mut_ptr())) };
+        uc.error_view().write_value(cc.error_view().copied());
         return Err(Fail::unrecorded());
     }
 
@@ -2743,69 +2468,54 @@ pub(crate) fn load_external_files(uc: &Context) -> Result<(), Fail> {
 
     // Patch the loaded files
     // C: `ufbxi_for_ptr_list(ufbx_cache_file, p_cache, uc->scene.cache_files)`
-    // SAFETY: same stored `cache_files` run as above. Each non-null external
-    // data pointer was produced by `load_external_cache` and remains retained
-    // by the scene before it is wrapped as a `Ref`.
-    unsafe {
-        for cache in uc.scene_view().cache_files_view().iter() {
-            let file = find_external_file(
-                files,
-                ExternalFileType::GeometryCache,
-                cache.filename_view().bytes(),
+    for cache in uc.scene_view().cache_files_view().iter() {
+        let file = find_external_file(
+            files,
+            ExternalFileType::GeometryCache,
+            cache.filename_view().bytes(),
+        );
+        if let Some(file) = file.filter(|file| !file.data().is_null()) {
+            cache.set_external_cache(
+                // SAFETY: `load_external_cache` stored a retained cache here.
+                Some(unsafe { Ref::from_ptr(file.data() as *mut GeometryCache) }),
             );
-            if let Some(file) = file.filter(|file| !file.data().is_null()) {
-                cache.set_external_cache(Some(Ref::from_ptr(file.data() as *mut GeometryCache)));
-            }
         }
     }
 
     // Patch the geometry deformers
     // C: `ufbxi_for_ptr_list(ufbx_cache_deformer, p_deformer, uc->scene.cache_deformers)`
-    // SAFETY: walking the stored `cache_deformers` element-pointer run of the
-    // uc-owned scene; every element pointer addresses a live, write-capable
-    // arena element, and every deref below is either a resolved reference
-    // (`Option<Ref>` field, matched `Some`) or an in-bounds element of the
-    // deformer's channel list (`count == 1` fast path / lower-bound hit
-    // `ix < count`).
-    unsafe {
-        for deformer in uc.scene_view().cache_deformers_view().iter() {
-            let cache_view: Option<&View<GeometryCache>> = deformer
-                .file_view()
-                .and_then(|file_view| file_view.external_cache_view());
-            let Some(cache_view) = cache_view else {
-                continue;
-            };
-            // `cache_view` views the file's retained external cache, which the
-            // scene keeps alive for the deformer that stores the ref (`to_ref`
-            // contract).
-            deformer.set_external_cache(Some(cache_view.to_ref()));
-            let channels = Run::from_list(cache_view.channels_list_view());
+    for deformer in uc.scene_view().cache_deformers_view().iter() {
+        let cache_view: Option<&View<GeometryCache>> = deformer
+            .file_view()
+            .and_then(|file_view| file_view.external_cache_view());
+        let Some(cache_view) = cache_view else {
+            continue;
+        };
+        // `cache_view` views the file's retained external cache, which the
+        // scene keeps alive for the deformer that stores the ref (`to_ref`
+        // contract).
+        deformer.set_external_cache(Some(unsafe { cache_view.to_ref() }));
+        let channels = Run::from_list(cache_view.channels_list_view());
 
-            // HACK: It seems like channels may be connected even if the name is wrong
-            // and they work when exporting from Marvelous to Maya...
-            if channels.len() == 1 {
-                deformer.set_external_channel(Some(channels.at(0).to_ref()));
-            } else {
-                let channel: String = deformer.channel();
-                // C: `size_t ix = SIZE_MAX;` — pre-initialized because
-                // `ufbxi_macro_lower_bound_eq` does NOT write the out-param on a miss.
-                let mut ix: usize = usize::MAX;
-                macro_lower_bound_eq(
-                    16,
-                    &mut ix,
-                    0,
-                    channels.len(),
-                    |channel_ix| {
-                        str_less(
-                            channels.at(channel_ix).name_view().bytes(),
-                            channel.as_bytes(),
-                        )
-                    },
-                    |channel_ix| channels.at(channel_ix).name().data == channel.data,
-                );
-                if ix != usize::MAX {
-                    deformer.set_external_channel(Some(channels.at(ix).to_ref()));
-                }
+        // HACK: It seems like channels may be connected even if the name is wrong
+        // and they work when exporting from Marvelous to Maya...
+        if channels.len() == 1 {
+            deformer.set_external_channel(Some(unsafe { channels.at(0).to_ref() }));
+        } else {
+            let channel: &StringView = deformer.channel_view();
+            // C: `size_t ix = SIZE_MAX;` — pre-initialized because
+            // `ufbxi_macro_lower_bound_eq` does NOT write the out-param on a miss.
+            let mut ix: usize = usize::MAX;
+            macro_lower_bound_eq(
+                16,
+                &mut ix,
+                0,
+                channels.len(),
+                |channel_ix| str_less(channels.at(channel_ix).name_view().bytes(), channel.bytes()),
+                |channel_ix| channels.at(channel_ix).name().data == channel.data(),
+            );
+            if ix != usize::MAX {
+                deformer.set_external_channel(Some(unsafe { channels.at(ix).to_ref() }));
             }
         }
     }

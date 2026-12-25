@@ -96,9 +96,7 @@ use crate::native::error::{
     strlen, ufbxi_panicf, ufbxi_snprintf, EMPTY_CHAR, ERROR_INFO_LENGTH, ERROR_STACK_MAX_DEPTH,
 };
 #[cfg(feature = "geometry-cache")]
-use crate::native::platform::{min64, to_size, MAX_SKIP_SIZE};
-#[cfg(feature = "baking")]
-use crate::native::read::ref_ptr;
+use crate::native::platform::{min64, MAX_SKIP_SIZE};
 use crate::native::thread::{ThreadPool, ThreadPoolView};
 use crate::native::view::{view_project, view_read_shared};
 use crate::native::view::{Const, Mode, Mut, Run, View};
@@ -511,7 +509,7 @@ pub(crate) unsafe fn open_file_ctx(
         // for its own flag only when non-null) is null-or-live per the contract.
         stdio_open(
             &fc,
-            stream,
+            crate::prelude::RawStreamView::from_ptr(stream),
             path,
             path_len,
             if !opts.is_null() {
@@ -546,27 +544,10 @@ pub(crate) unsafe fn open_memory_ctx(
     data_size: usize,
     opts: *const RawOpenMemoryOpts,
 ) -> Result<(), Error> {
-    let mut local_opts = MaybeUninit::<RawOpenMemoryOpts>::uninit(); // ufbxi_uninit
-    let mut opts = opts;
-    if opts.is_null() {
-        // SAFETY: `local_opts` is this frame's own uninitialized storage; the
-        // write zero-fills exactly its `RawOpenMemoryOpts` byte extent.
-        unsafe {
-            core::ptr::write_bytes(
-                local_opts.as_mut_ptr() as *mut u8,
-                0,
-                size_of::<RawOpenMemoryOpts>(),
-            );
-        }
-        opts = local_opts.as_ptr();
-    }
-    // SAFETY: `opts` is now non-null — either the caller's live, initialized
-    // `RawOpenMemoryOpts` (this `unsafe fn`'s contract) or the `local_opts`
-    // storage the branch above zero-filled over its whole byte extent, which is a
-    // valid all-zero value living for the rest of this frame. The C treats it as
-    // `const` throughout, so this single shared borrow covers every `opts->...`
-    // read below and the reads themselves are then safe.
-    let opts_ref: &RawOpenMemoryOpts = unsafe { &*opts };
+    // C: a zeroed `local_opts` stands in for a NULL `opts`.
+    let local_opts: RawOpenMemoryOpts = crate::native::zeroed::zeroed(); // ufbxi_uninit
+                                                                         // SAFETY: a non-null `opts` is the caller's live options struct.
+    let opts_ref: &RawOpenMemoryOpts = unsafe { opts.as_ref() }.unwrap_or(&local_opts);
     ufbx_assert!(opts_ref._begin_zero == 0 && opts_ref._end_zero == 0);
 
     // C: `ufbxi_file_context fc; // ufbxi_uninit`
@@ -590,63 +571,46 @@ pub(crate) unsafe fn open_memory_ctx(
         return unsafe { end_file_context(&fc, false) };
     }
 
-    let mem = memory as *mut MemoryStream;
-    // SAFETY: `mem` is the just-allocated block of `self_size >= sizeof header`
-    // bytes; the write zero-fills exactly the `MemoryStream` header extent.
-    unsafe { core::ptr::write_bytes(mem as *mut u8, 0, size_of::<MemoryStream>()) };
-
-    // SAFETY: `mem` is the live allocated `MemoryStream`; writing its own fields,
-    // in C's order, from the options read through the shared `opts_ref` borrow.
-    unsafe {
-        (*mem).size = data_size;
-        (*mem).self_size = self_size;
-        (*mem).close_cb = opts_ref.close_cb;
-    }
+    // SAFETY: the `self_size` bytes just allocated hold a `MemoryStream` header and its
+    // trailing `data_copy`; the allocation is 8-aligned and `MemoryStream` is `Zeroable`.
+    let mem: &View<MemoryStream> = unsafe {
+        core::ptr::write_bytes(memory, 0, size_of::<MemoryStream>());
+        View::<MemoryStream>::from_ptr(memory as *mut MemoryStream)
+    };
+    mem.set_size(data_size);
+    mem.set_self_size(self_size);
+    mem.set_close_cb(opts_ref.close_cb);
 
     if opts_ref.no_copy {
-        // SAFETY: live `mem`; writing its own `data` field.
-        unsafe {
-            (*mem).data = data;
-        }
+        mem.set_data(data);
     } else {
-        // C: `memcpy(mem->data_copy, data, data_size)` — the flexible array
-        // member starts right after the header (see `MemoryStream`).
-        // SAFETY: the allocation reserved `sizeof header + copy_size` bytes, so
-        // offsetting past the header lands within the same block.
-        let data_copy: *mut u8 = unsafe { (mem as *mut u8).add(size_of::<MemoryStream>()) };
-        // SAFETY: `data`/`data_size` describe the caller's live source block and
-        // `data_copy` the reserved `copy_size == data_size` tail of the block;
-        // the two regions are distinct allocations, hence non-overlapping.
-        unsafe { core::ptr::copy_nonoverlapping(data as *const u8, data_copy, data_size) };
-        // SAFETY: live `mem`; writing its own `data` field.
+        // SAFETY: `data` is the caller's `data_size` readable bytes, and as many follow the
+        // header in the allocation (`copy_size == data_size` on this path).
         unsafe {
-            (*mem).data = data_copy as *const c_void;
+            let data_copy: *mut u8 = memory.add(size_of::<MemoryStream>());
+            core::ptr::copy_nonoverlapping(data as *const u8, data_copy, data_size);
+            mem.set_data(data_copy as *const c_void);
         }
     }
 
     // Transplant the allocator in the result blob
     if !fc.parent_ator().is_null() {
-        // SAFETY: live `mem`; writing its own `parent_ator` field.
-        unsafe {
-            (*mem).parent_ator = fc.parent_ator();
-        }
+        mem.set_parent_ator(fc.parent_ator());
     } else {
-        // SAFETY: the raw field address identifies initialized, writable
-        // allocator storage inside the live, unmoved `mem`. It remains valid
-        // through `end_file_context()`, which writes the allocator state owning
-        // the stream block into it; `memory_close()` copies that embedded state
-        // before releasing the block.
-        unsafe { fc.set_parent_ator(&raw mut (*mem).local_ator) };
+        // SAFETY: `local_ator` lives in the stream's own allocation until `memory_close`;
+        // `end_file_context` writes the allocator state owning that allocation into it.
+        unsafe { fc.set_parent_ator(mem.local_ator_view().get()) };
     }
 
-    // SAFETY: `stream` is the caller's live out-stream; writing its own fields.
-    unsafe {
-        (*stream).read_fn = Some(memory_read);
-        (*stream).skip_fn = Some(memory_skip);
-        (*stream).size_fn = Some(memory_size);
-        (*stream).close_fn = Some(memory_close);
-        (*stream).user = mem as *mut c_void;
-    }
+    // SAFETY: `stream` is the caller's writable stream slot.
+    let stream = unsafe { crate::prelude::RawStreamView::from_ptr(stream) };
+    stream.write_value(RawStream {
+        read_fn: Some(memory_read),
+        skip_fn: Some(memory_skip),
+        size_fn: Some(memory_size),
+        close_fn: Some(memory_close),
+        user: memory as *mut c_void,
+    });
 
     // SAFETY: `fc` is the live file context.
     unsafe { end_file_context(&fc, true) }
@@ -674,11 +638,7 @@ pub(crate) unsafe fn load_memory(
     // SAFETY: the window is the caller's `size` readable bytes at `data` (this
     // fn's raw-pointer contract), live for the whole load; `yield_size` is
     // zero in the freshly zeroed context.
-    unsafe {
-        uc.set_data(data as *const u8);
-        uc.set_data_begin(uc.data());
-        uc.set_data_size(size);
-    }
+    unsafe { uc.set_window(data as *const u8, size) };
     uc.set_progress_bytes_total(size as u64);
     // SAFETY: `uc` is the initialized context; `opts` is null-or-live (sentinels
     // validated by the macro when non-null; `evaluate::load` zero-fills on null).
@@ -745,7 +705,13 @@ pub(crate) unsafe fn load_stdio_prefix(
     let mut stream: RawStream = crate::native::zeroed::zeroed();
     // SAFETY: `stream` is the fresh zeroed out-stream and `file_void` is the
     // caller's live `FILE*` handle (non-null, checked above).
-    unsafe { stdio_init(&raw mut stream, file_void, false) };
+    unsafe {
+        stdio_init(
+            crate::prelude::RawStreamView::from_mut(&mut stream),
+            file_void,
+            false,
+        )
+    };
     // SAFETY: `stream` is the just-initialized stdio stream, `prefix`/
     // `prefix_size` describe the caller's optional prefix block, and `opts` is
     // null-or-live per this fn's contract.
@@ -779,20 +745,16 @@ pub(crate) unsafe fn load_stream_prefix(
     // SAFETY: the window is the stream's `prefix_size` readable prefix bytes
     // (the `ufbx_stream` contract), live for the whole load; `yield_size` is
     // zero in the freshly zeroed context.
-    unsafe {
-        uc.set_data(prefix as *const u8);
-        uc.set_data_begin(uc.data());
-        uc.set_data_size(prefix_size);
-    }
+    unsafe { uc.set_window(prefix as *const u8, prefix_size) };
     // SAFETY: `stream` points at the caller's live `RawStream`; each read takes
     // one of its own callback/user fields.
-    unsafe {
-        uc.set_read_fn((*stream).read_fn);
-        uc.set_skip_fn((*stream).skip_fn);
-        uc.set_size_fn((*stream).size_fn);
-        uc.set_close_fn((*stream).close_fn);
-        uc.set_read_user((*stream).user);
-    }
+    let stream: &View<RawStream, Const> = unsafe { View::<RawStream, Const>::from_ptr(stream) };
+    let stream: RawStream = stream.copied();
+    uc.set_read_fn(stream.read_fn);
+    uc.set_skip_fn(stream.skip_fn);
+    uc.set_size_fn(stream.size_fn);
+    uc.set_close_fn(stream.close_fn);
+    uc.set_read_user(stream.user);
 
     // SAFETY: `uc` is the initialized context; `opts` is null-or-live (sentinels
     // validated by the macro when non-null; `evaluate::load` zero-fills on null).
@@ -860,45 +822,41 @@ pub(crate) unsafe fn format_error(dst: *mut u8, dst_size: usize, error: *const E
 
     let mut offset: usize = 0;
 
+    // SAFETY: an error's non-null `description.data` and its `info` buffer are
+    // NUL-terminated.
+    let (description, info) = unsafe {
+        (
+            if !error.description_view().data().is_null() {
+                crate::native::printf::PrintArg::c_str(error.description_view().data())
+            } else {
+                crate::native::printf::PrintArg::from(b"Unknown error\0")
+            },
+            crate::native::printf::PrintArg::c_str(error.info_ptr()),
+        )
+    };
+
     {
         let num: i32;
         if error.info_length() > 0 && error.info_length() < ERROR_INFO_LENGTH {
-            // SAFETY: the description pointer is the
-            // error's own NUL-terminated span and `info_ptr()` its own inline
-            // buffer, of which `info_length < ERROR_INFO_LENGTH` bytes are
-            // printed; `ufbxi_snprintf!` honors the length cap.
-            num = unsafe {
-                ufbxi_snprintf!(
-                    &mut dst[offset..],
-                    "ufbx v%u.%u.%u error: %s (%.*s)\n",
-                    SOURCE_VERSION / 1000000,
-                    SOURCE_VERSION / 1000 % 1000,
-                    SOURCE_VERSION % 1000,
-                    if !error.description_view().data().is_null() {
-                        crate::native::printf::PrintArg::c_str(error.description_view().data())
-                    } else {
-                        crate::native::printf::PrintArg::from(b"Unknown error\0")
-                    },
-                    error.info_length() as i32,
-                    crate::native::printf::PrintArg::c_str(error.info_ptr()),
-                )
-            };
+            num = ufbxi_snprintf!(
+                &mut dst[offset..],
+                "ufbx v%u.%u.%u error: %s (%.*s)\n",
+                SOURCE_VERSION / 1000000,
+                SOURCE_VERSION / 1000 % 1000,
+                SOURCE_VERSION % 1000,
+                description,
+                error.info_length() as i32,
+                info,
+            );
         } else {
-            // SAFETY: as above, without the info span.
-            num = unsafe {
-                ufbxi_snprintf!(
-                    &mut dst[offset..],
-                    "ufbx v%u.%u.%u error: %s\n",
-                    SOURCE_VERSION / 1000000,
-                    SOURCE_VERSION / 1000 % 1000,
-                    SOURCE_VERSION % 1000,
-                    if !error.description_view().data().is_null() {
-                        crate::native::printf::PrintArg::c_str(error.description_view().data())
-                    } else {
-                        crate::native::printf::PrintArg::from(b"Unknown error\0")
-                    },
-                )
-            };
+            num = ufbxi_snprintf!(
+                &mut dst[offset..],
+                "ufbx v%u.%u.%u error: %s\n",
+                SOURCE_VERSION / 1000000,
+                SOURCE_VERSION / 1000 % 1000,
+                SOURCE_VERSION % 1000,
+                description,
+            );
         }
 
         if num > 0 {
@@ -1291,10 +1249,7 @@ pub(crate) fn get_compatible_matrix_for_normals<M: Mode>(node: Option<&View<Node
     };
 
     let mut geom_rot: Transform = IDENTITY_TRANSFORM;
-    // SAFETY: the pointer projects the viewed node's own transform. Read only
-    // its rotation leaf, matching C without broadening the initialized-read
-    // obligation to the whole transform.
-    geom_rot.rotation = unsafe { (*node.geometry_transform_ptr()).rotation };
+    geom_rot.rotation = node.geometry_transform_view().copied().rotation;
     let geom_rot_mat: Matrix = transform_to_matrix(View::<Transform, Const>::from_ref(&geom_rot));
 
     let node_to_world = node.node_to_world_view();
@@ -1314,39 +1269,16 @@ pub(crate) fn get_compatible_matrix_for_normals<M: Mode>(node: Option<&View<Node
 impl<M: Mode> View<AnimValue, M> {
     #[inline(always)]
     pub(crate) fn curve_view(&self, index: usize) -> Option<&View<AnimCurve, M>> {
-        assert!(index < 3);
-        // SAFETY: `index` is in bounds of the fixed three-slot array (checked
-        // above); the slot is read as niche-packed bare pointer bits, asserting
-        // only that leaf per this view's mint vouch.
-        let ptr: *mut AnimCurve = unsafe {
-            *(&raw const (*self.as_ptr()).curves)
-                .cast::<*mut AnimCurve>()
-                .add(index)
-        };
-        if ptr.is_null() {
-            None
-        } else {
-            // SAFETY: a non-null slot names a live curve element of the same
-            // scene as the viewed anim value, with the slot's stored provenance
-            // — adequate for `M` per the anim value's own mint.
-            Some(unsafe { View::mint(ptr) })
-        }
+        let curve: Option<Ref<AnimCurve>> = view_read_shared!(self, curves)[index];
+        curve.map(|curve| curve.view::<M>())
     }
 
     /// Slot `index` as the nullable raw pointer it stores, with no view minted
     /// over it — for sites that hand the pointer straight to a raw-contract fn
     /// (e.g. `translate_element`).
     #[inline(always)]
-    pub(crate) fn curve_ptr(&self, index: usize) -> *mut AnimCurve {
-        assert!(index < 3);
-        // SAFETY: `index` is in bounds of the fixed three-slot array (checked
-        // above); the slot is read as niche-packed bare pointer bits, asserting
-        // only that leaf per this view's mint vouch.
-        unsafe {
-            *(&raw const (*self.as_ptr()).curves)
-                .cast::<*mut AnimCurve>()
-                .add(index)
-        }
+    pub(crate) fn curve_ref(&self, index: usize) -> Option<Ref<AnimCurve>> {
+        view_read_shared!(self, curves)[index]
     }
 }
 
@@ -1355,17 +1287,7 @@ impl View<AnimValue, Mut> {
     /// half of `curve_view`, for the evaluated-scene patch loops).
     #[inline(always)]
     pub(crate) fn set_curve_ref(&self, index: usize, curve: Option<Ref<AnimCurve>>) {
-        assert!(index < 3);
-        let curve = curve.map_or(core::ptr::null_mut(), |curve| curve.ptr());
-        // SAFETY: in-bounds slot write (checked above) through the `Mut` view's
-        // write-capable viewed memory. `Ref` vouches that a non-null pointer is
-        // live and stable for every later safe `curve_view()` traversal; NULL
-        // is the niche representation of `None`.
-        unsafe {
-            *(&raw mut (*self.get()).curves)
-                .cast::<*mut AnimCurve>()
-                .add(index) = curve;
-        }
+        view_project!(self, curves).elems().write_at(index, curve);
     }
 }
 
@@ -1630,9 +1552,7 @@ pub(crate) fn evaluate_prop_flags_len_view(
     let props: &View<Props, Const> = element.props();
     let prop: Option<&View<Prop, Const>> = find_prop_len(props, name.bytes);
     if let Some(found) = prop {
-        // SAFETY: `found.as_ptr()` addresses the matched live `Prop`; the read
-        // copies it out by value (C struct assignment).
-        result = unsafe { *found.as_ptr() };
+        result = found.copied();
     } else {
         // C: `memset(&result, 0, sizeof(result));`
         result = crate::native::zeroed::zeroed();
@@ -1663,32 +1583,23 @@ pub(crate) fn evaluate_prop_flags_len_view(
     // branch above always takes the early return.
     if (prop.unwrap().flags().raw() & PropFlags::CONNECTED.raw()) != 0 && !anim.ignore_connections()
     {
-        // SAFETY: the raw address identifies the local prop, `anim`/`element` are the
-        // live params, and `prop.unwrap().name().data` is the matched prop's own
-        // interned name pointer.
-        unsafe {
-            evaluate::evaluate_connected_prop(
-                &raw mut result,
-                anim.as_ptr(),
-                element.as_ptr(),
-                prop.unwrap().name().data,
-                time,
-                flags,
-            )
-        };
+        evaluate::evaluate_connected_prop(
+            View::<_, Mut>::from_mut(&mut result),
+            anim,
+            element,
+            ConnectionPropKey::from_string(prop.unwrap().name_view()),
+            time,
+            flags,
+        );
     }
 
-    // SAFETY: `anim`/`element` are the live params and the raw address identifies
-    // the initialized local prop as a write-capable one-element run.
-    unsafe {
-        evaluate::evaluate_props(
-            anim.as_ptr(),
-            element.as_ptr(),
-            time,
-            Run::from_raw_parts(&raw mut result, 1),
-            flags,
-        )
-    };
+    evaluate::evaluate_props(
+        anim,
+        element,
+        time,
+        Run::from_mut_slice(core::slice::from_mut(&mut result)),
+        flags,
+    );
 
     result
 }
@@ -1732,7 +1643,7 @@ pub(crate) unsafe fn evaluate_props(
     unsafe { evaluate_props_flags(anim, element, time, buffer, buffer_size, 0) }
 }
 
-// ufbx.c:31105-31132 `ufbx_evaluate_props_flags`
+// ufbx.c:31105-31132 `ufbx_evaluate_props_flags` — the raw ABI pair becomes a run.
 #[inline(never)]
 pub(crate) unsafe fn evaluate_props_flags(
     anim: *const Anim,
@@ -1742,46 +1653,40 @@ pub(crate) unsafe fn evaluate_props_flags(
     buffer_size: usize,
     flags: u32,
 ) -> Props {
-    // C: `ufbx_props ret = { NULL };`
-    let mut ret: Props = crate::native::zeroed::zeroed();
+    // C: `if (!element) return ret;` with `ufbx_props ret = { NULL };`
     if element.is_null() {
-        return ret;
+        return crate::native::zeroed::zeroed();
     }
-
-    let mut num_anim: usize = 0;
-    let mut iter = MaybeUninit::<evaluate::PropIter>::uninit(); // ufbxi_uninit
-    let iter: *mut evaluate::PropIter = iter.as_mut_ptr();
-    // Public-boundary roots: `anim`/`element` are the caller's `*const` pointers,
-    // so mint read-only `Const` views; the iterator only reads through them and
-    // the frozen tags end with this call.
-    // SAFETY: `iter` addresses this frame's own uninitialized iterator storage,
-    // which `init_prop_iter` fills; `anim`/`element` are the live params.
+    // SAFETY: `anim`/`element` are live and `buffer` is a writable array of
+    // `buffer_size` props, by the public contract.
     unsafe {
-        evaluate::init_prop_iter(
-            iter,
+        evaluate_props_flags_run(
             View::<Anim, Const>::from_ptr(anim),
             View::<Element, Const>::from_ptr(element),
+            time,
+            Run::from_raw_parts(buffer, buffer_size),
+            flags,
         )
-    };
+    }
+}
+
+// ufbx.c:31105-31132 `ufbx_evaluate_props_flags`
+#[inline(never)]
+pub(crate) fn evaluate_props_flags_run(
+    anim: &View<Anim, Const>,
+    element: &View<Element, Const>,
+    time: f64,
+    buffer: Run<'_, Prop>,
+    flags: u32,
+) -> Props {
+    // C: `ufbx_props ret = { NULL };`
+    let mut ret: Props = crate::native::zeroed::zeroed();
+
+    let mut num_anim: usize = 0;
+    let mut iter = evaluate::init_prop_iter(anim, element);
     // C: `while ((prop = ufbxi_next_prop(&iter)) != NULL)`
-    loop {
-        // SAFETY: `iter` is the initialized iterator.
-        let prop: *const Prop = unsafe { evaluate::next_prop(iter) };
-        if prop.is_null() {
-            break;
-        }
-        // `next_prop` yields either a prop in a table this loop leaves alone or,
-        // when an override merges, `&raw mut (*iter).tmp` — scratch bytes inside
-        // this frame's own iterator that the NEXT `next_prop` call rewrites. The
-        // frozen `Const` tag therefore covers one iteration only: the view is
-        // re-minted at the top of every pass and its last use (`prop_view.name()`
-        // as a call argument, below) precedes the next `next_prop`, so the tag is
-        // dead before any write can reach those bytes. Hoisting this mint out of
-        // the loop, or reading through the view after the next `next_prop`, is UB.
-        // SAFETY: `prop` is non-null (checked) and the live prop the iterator
-        // yielded; nothing writes it between this mint and the view's last use.
-        let prop_view: &View<Prop, Const> = unsafe { View::<Prop, Const>::from_ptr(prop) };
-        if (prop_view.flags().raw()
+    while let Some(prop) = evaluate::next_prop(&mut iter) {
+        if (prop.flags().raw()
             & (PropFlags::ANIMATED.raw()
                 | PropFlags::OVERRIDDEN.raw()
                 | PropFlags::CONNECTED.raw()))
@@ -1789,66 +1694,38 @@ pub(crate) unsafe fn evaluate_props_flags(
         {
             continue;
         }
-        if num_anim >= buffer_size {
+        if num_anim >= buffer.len() {
             break;
         }
 
         // C: `ufbx_prop *dst = &buffer[num_anim++];`
-        // SAFETY: `num_anim < buffer_size` (checked), so `buffer.add(num_anim)`
-        // addresses a live slot of the caller's output array.
-        let dst: *mut Prop = unsafe { buffer.add(num_anim) };
+        let dst: &View<Prop> = buffer.at(num_anim);
         num_anim += 1;
-        // SAFETY: `dst` is the live output slot and `prop` the live source prop;
-        // the copy is a by-value struct assignment.
-        unsafe {
-            *dst = *prop;
-        }
+        dst.write_value(prop.copied());
 
-        // SAFETY: `anim` is the live anim; reading its own `ignore_connections`.
-        if (prop_view.flags().raw() & PropFlags::CONNECTED.raw()) != 0
-            && !unsafe { (*anim).ignore_connections }
-        {
-            // SAFETY: `dst` is the live output slot and `anim`/`element` the live
-            // params; the interned name pointer is a safe read through the view.
-            unsafe {
-                evaluate::evaluate_connected_prop(
-                    dst,
-                    anim,
-                    element,
-                    prop_view.name().data,
-                    time,
-                    flags,
-                )
-            };
+        if (prop.flags().raw() & PropFlags::CONNECTED.raw()) != 0 && !anim.ignore_connections() {
+            evaluate::evaluate_connected_prop(
+                dst,
+                anim,
+                element,
+                ConnectionPropKey::from_string(prop.name_view()),
+                time,
+                flags,
+            );
         }
     }
 
-    // The raw output remains unviewed while it is filled above. At this
-    // checkpoint its first `num_anim` slots are initialized and stay live and
-    // unmoved through both evaluation passes.
-    // SAFETY: `anim`/`element` are the live params and `buffer` is the caller's
-    // write-capable output array now holding an initialized `num_anim` prefix.
-    unsafe {
-        evaluate::evaluate_props(
-            anim,
-            element,
-            time,
-            Run::from_raw_parts(buffer, num_anim),
-            flags,
-        )
-    };
+    evaluate::evaluate_props(anim, element, time, buffer.subrun(0, num_anim), flags);
 
-    ret.props.data = buffer;
+    ret.props.data = buffer.as_ptr();
     // C: `ret.props.count = ret.num_animated = num_anim;`
     ret.props.count = num_anim;
     ret.num_animated = num_anim;
-    // C: `ret.defaults = (ufbx_props*)&element->props;` — raw pointer store
-    // into the `Option<Ref<Props>>` slot (same layout).
-    // SAFETY: `&raw mut ret.defaults` addresses the local `ret`'s own defaults
-    // slot (reinterpreted as a raw `Props` pointer), and `&raw const
-    // (*element).props` addresses the live element's own props.
+    // C: `ret.defaults = (ufbx_props*)&element->props;`
+    // SAFETY: the local's own nullable slot, stored as bare pointer bits. The result
+    // is only read through, like the element it was evaluated from.
     unsafe {
-        *(&raw mut ret.defaults as *mut *const Props) = &raw const (*element).props;
+        *(&raw mut ret.defaults as *mut *const Props) = element.props().as_ptr();
     }
     ret
 }
@@ -1863,50 +1740,46 @@ pub(crate) fn evaluate_transform(
     evaluate_transform_flags(anim, node, time, 0)
 }
 
-// ufbx.c:31139-31169 `ufbxi_transform_props_*` tables — raw pointers into the
-// interned-string statics; the wrapper struct provides the `Sync` the raw
-// pointers lack (same treatment as `StringTable` in `native::string_pool`).
-#[repr(transparent)]
-struct PropNameTable<const N: usize>([*const u8; N]);
-unsafe impl<const N: usize> Sync for PropNameTable<N> {}
+// ufbx.c:31139-31169 `ufbxi_transform_props_*` tables of the interned
+// NUL-terminated names.
 
 // ufbx.c:31139-31150 `ufbxi_transform_props_all` — the count const is the Rust
 // spelling of `ufbxi_arraycount(ufbxi_transform_props_all)`: the initializer
 // list is checked against it, and the `buf` scratch array in
 // `evaluate_transform_flags` derives from it.
 const TRANSFORM_PROPS_ALL_COUNT: usize = 10;
-static TRANSFORM_PROPS_ALL: PropNameTable<TRANSFORM_PROPS_ALL_COUNT> = PropNameTable([
-    sp::Lcl_Rotation.as_ptr(),
-    sp::Lcl_Scaling.as_ptr(),
-    sp::Lcl_Translation.as_ptr(),
-    sp::PostRotation.as_ptr(),
-    sp::PreRotation.as_ptr(),
-    sp::RotationOffset.as_ptr(),
-    sp::RotationOrder.as_ptr(),
-    sp::RotationPivot.as_ptr(),
-    sp::ScalingOffset.as_ptr(),
-    sp::ScalingPivot.as_ptr(),
-]);
+static TRANSFORM_PROPS_ALL: [&[u8]; TRANSFORM_PROPS_ALL_COUNT] = [
+    &sp::Lcl_Rotation,
+    &sp::Lcl_Scaling,
+    &sp::Lcl_Translation,
+    &sp::PostRotation,
+    &sp::PreRotation,
+    &sp::RotationOffset,
+    &sp::RotationOrder,
+    &sp::RotationPivot,
+    &sp::ScalingOffset,
+    &sp::ScalingPivot,
+];
 
 // ufbx.c:31152-31157 `ufbxi_transform_props_rotation`
-static TRANSFORM_PROPS_ROTATION: PropNameTable<4> = PropNameTable([
-    sp::Lcl_Rotation.as_ptr(),
-    sp::PostRotation.as_ptr(),
-    sp::PreRotation.as_ptr(),
-    sp::RotationOrder.as_ptr(),
-]);
+static TRANSFORM_PROPS_ROTATION: [&[u8]; 4] = [
+    &sp::Lcl_Rotation,
+    &sp::PostRotation,
+    &sp::PreRotation,
+    &sp::RotationOrder,
+];
 
 // ufbx.c:31159-31161 `ufbxi_transform_props_scale`
-static TRANSFORM_PROPS_SCALE: PropNameTable<1> = PropNameTable([sp::Lcl_Scaling.as_ptr()]);
+static TRANSFORM_PROPS_SCALE: [&[u8]; 1] = [&sp::Lcl_Scaling];
 
 // ufbx.c:31163-31169 `ufbxi_transform_props_rotation_scale`
-static TRANSFORM_PROPS_ROTATION_SCALE: PropNameTable<5> = PropNameTable([
-    sp::Lcl_Rotation.as_ptr(),
-    sp::Lcl_Scaling.as_ptr(),
-    sp::PostRotation.as_ptr(),
-    sp::PreRotation.as_ptr(),
-    sp::RotationOrder.as_ptr(),
-]);
+static TRANSFORM_PROPS_ROTATION_SCALE: [&[u8]; 5] = [
+    &sp::Lcl_Rotation,
+    &sp::Lcl_Scaling,
+    &sp::PostRotation,
+    &sp::PreRotation,
+    &sp::RotationOrder,
+];
 
 // ufbx.c:31171-31269 `ufbx_evaluate_transform_flags`
 #[inline(never)]
@@ -1935,28 +1808,23 @@ pub(crate) fn evaluate_transform_flags(
             | TransformFlags::INCLUDE_TRANSLATION.raw();
     }
 
-    let mut prop_names: *const *const u8 = TRANSFORM_PROPS_ALL.0.as_ptr();
-    let mut num_prop_names: usize = TRANSFORM_PROPS_ALL.0.len();
+    let mut prop_names: &[&[u8]] = &TRANSFORM_PROPS_ALL;
     let components: u32 = flags
         & (TransformFlags::INCLUDE_ROTATION.raw()
             | TransformFlags::INCLUDE_SCALE.raw()
             | TransformFlags::INCLUDE_TRANSLATION.raw());
     if components == (TransformFlags::INCLUDE_ROTATION.raw() | TransformFlags::INCLUDE_SCALE.raw())
     {
-        prop_names = TRANSFORM_PROPS_ROTATION_SCALE.0.as_ptr();
-        num_prop_names = TRANSFORM_PROPS_ROTATION_SCALE.0.len();
+        prop_names = &TRANSFORM_PROPS_ROTATION_SCALE;
     } else if components == TransformFlags::INCLUDE_ROTATION.raw() {
-        prop_names = TRANSFORM_PROPS_ROTATION.0.as_ptr();
-        num_prop_names = TRANSFORM_PROPS_ROTATION.0.len();
+        prop_names = &TRANSFORM_PROPS_ROTATION;
     } else if components == TransformFlags::INCLUDE_SCALE.raw() {
-        prop_names = TRANSFORM_PROPS_SCALE.0.as_ptr();
-        num_prop_names = TRANSFORM_PROPS_SCALE.0.len();
+        prop_names = &TRANSFORM_PROPS_SCALE;
     } else if components == 0 {
         return IDENTITY_TRANSFORM;
     }
 
-    let mut translation_scale: Option<&Vec3> = None;
-    let mut helper_scale = MaybeUninit::<Prop>::uninit(); // ufbxi_uninit
+    let mut translation_scale: Option<Vec3> = None;
     let mut scale_factor: Vec3 = ONE_VEC3;
     let mut use_scale_factor: bool = false;
 
@@ -2001,16 +1869,13 @@ pub(crate) fn evaluate_transform_flags(
             .scale_helper_view()
             .filter(|_| (flags & TransformFlags::IGNORE_SCALE_HELPER.raw()) == 0)
         {
-            helper_scale.write(evaluate_prop_len_view(
+            let mut helper_scale: Prop = evaluate_prop_len_view(
                 anim,
                 helper.element(),
                 EvalPropName::from_slice(&sp::Lcl_Scaling[..sp::Lcl_Scaling.len() - 1]),
                 time,
-            ));
-            // SAFETY: `helper_scale` is this frame's own `Prop` storage, just
-            // written in full above — a live, aligned, write-capable slot that
-            // stays put and that nothing else names for the rest of the body.
-            let hs: &PropView = unsafe { PropView::from_ptr(helper_scale.as_mut_ptr()) };
+            );
+            let hs: &PropView = PropView::from_mut(&mut helper_scale);
             if (hs.flags().raw() & PropFlags::NOT_FOUND.raw()) != 0 {
                 let mut value_vec4: Vec4 = hs.value_vec4();
                 value_vec4.x = 1.0;
@@ -2024,10 +1889,7 @@ pub(crate) fn evaluate_transform_flags(
             value_vec4.z *= scale_factor.z;
             hs.set_value_vec4(value_vec4);
             // C: `translation_scale = &helper_scale.value_vec3;`
-            // SAFETY: `hs.value_vec4_ptr()` addresses the local prop's own
-            // value, reinterpreted as the `Vec3` translation scale; the borrow is
-            // read-only and the local is not written through `hs` after it.
-            translation_scale = Some(unsafe { &*(hs.value_vec4_ptr() as *const Vec3) });
+            translation_scale = Some(hs.value_vec4_view().xyz_view().vec3());
         }
     }
 
@@ -2037,21 +1899,15 @@ pub(crate) fn evaluate_transform_flags(
     }
 
     // C: `ufbx_prop buf[ufbxi_arraycount(ufbxi_transform_props_all)]; // ufbxi_uninit`
-    let mut buf = MaybeUninit::<[Prop; TRANSFORM_PROPS_ALL_COUNT]>::uninit(); // ufbxi_uninit
-                                                                              // SAFETY: the views root live anim/node objects, `buf` is this frame's
-                                                                              // correctly sized scratch storage, and `prop_names`/`num_prop_names`
-                                                                              // describe the static name table.
-    let props: Props = unsafe {
-        evaluate::evaluate_selected_props(
-            anim.as_ptr(),
-            node.element_ptr(),
-            time,
-            buf.as_mut_ptr() as *mut Prop,
-            prop_names,
-            num_prop_names,
-            eval_flags,
-        )
-    };
+    let mut buf = [const { MaybeUninit::<Prop>::uninit() }; TRANSFORM_PROPS_ALL_COUNT];
+    let props: Props = evaluate::evaluate_selected_props(
+        anim,
+        node.element(),
+        time,
+        Run::from_uninit_slice(&mut buf),
+        prop_names,
+        eval_flags,
+    );
     // C: `(ufbx_rotation_order)ufbxi_find_enum(...)` — clamped to the valid range.
     // The const view carries the local `props` value's read-only provenance.
     let order: RotationOrder = enum_from_raw::<RotationOrder>(find_enum(
@@ -2062,12 +1918,8 @@ pub(crate) fn evaluate_transform_flags(
     ));
 
     // C: `ufbx_transform transform; // ufbxi_uninit`
-    let mut transform = MaybeUninit::<Transform>::uninit(); // ufbxi_uninit
-                                                            // SAFETY: this frame's own `Transform` storage — a live, correctly aligned,
-                                                            // write-capable slot that stays put for the rest of the body and that
-                                                            // nothing else names; its bytes may still be uninitialized, which the
-                                                            // view's `MaybeUninit` storage tolerates.
-    let t: &View<Transform, Mut> = unsafe { View::<Transform>::from_ptr(transform.as_mut_ptr()) };
+    let mut transform: Transform = crate::native::zeroed::zeroed();
+    let t: &View<Transform, Mut> = View::<Transform>::from_mut(&mut transform);
     if (components & TransformFlags::INCLUDE_TRANSLATION.raw()) != 0 {
         t.write_value(get_transform(
             View::<Props, Const>::from_ref(&props),
@@ -2103,8 +1955,7 @@ pub(crate) fn evaluate_transform_flags(
         scale.z *= scale_factor.z;
         t.set_scale(scale);
     }
-    // SAFETY: `transform` is fully initialized on every path above.
-    unsafe { transform.assume_init() }
+    transform
 }
 
 // ufbx.c:31271-31274 `ufbx_evaluate_blend_weight`
@@ -2131,25 +1982,25 @@ pub(crate) fn evaluate_blend_weight_flags<M: Mode>(
     // const is the Rust spelling of `ufbxi_arraycount(prop_names)`: the array
     // literal is checked against it, and `buf` below derives from it.
     const NUM_PROP_NAMES: usize = 1;
-    let prop_names: [*const u8; NUM_PROP_NAMES] = [sp::DeformPercent.as_ptr()];
+    let prop_names: [&'static [u8]; NUM_PROP_NAMES] = [&sp::DeformPercent];
 
     // C: `ufbx_prop buf[ufbxi_arraycount(prop_names)]; // ufbxi_uninit`
-    let mut buf = MaybeUninit::<[Prop; NUM_PROP_NAMES]>::uninit(); // ufbxi_uninit
-                                                                   // SAFETY: the view params root live `Anim`/`BlendChannel` objects, so
-                                                                   // `as_ptr()` and `element_ptr()` (the addr-of parity for C's
-                                                                   // `&channel->element`) are live read pointers; `buf` is correctly sized
-                                                                   // scratch storage, and `prop_names` describes the name table.
-    let props: Props = unsafe {
-        evaluate::evaluate_selected_props(
-            anim.as_ptr(),
-            channel.element_ptr(),
-            time,
-            buf.as_mut_ptr() as *mut Prop,
-            prop_names.as_ptr(),
-            prop_names.len(),
-            flags,
+    let mut buf = [const { MaybeUninit::<Prop>::uninit() }; NUM_PROP_NAMES]; // SAFETY: the view params are live, and nothing is written through them while the
+                                                                             // read-only views are held.
+    let (anim, element) = unsafe {
+        (
+            View::<Anim, Const>::from_ptr(anim.as_ptr()),
+            View::<Element, Const>::from_ptr(channel.element_ptr()),
         )
     };
+    let props: Props = evaluate::evaluate_selected_props(
+        anim,
+        element,
+        time,
+        Run::from_uninit_slice(&mut buf),
+        &prop_names,
+        flags,
+    );
     // C: `ufbxi_find_real(&props, ufbxi_DeformPercent, channel->weight * (ufbx_real)100.0) * (ufbx_real)0.01`
     // Const view: same read-only defaults-chain provenance as above.
     ufbxi_find_real(
@@ -2234,21 +2085,19 @@ pub(crate) unsafe fn create_anim(
     // C: `ufbxi_create_anim_context ac = { UFBX_ERROR_NONE };`
     let ac =
         evaluate::CreateAnimContext(core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
-    if !opts.is_null() {
-        // C: `ac->opts = *opts;` (struct assignment)
-        // SAFETY: `opts` is non-null (checked) and the caller's live opts;
-        // `ac.opts_mut_ptr()` is the context's own opts slot — distinct
-        // allocations, so the single-element copy is non-overlapping.
-        unsafe {
+    // SAFETY: `opts` is null or the caller's live opts (`ac->opts = *opts;`), and `scene`
+    // is non-null (asserted) and the caller's live scene, not written meanwhile.
+    unsafe {
+        if !opts.is_null() {
             core::ptr::copy_nonoverlapping(opts, ac.opts_mut_ptr(), 1);
         }
+        ac.set_scene(View::<Scene, Const>::from_ptr(scene));
     }
-
-    ac.set_scene(scene);
 
     // C: `int ok = ufbxi_create_anim_imp(&ac);` — on success the `FinishedImp`
     // carries the finished imp to the return below.
-    let result = evaluate::create_anim_imp(&ac);
+    // SAFETY: the option lists are the caller's, valid by this fn's contract.
+    let result = unsafe { evaluate::create_anim_imp(&ac) };
 
     if let Ok(finished_imp) = result {
         // C: `return &ac->imp->anim;` — commit the finished imp across the ABI.
@@ -2332,15 +2181,18 @@ pub(crate) unsafe fn bake_anim(
     // SAFETY: `opts` is null-or-live per this fn's contract; the macro reads its
     // sentinel fields only when non-null.
     unsafe { ufbxi_check_opts_res!(opts) };
-    let mut anim = anim;
-    if anim.is_null() {
-        // SAFETY: `scene` is non-null (asserted) and points at a live `Scene` —
-        // the raw-pointer contract of this `unsafe fn`; its `anim` slot is read
-        // as bare pointer bits (`ref_ptr`), NOT as a `Ref`, because the
-        // unchecked default-anim push at load can leave it NULL — C forwards
-        // the NULL along here.
-        anim = unsafe { ref_ptr(&raw const (*scene).anim) };
-    }
+    // SAFETY: `scene` is non-null (asserted) and points at a live `Scene`, and `anim` is
+    // null or a live `Anim` of it — the raw-pointer contract of this `unsafe fn`. Neither
+    // is written while baking.
+    let (scene, anim) = unsafe {
+        (
+            View::<Scene, Const>::from_ptr(scene),
+            (!anim.is_null()).then(|| View::<Anim, Const>::from_ptr(anim)),
+        )
+    };
+    // C: `if (!anim) anim = scene->anim;` — that can be NULL too, as the push of the
+    // default anim is not checked at load. C would read through it; here it panics.
+    let anim = anim.unwrap_or_else(|| scene.anim_opt().unwrap().view());
 
     // C: `ufbxi_bake_context bc = { UFBX_ERROR_NONE };`
     let bc = evaluate::BakeContext(core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
@@ -2357,9 +2209,7 @@ pub(crate) unsafe fn bake_anim(
     bc.set_scene(scene);
 
     // C: `int ok = ufbxi_bake_anim_imp(&bc, anim);`
-    // SAFETY: `&bc` is the fresh bake context and `anim` is the live anim (the
-    // scene default when the param was null).
-    let ok = unsafe { evaluate::bake_anim_imp(&bc, anim) };
+    let ok = evaluate::bake_anim_imp(&bc, anim);
 
     buf_free(bc.tmp_view());
     buf_free(bc.tmp_prop_view());
@@ -2372,10 +2222,11 @@ pub(crate) unsafe fn bake_anim(
     // C: `ufbxi_free(&bc->ator_tmp, char, bc->tmp_arr, bc->tmp_arr_size);`
     // SAFETY: `bc.ator_tmp_view()` is the context's own temp allocator and
     // `bc.tmp_arr()`/`bc.tmp_arr_size()` the block it allocated from it.
-    unsafe { free::<u8>(Some(bc.ator_tmp_view()), bc.tmp_arr(), bc.tmp_arr_size()) };
-    // SAFETY: `bc.ator_tmp_view()` is the context's own temp allocator, torn
-    // down exactly once here.
-    unsafe { free_ator(bc.ator_tmp_view()) };
+    unsafe {
+        free::<u8>(Some(bc.ator_tmp_view()), bc.tmp_arr(), bc.tmp_arr_size());
+        // The allocator goes last, after everything it allocated.
+        free_ator(bc.ator_tmp_view());
+    }
 
     if ok.is_ok() {
         let imp: *mut BakedAnimImp = bc.imp();
@@ -3590,9 +3441,7 @@ pub(crate) fn catch_get_skin_vertex_matrix<M: Mode>(
 
     if total_weight <= 0.0 {
         if let Some(fallback) = fallback {
-            // SAFETY: the view roots a live initialized `Matrix`; the copy stays
-            // in the same zero-total-weight branch as the C fallback read.
-            return unsafe { *fallback.as_ptr() };
+            return fallback.copied();
         } else {
             return IDENTITY_MATRIX;
         }
@@ -3942,11 +3791,7 @@ fn evaluate_nurbs_basis_run(
         let mut i: usize = p;
         while i > 0 {
             let f: Real = nurbs_weight(knots, knot - p + i, p, u);
-            // SAFETY: slot 0 is initialized before the outer loop; after each
-            // completed degree `p - 1`, the prefix `0..p` is initialized. The
-            // descending inner loop therefore reads only initialized slot
-            // `i - 1`, while `Run::at()` bounds it to the output capability.
-            let weight: Real = unsafe { weights.at(i - 1).as_ptr().read() };
+            let weight: Real = weights.copy_at(i - 1);
             weights.write_at(i, f * weight + g * prev);
 
             if let Some(derivatives) = derivatives.filter(|_| p == degree) {
@@ -4641,21 +4486,13 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
         let i1: u32 = face.index_begin.wrapping_add(1);
         let i2: u32 = face.index_begin.wrapping_add(2);
         let i3: u32 = face.index_begin.wrapping_add(3);
-        // SAFETY: `i0`..`i3` are within the face's index range (bounds guarded
-        // above), keeping each `indices.data` read inside the mesh's own
-        // `vertex_position.indices` run (`count == num_indices`); the fetched
-        // values index `values.data` in bounds per the mesh's index-validity
-        // invariant (indices sanitized at load).
-        let (v0, v1, v2, v3): (Vec3, Vec3, Vec3, Vec3) = unsafe {
-            let values = mesh.vertex_position().values_data();
-            let indices_data = mesh.vertex_position().indices_view().data();
-            (
-                *values.add(*indices_data.add(i0 as usize) as usize),
-                *values.add(*indices_data.add(i1 as usize) as usize),
-                *values.add(*indices_data.add(i2 as usize) as usize),
-                *values.add(*indices_data.add(i3 as usize) as usize),
-            )
+        // C: `mesh->vertex_position.values.data[mesh->vertex_position.indices.data[iN]]`
+        let position = |ix: u32| -> Vec3 {
+            let index: u32 = mesh.vertex_position().indices_view().copy_at(ix as usize);
+            mesh.vertex_position().values_view().copy_at(index as usize)
         };
+        let (v0, v1, v2, v3): (Vec3, Vec3, Vec3, Vec3) =
+            (position(i0), position(i1), position(i2), position(i3));
 
         let a: Vec3 = sub3(v2, v0);
         let b: Vec3 = sub3(v3, v1);
@@ -4698,15 +4535,8 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
         let nc = crate::native::topology::NgonContext(core::cell::UnsafeCell::new(
             core::mem::MaybeUninit::zeroed(),
         ));
-        // SAFETY: `positions_mut_ptr()` addresses `nc`'s own positions slot; the
-        // mesh's `vertex_position` is read by value (a `Copy` attribute) through
-        // its own in-place projection and written into that slot.
-        unsafe {
-            core::ptr::write(
-                nc.positions_mut_ptr(),
-                core::ptr::read(mesh.vertex_position().as_ptr()),
-            );
-        }
+        nc.positions_view()
+            .write_value(mesh.vertex_position().copied());
         nc.set_face(face);
 
         let num_indices_u32: u32 = if num_indices < u32::MAX as usize {
@@ -4719,10 +4549,7 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
         if num_indices_u32 < 12 {
             let num_tris = {
                 let local_write = Run::from_mut_slice(&mut local_indices);
-                // SAFETY: `nc` carries the checked face and mesh attribute
-                // relation established above; the local run supplies the
-                // triangulator's exact 12-word scratch capacity.
-                unsafe { crate::native::topology::triangulate_ngon(&nc, local_write) }
+                crate::native::topology::triangulate_ngon(&nc, local_write)
             };
             let output_count = num_tris.wrapping_mul(3) as usize;
             indices_write
@@ -4730,14 +4557,10 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
                 .copy_from_slice(&local_indices[..output_count]);
             num_tris
         } else {
-            // SAFETY: `nc` carries the checked face and mesh attribute relation;
-            // the clamped prefix exactly matches C's `uint32_t` capacity.
-            unsafe {
-                crate::native::topology::triangulate_ngon(
-                    &nc,
-                    indices_write.subrun(0, num_indices_u32 as usize),
-                )
-            }
+            crate::native::topology::triangulate_ngon(
+                &nc,
+                indices_write.subrun(0, num_indices_u32 as usize),
+            )
         }
     }
 }
@@ -4897,11 +4720,6 @@ macro_rules! vertex_attrib_views {
                 let values: &View<List<$elem>, M> = view_project!(self, values);
                 values.count()
             }
-            #[inline(always)]
-            pub(crate) fn values_data(&self) -> *const $elem {
-                let values: &View<List<$elem>, M> = view_project!(self, values);
-                values.data()
-            }
             /// ufbx's `(ufbx_vertex_attrib*)&mesh->vertex_foo` cast: the typed
             /// attribute viewed in place through the shared `ufbx_vertex_attrib`
             /// layout it is a prefix-identical copy of (same field sequence, same
@@ -4932,11 +4750,16 @@ impl<M: Mode> View<VertexVec3, M> {
         let values_w: &View<List<Real>, M> = view_project!(self, values_w);
         values_w.count()
     }
-    #[inline(always)]
-    pub(crate) fn values_w_data(&self) -> *const Real {
-        let values_w: &View<List<Real>, M> = view_project!(self, values_w);
-        values_w.data()
-    }
+}
+
+/// C: `v->values.data[(int32_t)ix]`. `UFBX_NO_INDEX` is slot `-1`: every attribute's values
+/// are allocated with a zero element in front (or are a sentinel that has one).
+#[inline(always)]
+fn vertex_value<T: Copy, M: Mode>(values: &View<List<T>, M>, ix: u32) -> T {
+    ufbx_assert!((ix as usize) < values.count() || ix == NO_INDEX);
+    ufbx_assert!(!values.data().is_null());
+    // SAFETY: an element of the list, or the zero slot in front of it (checked above).
+    unsafe { *values.data().offset(ix as i32 as isize) }
 }
 
 // ufbx.h:5804 `ufbx_get_vertex_real` (an `ufbx_inline`, not `ufbx_abi`, so no
@@ -4947,15 +4770,7 @@ pub(crate) fn get_vertex_real<M: Mode>(
     index: usize,
 ) -> Real {
     ufbx_assert!(index < v.indices_count());
-    // SAFETY: `index < indices.count` (always-on assert above); the stored
-    // index is a valid values index or NO_INDEX (== -1 as i32), which reads
-    // the zero element ufbx guarantees immediately BEFORE `values.data` —
-    // both in the attrib's arena allocation (scene-construction invariant;
-    // attribs are not constructible from safe code).
-    unsafe {
-        *v.values_data()
-            .offset(*v.indices_view().data().add(index) as i32 as isize)
-    }
+    vertex_value(v.values_view(), v.indices_view().copy_at(index))
 }
 
 // ufbx.h:5806 `ufbx_get_vertex_vec3` (an `ufbx_inline`, not `ufbx_abi`, so no
@@ -4964,12 +4779,7 @@ pub(crate) fn get_vertex_real<M: Mode>(
 #[inline(always)]
 pub(crate) fn get_vertex_vec3<M: Mode>(v: &View<VertexVec3, M>, index: usize) -> Vec3 {
     ufbx_assert!(index < v.indices_count());
-    // SAFETY: same argument as `get_vertex_real` — checked index, and the
-    // NO_INDEX read lands on the guaranteed zero element before `values.data`.
-    unsafe {
-        *v.values_data()
-            .offset(*v.indices_view().data().add(index) as i32 as isize)
-    }
+    vertex_value(v.values_view(), v.indices_view().copy_at(index))
 }
 
 // ufbx.c:32610-32641 `ufbx_catch_get_weighted_face_normal`
@@ -5091,10 +4901,7 @@ pub(crate) fn generate_normal_mapping_run<M: Mode>(
 
     // Assign non-manifold indices
     for i in 0..mesh.num_indices() {
-        // SAFETY: the first loop initialized the whole mesh-index prefix to
-        // `NO_INDEX`, subsequent writes preserve initialization, and `i` is
-        // bounded by that run.
-        if unsafe { normal_indices.at(i).as_ptr().read() } == NO_INDEX {
+        if normal_indices.copy_at(i) == NO_INDEX {
             // C: `normal_indices[i] = next_index++;`
             normal_indices.write_at(i, next_index);
             next_index = next_index.wrapping_add(1);
@@ -5195,16 +5002,9 @@ pub(crate) fn compute_normals_run<M: Mode>(
     normals: Run<'_, Vec3>,
     weighting: NormalWeighting,
 ) {
-    // SAFETY: the bounded output capability vouches for `normals.len()`
-    // write-capable slots; all-zero bytes are a valid `Vec3` value.
-    if normals.len() != 0 {
-        unsafe {
-            core::ptr::write_bytes(
-                normals.as_mut_ptr() as *mut u8,
-                0,
-                size_of::<Vec3>().wrapping_mul(normals.len()),
-            );
-        }
+    // C: `memset(normals, 0, sizeof(ufbx_vec3)*num_normals);`
+    for i in 0..normals.len() {
+        normals.write_at(i, ZERO_VEC3);
     }
 
     for fi in 0..mesh.num_faces() {
@@ -5522,29 +5322,18 @@ pub(crate) unsafe fn retain_geometry_cache(cache: *mut GeometryCache) {
     imp.retain();
 }
 
-// ufbx.c:32815-32821 `ufbxi_geometry_cache_buffer` — the union overlays
-// `double f64[512]` / `float f32[512]` (only ONE member is read per call, keyed
-// by `use_double`) plus a separate `ufbx_real dst[512]` conversion target.
+// ufbx.c:32815-32821 `ufbxi_geometry_cache_buffer`: a `double f64[512]` / `float
+// f32[512]` union (only one member is read per call, keyed by `use_double`), kept here
+// as its bytes, plus a separate `ufbx_real dst[512]` conversion target.
 #[cfg(feature = "geometry-cache")]
 const GEOMETRY_CACHE_BUFFER_SIZE: usize = 512; // ufbx.c:62 `UFBXI_GEOMETRY_CACHE_BUFFER_SIZE`
 
 #[cfg(feature = "geometry-cache")]
-#[repr(C)]
-union GeometryCacheBufferSrc {
-    f64_: [f64; GEOMETRY_CACHE_BUFFER_SIZE],
-    f32_: [f32; GEOMETRY_CACHE_BUFFER_SIZE],
-}
-
-#[cfg(feature = "geometry-cache")]
-#[repr(C)]
+#[repr(C, align(8))]
 struct GeometryCacheBuffer {
-    src: GeometryCacheBufferSrc,
+    src: [u8; GEOMETRY_CACHE_BUFFER_SIZE * size_of::<f64>()],
     dst: [Real; GEOMETRY_CACHE_BUFFER_SIZE],
 }
-
-// SAFETY: zero is a valid value of either float array.
-#[cfg(feature = "geometry-cache")]
-unsafe impl crate::native::zeroed::Zeroable for GeometryCacheBufferSrc {}
 
 #[cfg(feature = "geometry-cache")]
 crate::native::zeroed::zeroable_struct! {
@@ -5561,8 +5350,8 @@ pub(crate) unsafe fn read_geometry_cache_real(
 ) -> usize {
     #[cfg(feature = "geometry-cache")]
     {
-        // SAFETY: `user_opts` is this fn's raw-pointer param; the macro reads its
-        // `_begin_zero`/`_end_zero` guard fields only after a null check.
+        // SAFETY: `user_opts` is the caller's options pointer (NULL or a live
+        // struct), as the check macro requires.
         unsafe { ufbxi_check_opts_return_no_error!(0usize, user_opts) };
         if frame.is_null() || count == 0 {
             return 0;
@@ -5572,297 +5361,232 @@ pub(crate) unsafe fn read_geometry_cache_real(
             return 0;
         }
 
-        // SAFETY: `frame` is non-null here (checked above) and points at one
-        // live, initialized `CacheFrame` per this fn's contract. The C only ever
-        // reads through `frame` (a `const ufbx_cache_frame *`) for the whole
-        // call, so this shared borrow is the single vouch covering every
-        // `frame->...` read below; the reads themselves are then safe.
-        let frame_ref: &CacheFrame = unsafe { &*frame };
-
-        // C: `ufbx_geometry_cache_data_opts opts;` copied from `user_opts`, else
-        // `memset(&opts, 0, sizeof(opts))`.
-        let mut opts: RawGeometryCacheDataOpts = if !user_opts.is_null() {
-            // SAFETY: `user_opts` is non-null here and points at a live opts
-            // struct per this fn's contract; read by value.
-            unsafe { core::ptr::read(user_opts) }
-        } else {
-            crate::native::zeroed::zeroed()
-        };
-
-        if opts.open_file_cb.fn_.is_none() {
-            opts.open_file_cb.fn_ = Some(default_open_file);
-        }
-
-        let mut use_double = false;
-
-        // C: `size_t src_count = 0;` then the switch assigns every arm (the
-        // `default: ufbxi_unreachable(...)` has no counterpart — the `#[repr]`
-        // enum cannot hold an out-of-range value). `frame->data_count * 3` is
-        // `uint32_t` arithmetic (wraps at 2^32) before widening to `size_t`.
-        let mut src_count: usize;
-        match frame_ref.data_format {
-            CacheDataFormat::Unknown => src_count = 0,
-            CacheDataFormat::RealFloat => src_count = frame_ref.data_count as usize,
-            CacheDataFormat::Vec3Float => src_count = frame_ref.data_count.wrapping_mul(3) as usize,
-            CacheDataFormat::RealDouble => {
-                src_count = frame_ref.data_count as usize;
-                use_double = true;
-            }
-            CacheDataFormat::Vec3Double => {
-                src_count = frame_ref.data_count.wrapping_mul(3) as usize;
-                use_double = true;
-            }
-        }
-
-        // C: `bool src_big_endian = false;` then the switch assigns / returns.
-        let src_big_endian: bool;
-        match frame_ref.data_encoding {
-            CacheDataEncoding::Unknown => return 0,
-            CacheDataEncoding::LittleEndian => src_big_endian = false,
-            CacheDataEncoding::BigEndian => src_big_endian = true,
-        }
-
-        // Test endianness
-        let dst_big_endian: bool = {
-            let val: u16 = 0xbbaa;
-            let buf = val.to_ne_bytes();
-            buf[0] == 0xbb
-        };
-
-        if src_count == 0 {
-            return 0;
-        }
-        src_count = min_sz(src_count, count);
-
-        // C: `ufbx_stream stream = { 0 };`
-        let mut stream: RawStream = RawStream::default();
-        // SAFETY: `open_file` receives borrows of local `opts`/`stream` plus the
-        // frame's own `filename.data`/`.length` blob pair, read through the
-        // shared `frame_ref` borrow, under its documented contract.
-        if !unsafe {
-            crate::native::read::open_file::<Mut>(
-                &raw const opts.open_file_cb,
-                &raw mut stream,
-                frame_ref.filename.data,
-                frame_ref.filename.length,
-                None,
-                None,
-                OpenFileType::GeometryCache,
+        // SAFETY: the caller's live frame and options, and `count` writable reals.
+        unsafe {
+            let zero_opts: RawGeometryCacheDataOpts = crate::native::zeroed::zeroed();
+            read_geometry_cache_real_run(
+                &*frame,
+                Run::from_raw_parts(data, count),
+                user_opts.as_ref().unwrap_or(&zero_opts),
             )
-        } {
-            return 0;
         }
-
-        // Skip to the correct point in the file
-        let mut offset: u64 = frame_ref.data_offset;
-        if let Some(skip_fn) = stream.skip_fn {
-            while offset > 0 {
-                let to_skip = min64(offset, MAX_SKIP_SIZE as u64) as usize;
-                // SAFETY: calling the stream's own skip callback with its
-                // `user` pointer.
-                if !unsafe { skip_fn(stream.user, to_skip) } {
-                    break;
-                }
-                offset -= to_skip as u64;
-            }
-        } else {
-            let mut buffer = [0u8; 4096]; // ufbxi_uninit
-            while offset > 0 {
-                let to_skip = min64(offset, buffer.len() as u64) as usize;
-                // SAFETY: an open `RawStream` from `open_file` has a `read_fn`;
-                // calling it with its `user` pointer and a `to_skip`-byte buffer.
-                let num_read = unsafe {
-                    (stream.read_fn.expect("stream read_fn"))(
-                        stream.user,
-                        buffer.as_mut_ptr() as *mut c_void,
-                        to_skip,
-                    )
-                };
-                if num_read != to_skip {
-                    break;
-                }
-                offset -= to_skip as u64;
-            }
-        }
-
-        // Failed to skip all the way
-        if offset > 0 {
-            if let Some(close_fn) = stream.close_fn {
-                // SAFETY: calling the stream's own close callback with its `user`.
-                unsafe { close_fn(stream.user) };
-            }
-            return 0;
-        }
-
-        let mut dst: *mut Real = data;
-        let mut mirror_ix: usize = (frame_ref.mirror_axis as usize).wrapping_sub(1);
-        // C: `ufbxi_geometry_cache_buffer buffer; // ufbxi_uninit` — zero-filled
-        // here (Rust forbids `assume_init` on the float array); each element is
-        // overwritten before it is read within `0..num_read`, so this is
-        // behavior-identical to the C uninitialized buffer.
-        let mut buffer: GeometryCacheBuffer = crate::native::zeroed::zeroed();
-        while src_count > 0 {
-            let to_read = min_sz(src_count, GEOMETRY_CACHE_BUFFER_SIZE);
-            src_count -= to_read;
-            let num_read: usize;
-            if use_double {
-                // SAFETY: the stream's `read_fn` fills the `f64_` union arm (a
-                // `[f64; 512]`) with up to `to_read` doubles via its `user` ptr.
-                let mut bytes_read = unsafe {
-                    (stream.read_fn.expect("stream read_fn"))(
-                        stream.user,
-                        buffer.src.f64_.as_mut_ptr() as *mut c_void,
-                        to_read * size_of::<f64>(),
-                    )
-                };
-                if bytes_read == usize::MAX {
-                    bytes_read = 0;
-                }
-                num_read = bytes_read / size_of::<f64>();
-                // SAFETY: `f64_` is the union arm `read_fn` just filled: one live
-                // `[f64; GEOMETRY_CACHE_BUFFER_SIZE]` inside the `buffer` local, which
-                // is neither moved nor otherwise borrowed while this run is held and
-                // whose bytes are all initialized (the whole buffer was zero-filled
-                // before the loop). `u8` needs no extra alignment, so the arm's exact
-                // byte extent — a compile-time constant, hence always in bounds — is
-                // one contiguous run. This is the single vouch for the endian swap
-                // and the read-back below; both go through the bounds-checked
-                // sub-slice of the doubles `read_fn` reported writing.
-                let arm_bytes: &mut [u8] = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        buffer.src.f64_.as_mut_ptr() as *mut u8,
-                        GEOMETRY_CACHE_BUFFER_SIZE * size_of::<f64>(),
-                    )
-                };
-                // C indexes `buffer.src.f64[i]` for `i < num_read` in the same arm.
-                let src_bytes: &mut [u8] = &mut arm_bytes[..num_read * size_of::<f64>()];
-                if src_big_endian != dst_big_endian {
-                    // C: swaps `v[0]<->v[7]`, `v[1]<->v[6]`, `v[2]<->v[5]`,
-                    // `v[3]<->v[4]` for each of the `num_read` doubles.
-                    for v in src_bytes.as_chunks_mut::<{ size_of::<f64>() }>().0 {
-                        v.swap(0, 7);
-                        v.swap(1, 6);
-                        v.swap(2, 5);
-                        v.swap(3, 4);
-                    }
-                }
-                // C: `buffer.dst[i] = (ufbx_real)buffer.src.f64[i];` — the same
-                // native-endian bytes of the union arm, read back in order.
-                for (d, v) in buffer.dst[..num_read]
-                    .iter_mut()
-                    .zip(src_bytes.as_chunks::<{ size_of::<f64>() }>().0)
-                {
-                    *d = f64::from_ne_bytes(*v) as Real;
-                }
-            } else {
-                // SAFETY: the stream's `read_fn` fills the `f32_` union arm (a
-                // `[f32; 512]`) with up to `to_read` floats via its `user` ptr.
-                let mut bytes_read = unsafe {
-                    (stream.read_fn.expect("stream read_fn"))(
-                        stream.user,
-                        buffer.src.f32_.as_mut_ptr() as *mut c_void,
-                        to_read * size_of::<f32>(),
-                    )
-                };
-                if bytes_read == usize::MAX {
-                    bytes_read = 0;
-                }
-                num_read = bytes_read / size_of::<f32>();
-                // SAFETY: `f32_` is the union arm `read_fn` just filled: one live
-                // `[f32; GEOMETRY_CACHE_BUFFER_SIZE]` inside the `buffer` local, which
-                // is neither moved nor otherwise borrowed while this run is held and
-                // whose bytes are all initialized (the whole buffer was zero-filled
-                // before the loop). `u8` needs no extra alignment, so the arm's exact
-                // byte extent — a compile-time constant, hence always in bounds — is
-                // one contiguous run. This is the single vouch for the endian swap
-                // and the read-back below; both go through the bounds-checked
-                // sub-slice of the floats `read_fn` reported writing.
-                let arm_bytes: &mut [u8] = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        buffer.src.f32_.as_mut_ptr() as *mut u8,
-                        GEOMETRY_CACHE_BUFFER_SIZE * size_of::<f32>(),
-                    )
-                };
-                // C indexes `buffer.src.f32[i]` for `i < num_read` in the same arm.
-                let src_bytes: &mut [u8] = &mut arm_bytes[..num_read * size_of::<f32>()];
-                if src_big_endian != dst_big_endian {
-                    // C: swaps `v[0]<->v[3]`, `v[1]<->v[2]` for each of the
-                    // `num_read` floats.
-                    for v in src_bytes.as_chunks_mut::<{ size_of::<f32>() }>().0 {
-                        v.swap(0, 3);
-                        v.swap(1, 2);
-                    }
-                }
-                // C: `buffer.dst[i] = (ufbx_real)buffer.src.f32[i];` — the same
-                // native-endian bytes of the union arm, read back in order.
-                for (d, v) in buffer.dst[..num_read]
-                    .iter_mut()
-                    .zip(src_bytes.as_chunks::<{ size_of::<f32>() }>().0)
-                {
-                    *d = f32::from_ne_bytes(*v) as Real;
-                }
-            }
-
-            if !opts.ignore_transform {
-                let scale: Real = frame_ref.scale_factor;
-                if scale != 1.0 {
-                    for i in 0..num_read {
-                        buffer.dst[i] *= scale;
-                    }
-                }
-                if frame_ref.mirror_axis as u32 != 0 {
-                    while mirror_ix < num_read {
-                        buffer.dst[mirror_ix] = -buffer.dst[mirror_ix];
-                        mirror_ix = mirror_ix.wrapping_add(3);
-                    }
-                    mirror_ix = mirror_ix.wrapping_sub(num_read);
-                }
-            }
-
-            if !dst.is_null() {
-                let weight: Real = if opts.use_weight { opts.weight } else { 1.0 };
-                // SAFETY: `dst` is non-null (checked above) and points into the
-                // caller's `count`-element storage, advanced by everything written
-                // so far. `src_count` was clamped to `count` up front and each batch
-                // consumes `to_read` of it while advancing `dst` by its own
-                // `num_read <= to_read`, so this batch's `num_read` `Real` slots are
-                // inside that storage; they are live, unmoved and exclusively ours
-                // for the writes below (the same premise the C's `dst[i]` writes rest
-                // on). One vouch for the whole batch run.
-                let out: &mut [Real] = unsafe { core::slice::from_raw_parts_mut(dst, num_read) };
-                if opts.additive {
-                    for (o, b) in out.iter_mut().zip(&buffer.dst[..num_read]) {
-                        *o += *b * weight;
-                    }
-                } else {
-                    for (o, b) in out.iter_mut().zip(&buffer.dst[..num_read]) {
-                        *o = *b * weight;
-                    }
-                }
-                // SAFETY: advancing `dst` by the batch's written count stays
-                // within the caller's `count`-element storage.
-                dst = unsafe { dst.add(num_read) };
-            }
-
-            if num_read != to_read {
-                break;
-            }
-        }
-
-        if let Some(close_fn) = stream.close_fn {
-            // SAFETY: calling the stream's own close callback with its `user`.
-            unsafe { close_fn(stream.user) };
-        }
-
-        // SAFETY: `dst` and `data` are both derived from the same `data`
-        // allocation (`dst` advanced within it), so the distance is well-defined.
-        to_size(unsafe { dst.offset_from(data) })
     }
     #[cfg(not(feature = "geometry-cache"))]
     {
         let _ = (frame, data, count, user_opts);
         0
     }
+}
+
+/// `ufbx_read_geometry_cache_real` past its argument checks.
+#[cfg(feature = "geometry-cache")]
+fn read_geometry_cache_real_run(
+    frame: &CacheFrame,
+    data: Run<'_, Real>,
+    opts: &RawGeometryCacheDataOpts,
+) -> usize {
+    let count: usize = data.len();
+    // `ufbx_sample_geometry_cache_real` can pass zero reals here.
+    if count == 0 {
+        return 0;
+    }
+    let mut open_file_cb: crate::generated::RawOpenFileCb = opts.open_file_cb;
+    if open_file_cb.fn_.is_none() {
+        open_file_cb.fn_ = Some(default_open_file);
+    }
+
+    let mut use_double = false;
+
+    // C: `size_t src_count = 0;` then the switch assigns every arm (the
+    // `default: ufbxi_unreachable(...)` has no counterpart — the `#[repr]`
+    // enum cannot hold an out-of-range value). `frame->data_count * 3` is
+    // `uint32_t` arithmetic (wraps at 2^32) before widening to `size_t`.
+    let mut src_count: usize;
+    match frame.data_format {
+        CacheDataFormat::Unknown => src_count = 0,
+        CacheDataFormat::RealFloat => src_count = frame.data_count as usize,
+        CacheDataFormat::Vec3Float => src_count = frame.data_count.wrapping_mul(3) as usize,
+        CacheDataFormat::RealDouble => {
+            src_count = frame.data_count as usize;
+            use_double = true;
+        }
+        CacheDataFormat::Vec3Double => {
+            src_count = frame.data_count.wrapping_mul(3) as usize;
+            use_double = true;
+        }
+    }
+
+    // C: `bool src_big_endian = false;` then the switch assigns / returns.
+    let src_big_endian: bool;
+    match frame.data_encoding {
+        CacheDataEncoding::Unknown => return 0,
+        CacheDataEncoding::LittleEndian => src_big_endian = false,
+        CacheDataEncoding::BigEndian => src_big_endian = true,
+    }
+
+    // Test endianness
+    let dst_big_endian: bool = {
+        let val: u16 = 0xbbaa;
+        let buf = val.to_ne_bytes();
+        buf[0] == 0xbb
+    };
+
+    if src_count == 0 {
+        return 0;
+    }
+    src_count = min_sz(src_count, count);
+
+    // C: `ufbx_stream stream = { 0 };`
+    let mut stream: RawStream = RawStream::default();
+    let stream = crate::prelude::RawStreamView::from_mut(&mut stream);
+    if !crate::native::read::open_file::<Const, Mut>(
+        View::<_, Const>::from_ref(&open_file_cb),
+        stream,
+        frame.filename,
+        None,
+        None,
+        OpenFileType::GeometryCache,
+    ) {
+        return 0;
+    }
+
+    // Skip to the correct point in the file
+    let mut offset: u64 = frame.data_offset;
+    if stream.skip_fn().is_some() {
+        while offset > 0 {
+            let to_skip = min64(offset, MAX_SKIP_SIZE as u64) as usize;
+            if !stream.skip(to_skip) {
+                break;
+            }
+            offset -= to_skip as u64;
+        }
+    } else {
+        let mut buffer = [0u8; 4096]; // ufbxi_uninit
+        while offset > 0 {
+            let to_skip = min64(offset, buffer.len() as u64) as usize;
+            let num_read = stream.read(Run::from_mut_slice(&mut buffer[..to_skip]));
+            if num_read != to_skip {
+                break;
+            }
+            offset -= to_skip as u64;
+        }
+    }
+
+    // Failed to skip all the way
+    if offset > 0 {
+        stream.close();
+        return 0;
+    }
+
+    // C advances `ufbx_real *dst`; `dst_pos` is that offset.
+    let mut dst_pos: usize = 0;
+    let mut mirror_ix: usize = (frame.mirror_axis as usize).wrapping_sub(1);
+    // C: `ufbxi_geometry_cache_buffer buffer; // ufbxi_uninit` — zero-filled
+    // here (Rust forbids `assume_init` on the float array); each element is
+    // overwritten before it is read within `0..num_read`, so this is
+    // behavior-identical to the C uninitialized buffer.
+    let mut buffer: GeometryCacheBuffer = crate::native::zeroed::zeroed();
+    while src_count > 0 {
+        let to_read = min_sz(src_count, GEOMETRY_CACHE_BUFFER_SIZE);
+        src_count -= to_read;
+        let num_read: usize;
+        if use_double {
+            let mut bytes_read = stream.read(Run::from_mut_slice(
+                &mut buffer.src[..to_read * size_of::<f64>()],
+            ));
+            if bytes_read == usize::MAX {
+                bytes_read = 0;
+            }
+            num_read = bytes_read / size_of::<f64>();
+            // C indexes `buffer.src.f64[i]` for `i < num_read` in the same arm.
+            let src_bytes: &mut [u8] = &mut buffer.src[..num_read * size_of::<f64>()];
+            if src_big_endian != dst_big_endian {
+                // C: swaps `v[0]<->v[7]`, `v[1]<->v[6]`, `v[2]<->v[5]`,
+                // `v[3]<->v[4]` for each of the `num_read` doubles.
+                for v in src_bytes.as_chunks_mut::<{ size_of::<f64>() }>().0 {
+                    v.swap(0, 7);
+                    v.swap(1, 6);
+                    v.swap(2, 5);
+                    v.swap(3, 4);
+                }
+            }
+            // C: `buffer.dst[i] = (ufbx_real)buffer.src.f64[i];` — the same
+            // native-endian bytes of the union arm, read back in order.
+            for (d, v) in buffer.dst[..num_read]
+                .iter_mut()
+                .zip(src_bytes.as_chunks::<{ size_of::<f64>() }>().0)
+            {
+                *d = f64::from_ne_bytes(*v) as Real;
+            }
+        } else {
+            let mut bytes_read = stream.read(Run::from_mut_slice(
+                &mut buffer.src[..to_read * size_of::<f32>()],
+            ));
+            if bytes_read == usize::MAX {
+                bytes_read = 0;
+            }
+            num_read = bytes_read / size_of::<f32>();
+            // C indexes `buffer.src.f32[i]` for `i < num_read` in the same arm.
+            let src_bytes: &mut [u8] = &mut buffer.src[..num_read * size_of::<f32>()];
+            if src_big_endian != dst_big_endian {
+                // C: swaps `v[0]<->v[3]`, `v[1]<->v[2]` for each of the
+                // `num_read` floats.
+                for v in src_bytes.as_chunks_mut::<{ size_of::<f32>() }>().0 {
+                    v.swap(0, 3);
+                    v.swap(1, 2);
+                }
+            }
+            // C: `buffer.dst[i] = (ufbx_real)buffer.src.f32[i];` — the same
+            // native-endian bytes of the union arm, read back in order.
+            for (d, v) in buffer.dst[..num_read]
+                .iter_mut()
+                .zip(src_bytes.as_chunks::<{ size_of::<f32>() }>().0)
+            {
+                *d = f32::from_ne_bytes(*v) as Real;
+            }
+        }
+
+        if !opts.ignore_transform {
+            let scale: Real = frame.scale_factor;
+            if scale != 1.0 {
+                for i in 0..num_read {
+                    buffer.dst[i] *= scale;
+                }
+            }
+            if frame.mirror_axis as u32 != 0 {
+                while mirror_ix < num_read {
+                    buffer.dst[mirror_ix] = -buffer.dst[mirror_ix];
+                    mirror_ix = mirror_ix.wrapping_add(3);
+                }
+                mirror_ix = mirror_ix.wrapping_sub(num_read);
+            }
+        }
+
+        // C: `if (dst)`, always true here.
+        {
+            let weight: Real = if opts.use_weight { opts.weight } else { 1.0 };
+            let out: Run<'_, Real> = data.subrun(dst_pos, num_read);
+            if opts.additive {
+                for (o, b) in out.iter().zip(&buffer.dst[..num_read]) {
+                    o.write_value(o.copied() + *b * weight);
+                }
+            } else {
+                for (o, b) in out.iter().zip(&buffer.dst[..num_read]) {
+                    o.write_value(*b * weight);
+                }
+            }
+            dst_pos += num_read;
+        }
+
+        if num_read != to_read {
+            break;
+        }
+    }
+
+    stream.close();
+
+    // C: `return to_size(dst - data);`
+    dst_pos
 }
 
 // ufbx.c:32988-33058 `ufbx_sample_geometry_cache_real`
@@ -5907,6 +5631,8 @@ pub(crate) unsafe fn sample_geometry_cache_real(
             crate::native::zeroed::zeroed()
         };
 
+        // SAFETY: the caller's `count` writable reals.
+        let data: Run<'_, Real> = unsafe { Run::from_raw_parts(data, count) };
         let mut begin: usize = 0;
         // C: `size_t end = channel->frames.count;`
         let mut end: usize = frames.len();
@@ -5933,9 +5659,7 @@ pub(crate) unsafe fn sample_geometry_cache_real(
 
             // First keyframe
             if begin == 0 {
-                // SAFETY: `next` borrows one live `CacheFrame` of the vouched run
-                // and `data` is the caller's storage, both per this fn's contract.
-                return unsafe { read_geometry_cache_real(next, data, count, &opts) };
+                return read_geometry_cache_real_run(next, data, &opts);
             }
 
             // C: `frame - 1` — `begin >= 1` here, so the prior frame is in the run.
@@ -5943,12 +5667,10 @@ pub(crate) unsafe fn sample_geometry_cache_real(
 
             // Snap to exact frames if near
             if math::fabs(next.time - time) < eps {
-                // SAFETY: as above, for `next`.
-                return unsafe { read_geometry_cache_real(next, data, count, &opts) };
+                return read_geometry_cache_real_run(next, data, &opts);
             }
             if math::fabs(prev.time - time) < eps {
-                // SAFETY: as above, for `prev`.
-                return unsafe { read_geometry_cache_real(prev, data, count, &opts) };
+                return read_geometry_cache_real_run(prev, data, &opts);
             }
 
             let rcp_delta: f64 = 1.0 / (next.time - prev.time);
@@ -5958,21 +5680,17 @@ pub(crate) unsafe fn sample_geometry_cache_real(
 
             opts.use_weight = true;
             opts.weight = (original_weight as f64 * (1.0 - t)) as Real;
-            // SAFETY: `prev` is a live `CacheFrame`; `data` is caller storage.
-            let num_prev = unsafe { read_geometry_cache_real(prev, data, count, &opts) };
+            let num_prev = read_geometry_cache_real_run(prev, data, &opts);
 
             opts.additive = true;
             opts.weight = (original_weight as f64 * t) as Real;
-            // SAFETY: `next` is a live `CacheFrame`; `data` is caller storage.
-            return unsafe { read_geometry_cache_real(next, data, num_prev, &opts) };
+            return read_geometry_cache_real_run(next, data.subrun(0, num_prev), &opts);
         }
 
         // Last frame
         // `end == frames.len() >= 1` here, so this index is inside the run.
         let last: &CacheFrame = &frames[end - 1];
-        // SAFETY: `last` borrows one live `CacheFrame` of the vouched run and
-        // `data` is the caller's storage, both per this fn's contract.
-        unsafe { read_geometry_cache_real(last, data, count, &opts) }
+        read_geometry_cache_real_run(last, data, &opts)
     }
     #[cfg(not(feature = "geometry-cache"))]
     {
@@ -6117,17 +5835,14 @@ pub(crate) unsafe fn generate_indices(
     // shim owns the caller-slot writes). The core's working error target stays
     // an always-present slot, exactly as in C.
     let mut error: Error = Error::default();
-    // SAFETY: `streams`/`indices`/`allocator` are this fn's raw-pointer params,
-    // forwarded unchanged with `&raw mut error` — this frame's live `Error` —
-    // to the implementation.
+    // SAFETY: `streams`/`indices`/`allocator` are this fn's raw-pointer params with
+    // their counts; the stream data is forwarded under the same contract.
     let result = unsafe {
         crate::native::index_gen::generate_indices(
-            streams,
-            num_streams,
-            indices,
-            num_indices,
-            allocator,
-            &raw mut error,
+            Run::from_const_raw_parts(streams, num_streams),
+            Run::from_raw_parts(indices, num_indices),
+            (!allocator.is_null()).then(|| View::<RawAllocatorOpts, Const>::from_ptr(allocator)),
+            crate::native::error::ErrorView::from_mut(&mut error),
         )
     };
     if error.type_ != ErrorType::None {
@@ -6192,11 +5907,7 @@ pub(crate) fn catch_get_vertex_real<M: Mode>(
     ) {
         return 0.0;
     }
-    // SAFETY: `ix < values.count` (and `ix < 2^31`, so the `as i32` cast is
-    // value-preserving — counts this large cannot occur in a loaded scene), or
-    // `ix == NO_INDEX` (== -1 as i32) which reads the zero element ufbx guarantees
-    // immediately BEFORE `values.data` (same arena allocation).
-    unsafe { *v.values_data().offset(ix as i32 as isize) }
+    vertex_value(v.values_view(), ix)
 }
 
 // ufbx.c:33128-33134 `ufbx_catch_get_vertex_vec2`
@@ -6225,11 +5936,7 @@ pub(crate) fn catch_get_vertex_vec2<M: Mode>(
     ) {
         return ZERO_VEC2;
     }
-    // SAFETY: `ix < values.count` (and `ix < 2^31`, so the `as i32` cast is
-    // value-preserving — counts this large cannot occur in a loaded scene), or
-    // `ix == NO_INDEX` (== -1 as i32) which reads the zero element ufbx guarantees
-    // immediately BEFORE `values.data` (same arena allocation).
-    unsafe { *v.values_data().offset(ix as i32 as isize) }
+    vertex_value(v.values_view(), ix)
 }
 
 // ufbx.c:33136-33142 `ufbx_catch_get_vertex_vec3`
@@ -6258,11 +5965,7 @@ pub(crate) fn catch_get_vertex_vec3<M: Mode>(
     ) {
         return ZERO_VEC3;
     }
-    // SAFETY: `ix < values.count` (and `ix < 2^31`, so the `as i32` cast is
-    // value-preserving — counts this large cannot occur in a loaded scene), or
-    // `ix == NO_INDEX` (== -1 as i32) which reads the zero element ufbx guarantees
-    // immediately BEFORE `values.data` (same arena allocation).
-    unsafe { *v.values_data().offset(ix as i32 as isize) }
+    vertex_value(v.values_view(), ix)
 }
 
 // ufbx.c:33144-33150 `ufbx_catch_get_vertex_vec4`
@@ -6291,11 +5994,7 @@ pub(crate) fn catch_get_vertex_vec4<M: Mode>(
     ) {
         return ZERO_VEC4;
     }
-    // SAFETY: `ix < values.count` (and `ix < 2^31`, so the `as i32` cast is
-    // value-preserving — counts this large cannot occur in a loaded scene), or
-    // `ix == NO_INDEX` (== -1 as i32) which reads the zero element ufbx guarantees
-    // immediately BEFORE `values.data` (same arena allocation).
-    unsafe { *v.values_data().offset(ix as i32 as isize) }
+    vertex_value(v.values_view(), ix)
 }
 
 // ufbx.c:33152-33159 `ufbx_catch_get_vertex_w_vec3`
@@ -6326,9 +6025,7 @@ pub(crate) fn catch_get_vertex_w_vec3<M: Mode>(
     ) {
         return 0.0;
     }
-    // SAFETY: `values_w` mirrors `values` (same counts and sentinel; C indexes
-    // it with the same checked/NO_INDEX offset).
-    unsafe { *v.values_w_data().offset(ix as i32 as isize) }
+    vertex_value(v.values_w_view(), ix)
 }
 
 /// Downcast a safe element header to a reference to its matching full type.
@@ -8138,8 +7835,7 @@ mod tests {
             // SAFETY: the info run is a 9-byte literal.
             crate::native::error::set_err_info(
                 Some(crate::native::error::ErrorView::from_mut(&mut error)),
-                b"some info\0".as_ptr(),
-                9,
+                b"some info",
             );
             let (_, out) = fmt_error(&mut dst, &error);
             assert_eq!(out, "ufbx v0.25.0 error: Test error (some info)\n");

@@ -35,7 +35,7 @@ use crate::native::string_pool::{distsq2, dot3, length3, mul3, slow_normalized_c
 #[cfg(feature = "triangulation")]
 use crate::native::view::view_project_mut;
 #[cfg(feature = "triangulation")]
-use crate::native::view::{view_raw_mut, view_read};
+use crate::native::view::view_read;
 use crate::native::view::{view_read_shared, view_write, Const, Mode, Run, View};
 #[cfg(feature = "triangulation")]
 use crate::prelude::as_f64;
@@ -72,7 +72,7 @@ pub(crate) struct InnerNgonContext {
     pub(crate) positions: VertexVec3,
     pub(crate) axes: [Vec3; 3],
     pub(crate) kd_nodes: [KdNode; KD_NODES_LEN],
-    pub(crate) kd_indices: *mut u32,
+    pub(crate) kd_indices: crate::prelude::List<u32>,
 
     // Temporary
     pub(crate) cur_axis_dir: Vec3,
@@ -138,32 +138,20 @@ impl NgonContext {
     pub(crate) fn set_cur_axis_dir(&self, cur_axis_dir: Vec3) {
         view_write!(self, cur_axis_dir, cur_axis_dir)
     }
-    // `axes` ([Vec3; 3]) / `kd_nodes` ([KdNode; N]) — per-element `ScalarView` (Cell)
-    // handles: `.get()`/`.set()` for the Copy elements, `.as_ptr()` for addr-of sites.
+    // `axes` ([Vec3; 3]) / `kd_nodes` ([KdNode; N]) — per-element views.
     #[inline(always)]
-    pub(crate) fn axes_at(&self, i: usize) -> &crate::prelude::ScalarView<Vec3> {
-        unsafe { &*(&raw mut (*self.get()).axes[i] as *mut crate::prelude::ScalarView<Vec3>) }
+    pub(crate) fn axes_at(&self, i: usize) -> &View<Vec3> {
+        view_project_mut!(self, axes).elems().at(i)
     }
     #[inline(always)]
-    pub(crate) fn kd_nodes_at(&self, i: usize) -> &crate::prelude::ScalarView<KdNode> {
-        unsafe { &*(&raw mut (*self.get()).kd_nodes[i] as *mut crate::prelude::ScalarView<KdNode>) }
-    }
-
-    // `positions` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn positions_mut_ptr(&self) -> *mut VertexVec3 {
-        view_raw_mut!(self, positions)
+    pub(crate) fn kd_nodes_at(&self, i: usize) -> &View<KdNode> {
+        view_project_mut!(self, kd_nodes).elems().at(i)
     }
 
-    // `kd_indices` — scalar value accessor.
+    // `kd_indices` — the index buffer with its length, for bounds-checked reads.
     #[inline(always)]
-    pub(crate) fn kd_indices(&self) -> *mut u32 {
-        view_read!(self, kd_indices)
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_kd_indices(&self, kd_indices: *mut u32) {
-        view_write!(self, kd_indices, kd_indices)
+    pub(crate) fn kd_indices_view(&self) -> &crate::prelude::ListView<u32> {
+        view_project_mut!(self, kd_indices)
     }
 }
 
@@ -191,8 +179,8 @@ pub(crate) fn ngon_project(nc: &NgonContext, index: u32) -> Vec2 {
 
     // C: `ufbx_vec2 p;` — both fields are assigned below.
     let mut p = Vec2 { x: 0.0, y: 0.0 };
-    p.x = dot3(nc.axes_at(0).get(), point);
-    p.y = dot3(nc.axes_at(1).get(), point);
+    p.x = dot3(nc.axes_at(0).copied(), point);
+    p.y = dot3(nc.axes_at(1).copied(), point);
     p
 }
 
@@ -235,7 +223,7 @@ pub(crate) fn kd_check_point(nc: &NgonContext, tri: &KdTriangle, index: u32) -> 
 // plain call.
 #[cfg(feature = "triangulation")]
 #[inline(never)]
-pub(crate) unsafe fn kd_check_slow(
+pub(crate) fn kd_check_slow(
     nc: &NgonContext,
     tri: &KdTriangle,
     begin: u32,
@@ -251,24 +239,20 @@ pub(crate) unsafe fn kd_check_slow(
             ufbx_assert!(depth.get() < (32 - KD_FAST_DEPTH) as u32);
             depth.set(depth.get() + 1);
         });
-        // SAFETY: forwards the caller's `begin`/`count` KD-index range vouch to
-        // the recursive body unchanged.
-        let ret = unsafe { kd_check_slow_rec(nc, tri, begin, count, axis) };
+        let ret = kd_check_slow_rec(nc, tri, begin, count, axis);
         UFBXI_RECURSION_DEPTH.with(|depth| depth.set(depth.get() - 1));
         ret
     }
     #[cfg(not(feature = "regression"))]
     {
-        // SAFETY: forwards the caller's `begin`/`count` KD-index range vouch to
-        // the recursive body unchanged.
-        unsafe { kd_check_slow_rec(nc, tri, begin, count, axis) }
+        kd_check_slow_rec(nc, tri, begin, count, axis)
     }
 }
 
 // The recursive body (attached directly to `ufbxi_kd_check_slow` in
 // non-regression C builds; recursive calls go through the guarded wrapper).
 #[cfg(feature = "triangulation")]
-unsafe fn kd_check_slow_rec(
+fn kd_check_slow_rec(
     nc: &NgonContext,
     tri: &KdTriangle,
     begin: u32,
@@ -282,21 +266,18 @@ unsafe fn kd_check_slow_rec(
     // C: `ufbx_vertex_vec3 pos = nc->positions;` — the view reads the same
     // stable list pair without moving the non-`Copy` Rust header.
     let pos = nc.positions_view();
-    let kd_indices: *mut u32 = nc.kd_indices();
+    let kd_indices: &crate::prelude::ListView<u32> = nc.kd_indices_view();
 
     while count > 0 {
         let num_left: u32 = count / 2;
         let begin_right: u32 = begin.wrapping_add(num_left).wrapping_add(1);
         let num_right: u32 = count.wrapping_sub(num_left.wrapping_add(1));
 
-        // SAFETY: `num_left = count/2 < count`, so `begin + num_left` lies inside
-        // the `[begin, begin+count)` span of live `kd_indices` entries the caller
-        // vouches for.
-        let index: u32 = unsafe { *kd_indices.add(begin.wrapping_add(num_left) as usize) };
+        let index: u32 = kd_indices.copy_at(begin.wrapping_add(num_left) as usize);
         let corner = nc.face_view().index_begin().wrapping_add(index) as usize;
         let point_index = pos.indices_view().copy_at(corner) as usize;
         let point: Vec3 = pos.values_view().copy_at(point_index);
-        let split: Real = dot3(point, nc.axes_at(axis as usize).get());
+        let split: Real = dot3(point, nc.axes_at(axis as usize).copied());
         // `axis` is 0 or 1, in bounds for the length-2 `min_t`/`max_t` arrays.
         let hit_left: bool = tri.min_t[axis as usize] <= split;
         let hit_right: bool = tri.max_t[axis as usize] >= split;
@@ -306,9 +287,7 @@ unsafe fn kd_check_slow_rec(
                 return true;
             }
 
-            // SAFETY: `[begin_right, begin_right + num_right)` is the right half of
-            // the caller-vouched `[begin, begin + count)` KD-index span.
-            if unsafe { kd_check_slow(nc, tri, begin_right, num_right, axis ^ 1) } {
+            if kd_check_slow(nc, tri, begin_right, num_right, axis ^ 1) {
                 return true;
             }
         }
@@ -330,13 +309,9 @@ unsafe fn kd_check_slow_rec(
 // `ufbxi_recursive_function(bool, ufbxi_kd_check_fast, ...,
 // UFBXI_KD_FAST_DEPTH, ...)` (ufbx.c:28437-28438) — same guard split as
 // `ufbxi_kd_check_slow` above.
-// Stays `unsafe fn`: the KD-tree node fields it forwards (`slow_left`,
-// `slow_right`, `slow_end`, `index_plus_one`) are unchecked index contracts on
-// `nc`'s built KD tree — `kd_check_slow`'s run vouch and `kd_check_point`'s
-// in-range corner index — which `&NgonContext` cannot express.
 #[cfg(feature = "triangulation")]
 #[inline(never)]
-pub(crate) unsafe fn kd_check_fast(
+pub(crate) fn kd_check_fast(
     nc: &NgonContext,
     tri: &KdTriangle,
     kd_index: u32,
@@ -352,23 +327,19 @@ pub(crate) unsafe fn kd_check_fast(
             ufbx_assert!(d.get() < KD_FAST_DEPTH as u32);
             d.set(d.get() + 1);
         });
-        // SAFETY: forwards the caller's `nc` KD-tree contract to the recursive
-        // body unchanged.
-        let ret = unsafe { kd_check_fast_rec(nc, tri, kd_index, axis, depth) };
+        let ret = kd_check_fast_rec(nc, tri, kd_index, axis, depth);
         UFBXI_RECURSION_DEPTH.with(|d| d.set(d.get() - 1));
         ret
     }
     #[cfg(not(feature = "regression"))]
     {
-        // SAFETY: forwards the caller's `nc` KD-tree contract to the recursive
-        // body unchanged.
-        unsafe { kd_check_fast_rec(nc, tri, kd_index, axis, depth) }
+        kd_check_fast_rec(nc, tri, kd_index, axis, depth)
     }
 }
 
 // The recursive body (see `kd_check_slow_rec`).
 #[cfg(feature = "triangulation")]
-unsafe fn kd_check_fast_rec(
+fn kd_check_fast_rec(
     nc: &NgonContext,
     tri: &KdTriangle,
     kd_index: u32,
@@ -380,7 +351,7 @@ unsafe fn kd_check_fast_rec(
     let mut depth = depth;
 
     loop {
-        let node: KdNode = nc.kd_nodes_at(kd_index as usize).get();
+        let node: KdNode = nc.kd_nodes_at(kd_index as usize).copied();
         if node.index_plus_one == 0 {
             return false;
         }
@@ -400,32 +371,23 @@ unsafe fn kd_check_fast_rec(
 
             // Recurse always to the right if we hit both sides
             if depth.wrapping_add(1) == KD_FAST_DEPTH as u32 {
-                // SAFETY: `[slow_right, slow_end)` is a live span of `nc`'s KD index
-                // buffer recorded in the node.
-                if unsafe {
-                    kd_check_slow(
-                        nc,
-                        tri,
-                        node.slow_right,
-                        node.slow_end.wrapping_sub(node.slow_right),
-                        axis ^ 1,
-                    )
-                } {
+                if kd_check_slow(
+                    nc,
+                    tri,
+                    node.slow_right,
+                    node.slow_end.wrapping_sub(node.slow_right),
+                    axis ^ 1,
+                ) {
                     return true;
                 }
             } else {
-                // SAFETY: `child_kd_index + 1` is a child of a live node in
-                // `nc`'s KD tree, so `nc`'s tree contract carries into the
-                // recursive `kd_check_fast`.
-                if unsafe {
-                    kd_check_fast(
-                        nc,
-                        tri,
-                        child_kd_index.wrapping_add(1),
-                        axis ^ 1,
-                        depth.wrapping_add(1),
-                    )
-                } {
+                if kd_check_fast(
+                    nc,
+                    tri,
+                    child_kd_index.wrapping_add(1),
+                    axis ^ 1,
+                    depth.wrapping_add(1),
+                ) {
                     return true;
                 }
             }
@@ -437,43 +399,30 @@ unsafe fn kd_check_fast_rec(
 
         if depth == KD_FAST_DEPTH as u32 {
             if hit_left {
-                // SAFETY: `[slow_left, slow_right)` is a live span of `nc`'s KD index
-                // buffer recorded in the node.
-                return unsafe {
-                    kd_check_slow(
-                        nc,
-                        tri,
-                        node.slow_left,
-                        node.slow_right.wrapping_sub(node.slow_left),
-                        axis,
-                    )
-                };
+                return kd_check_slow(
+                    nc,
+                    tri,
+                    node.slow_left,
+                    node.slow_right.wrapping_sub(node.slow_left),
+                    axis,
+                );
             } else {
-                // SAFETY: `[slow_right, slow_end)` is a live span of `nc`'s KD index
-                // buffer recorded in the node.
-                return unsafe {
-                    kd_check_slow(
-                        nc,
-                        tri,
-                        node.slow_right,
-                        node.slow_end.wrapping_sub(node.slow_right),
-                        axis,
-                    )
-                };
+                return kd_check_slow(
+                    nc,
+                    tri,
+                    node.slow_right,
+                    node.slow_end.wrapping_sub(node.slow_right),
+                    axis,
+                );
             }
         }
     }
 }
 
 // ufbx.c:28483-28497 `ufbxi_kd_check`
-//
-// # Safety
-// `nc` must hold the KD nodes and slow-index runs produced by `kd_build` for
-// its current face; the borrowed triangle windows carry their own bounds, but
-// not that tree-state relation.
 #[cfg(feature = "triangulation")]
 #[inline(never)]
-pub(crate) unsafe fn kd_check(nc: &NgonContext, points: &[Vec2], indices: &[u32]) -> bool {
+pub(crate) fn kd_check(nc: &NgonContext, points: &[Vec2], indices: &[u32]) -> bool {
     assert!(points.len() >= 3);
     assert!(indices.len() >= 3);
     let zero = Vec2 {
@@ -498,8 +447,7 @@ pub(crate) unsafe fn kd_check(nc: &NgonContext, points: &[Vec2], indices: &[u32]
     tri.min_t[1] = min_real(min_real(points[0].y, points[1].y), points[2].y);
     tri.max_t[0] = max_real(max_real(points[0].x, points[1].x), points[2].x);
     tri.max_t[1] = max_real(max_real(points[0].y, points[1].y), points[2].y);
-    // SAFETY: forwards the caller's `nc` KD-tree contract to `kd_check_fast`.
-    unsafe { kd_check_fast(nc, &tri, 0, 0, 0) }
+    kd_check_fast(nc, &tri, 0, 0, 0)
 }
 
 // ufbx.c:28499-28507 `ufbxi_kd_index_less` (an `ufbxi_less_fn`)
@@ -567,7 +515,7 @@ fn kd_build_rec(
     // C: `ufbx_vertex_vec3 pos = nc->positions;` — the view reads the same
     // stable list pair without moving the non-`Copy` Rust header.
     let pos = nc.positions_view();
-    let axis_dir: Vec3 = nc.axes_at(axis as usize).get();
+    let axis_dir: Vec3 = nc.axes_at(axis as usize).copied();
     let face: Face = nc.face();
 
     nc.set_cur_axis_dir(axis_dir);
@@ -593,14 +541,14 @@ fn kd_build_rec(
         let corner = face.index_begin.wrapping_add(index) as usize;
         let point_index = pos.indices_view().copy_at(corner) as usize;
         let point = pos.values_view().copy_at(point_index);
-        let mut node: KdNode = kd.get();
+        let mut node: KdNode = kd.copied();
         node.split = dot3(axis_dir, point);
         node.index_plus_one = index.wrapping_add(1);
 
         if depth.wrapping_add(1) == KD_FAST_DEPTH as u32 {
             // C: `(uint32_t)(indices - nc->kd_indices)`, both in the one KD
             // index buffer.
-            let offset = indices.as_mut_ptr() as usize - nc.kd_indices() as usize;
+            let offset = indices.as_mut_ptr() as usize - nc.kd_indices_view().data() as usize;
             node.slow_left = (offset / size_of::<u32>()) as u32;
             node.slow_right = node.slow_left.wrapping_add(num_left);
             node.slow_end = node.slow_right.wrapping_add(num_right);
@@ -609,7 +557,7 @@ fn kd_build_rec(
             node.slow_right = u32::MAX;
             node.slow_end = u32::MAX;
         }
-        kd.set(node);
+        kd.write_value(node);
     }
 
     let child_fast: u32 = fast_index.wrapping_mul(2).wrapping_add(1);
@@ -709,12 +657,11 @@ impl View<NgonEdge> {
 }
 
 // ufbx.c:28580-28779 `ufbxi_triangulate_ngon`
-// Stays `unsafe fn`: the bounded run carries the output/scratch allocation,
-// but `nc.face` must still describe a valid range in `nc.positions`, and the
-// face-size arithmetic must remain in C's non-wrapping allocation domain.
+// The bounded run carries the output/scratch allocation; every corner of `nc.face`
+// is read through `nc.positions`'s own checked lists.
 #[cfg(feature = "triangulation")]
 #[inline(never)]
-pub(crate) unsafe fn triangulate_ngon(nc: &NgonContext, indices: Run<'_, u32>) -> u32 {
+pub(crate) fn triangulate_ngon(nc: &NgonContext, indices: Run<'_, u32>) -> u32 {
     assert!(indices.len() <= u32::MAX as usize);
     let face: Face = nc.face();
     ufbx_assert!(face.num_indices > 4);
@@ -744,13 +691,13 @@ pub(crate) unsafe fn triangulate_ngon(nc: &NgonContext, indices: Run<'_, u32>) -
             z: 0.0,
         }
     };
-    nc.axes_at(0).set(slow_normalized_cross3(&axis, &normal));
+    nc.axes_at(0)
+        .write_value(slow_normalized_cross3(&axis, &normal));
     nc.axes_at(1)
-        .set(slow_normalized_cross3(&normal, &nc.axes_at(0).get()));
-    nc.axes_at(2).set(normal);
+        .write_value(slow_normalized_cross3(&normal, &nc.axes_at(0).copied()));
+    nc.axes_at(2).write_value(normal);
 
-    let kd_indices = indices.as_mut_ptr();
-    nc.set_kd_indices(kd_indices);
+    nc.kd_indices_view().set_run(indices);
 
     // Collect all the reflex corners for intersection testing.
     let mut num_kd_indices: u32 = 0;
@@ -876,16 +823,11 @@ pub(crate) unsafe fn triangulate_ngon(nc: &NgonContext, indices: Run<'_, u32>) -
                 // If there is no reflex angle contained within the triangle formed
                 // by `{ a, b, c }` connect the vertices `a - c` (prev, next) directly.
                 let side_begin = side as usize;
-                // SAFETY: the KD tree in `nc` was built above from the current
-                // face's reflex corners; both slices are the selected local
-                // three-corner window.
-                if !unsafe {
-                    kd_check(
-                        nc,
-                        &points[side_begin..side_begin + 3],
-                        &point_indices[side_begin..side_begin + 3],
-                    )
-                } {
+                if !kd_check(
+                    nc,
+                    &points[side_begin..side_begin + 3],
+                    &point_indices[side_begin..side_begin + 3],
+                ) {
                     let ia: u32 = point_indices[side.wrapping_add(0) as usize];
                     let ib: u32 = point_indices[side.wrapping_add(1) as usize];
                     let ic: u32 = point_indices[side.wrapping_add(2) as usize];
