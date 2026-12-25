@@ -1101,140 +1101,85 @@ pub(crate) fn tessellate_nurbs_surface_imp(
     mesh_view.element().set_typed_id(u32::MAX);
     mesh_view.element().set_element_id(u32::MAX);
 
-    // SAFETY: `positions` is the checked non-null `num_indices + 1` result
-    // push advanced past its reserved zero element, so `num_indices` slots
-    // follow it; every sample `ix < num_indices` adds at most one first-seen
-    // position, so `num_positions <= num_indices`, and the sampling loop wrote
-    // each `[0, num_positions)` slot. `vertex_ix` is the checked non-null
-    // `4 * num_faces` push and the face loop wrote every slot below
-    // `dst_index <= 4 * num_faces`. Both live in `tc->result`, which the
-    // finished mesh imp owns.
-    unsafe {
-        mesh_view.vertices_view().set_data(positions);
-        mesh_view.vertices_view().set_count(num_positions as usize);
-    }
+    // SAFETY: every run lives in `tc->result`, which the finished mesh imp owns.
+    // - `positions` is the checked non-null `num_indices + 1` result push
+    //   advanced past its reserved zero element, so `num_indices` slots follow
+    //   it; every sample `ix < num_indices` adds at most one first-seen
+    //   position, so `num_positions <= num_indices`, and the sampling loop wrote
+    //   each `[0, num_positions)` slot.
+    // - `normals` has the same layout and length but is not initialized yet:
+    //   nothing reads it before `compute_normals` below writes all
+    //   `num_positions` slots (`finalize_mesh` only copies the list header into
+    //   `skinned_normal`).
+    // - `vertex_ix` and `attrib_ix` are checked non-null `4 * num_faces` pushes
+    //   and the face loop wrote every slot below `dst_index <= 4 * num_faces`;
+    //   each stored index is a grid sample `< num_indices`.
+    // - `faces` is the checked non-null `num_faces` push, fully written by the
+    //   face loop (it runs `faces_u * faces_v == num_faces` times).
+    // - `uvs`, `tangents` and `bitangents` hold `num_indices` initialized slots
+    //   past their zero element. Their count is C's `dst_index` (ufbx.c:28255)
+    //   and is NOT shown here to be bounded by those slots: the pair is kept for
+    //   C byte parity, no in-crate reader iterates it, and values are only
+    //   reached through `attrib_ix`.
+    let (
+        positions_list,
+        normals_list,
+        vertex_ix_list,
+        attrib_ix_list,
+        faces_list,
+        uvs_list,
+        tangents_list,
+        bitangents_list,
+    ) = unsafe {
+        (
+            List::from_raw_parts(positions, num_positions as usize),
+            List::from_raw_parts(normals, num_positions as usize),
+            List::from_raw_parts(vertex_ix, dst_index),
+            List::from_raw_parts(attrib_ix, dst_index),
+            List::from_raw_parts(faces, num_faces),
+            List::from_raw_parts(uvs, dst_index),
+            List::from_raw_parts(tangents, dst_index),
+            List::from_raw_parts(bitangents, dst_index),
+        )
+    };
+    mesh_view.vertices_view().set(positions_list);
     mesh_view.set_num_vertices(num_positions as usize);
-    // SAFETY: as above for `vertex_ix` / `dst_index`.
-    unsafe {
-        mesh_view.vertex_indices_view().set_data(vertex_ix);
-        mesh_view.vertex_indices_view().set_count(dst_index);
-    }
+    let vertex_indices = mesh_view.vertex_indices_view();
+    vertex_indices.set(vertex_ix_list);
 
-    // SAFETY: `faces` is the checked non-null `num_faces` result push and the
-    // face loop wrote both fields of every `faces[0..num_faces)` entry (it
-    // runs `faces_u * faces_v == num_faces` times); `tc->result` keeps it live.
-    unsafe {
-        mesh_view.faces_view().set_data(faces);
-        mesh_view.faces_view().set_count(num_faces);
-    }
+    mesh_view.faces_view().set(faces_list);
 
-    mesh_view.vertex_position().set_exists(true);
-    // SAFETY: the same `(positions, num_positions)` and `(vertex_ix,
-    // dst_index)` pairs published to `vertices` / `vertex_indices` above.
-    unsafe {
-        mesh_view
-            .vertex_position()
-            .values_view()
-            .set_data(positions);
-        mesh_view
-            .vertex_position()
-            .values_view()
-            .set_count(num_positions as usize);
-        mesh_view
-            .vertex_position()
-            .indices_view()
-            .set_data(vertex_ix);
-        mesh_view
-            .vertex_position()
-            .indices_view()
-            .set_count(dst_index);
-    }
-    mesh_view.vertex_position().set_unique_per_vertex(true);
+    let vertex_position = mesh_view.vertex_position();
+    vertex_position.set_exists(true);
+    vertex_position
+        .values_view()
+        .set(mesh_view.vertices_view().copied());
+    vertex_position.indices_view().set(vertex_indices.copied());
+    vertex_position.set_unique_per_vertex(true);
 
-    // C publishes the compacted corner count for these three parameter-grid
-    // value lists. The headers may exceed the sampled storage, so only their
-    // index lists are used as bounded runs in this path.
-    mesh_view.vertex_uv().set_exists(true);
-    // SAFETY: `uvs` is the checked non-null `num_indices + 1` push advanced
-    // past its zero element, so `num_indices` initialized slots follow it.
-    // The `values` count is C's `dst_index` (ufbx.c:28255) and is NOT shown
-    // here to be bounded by those slots (see the note above): the pair is
-    // kept for C byte parity and no in-crate reader
-    // iterates it. Values are only reached through `indices`, which is sound:
-    // `attrib_ix` is the checked non-null `4 * num_faces` push, every slot
-    // below `dst_index <= 4 * num_faces` was written, and each stored index is
-    // a grid sample `< num_indices`.
-    unsafe {
-        mesh_view.vertex_uv().values_view().set_data(uvs);
-        mesh_view.vertex_uv().values_view().set_count(dst_index);
-        mesh_view.vertex_uv().indices_view().set_data(attrib_ix);
-        mesh_view.vertex_uv().indices_view().set_count(dst_index);
-    }
+    let vertex_uv = mesh_view.vertex_uv();
+    vertex_uv.set_exists(true);
+    vertex_uv.values_view().set(uvs_list);
+    vertex_uv.indices_view().set(attrib_ix_list);
 
-    mesh_view.vertex_normal().set_exists(true);
-    // SAFETY: `normals` is the checked non-null `num_indices + 1` push advanced
-    // past its zero element, so `num_positions <= num_indices` slots follow it
-    // in `tc->result`. They are not initialized yet: nothing reads them before
-    // `compute_normals` below writes all `num_positions` of them
-    // (`finalize_mesh` only copies the list header into `skinned_normal`).
-    // `(vertex_ix, dst_index)` is the pair argued for `vertex_indices` above.
-    unsafe {
-        mesh_view.vertex_normal().values_view().set_data(normals);
-        mesh_view
-            .vertex_normal()
-            .values_view()
-            .set_count(num_positions as usize);
-        mesh_view.vertex_normal().indices_view().set_data(vertex_ix);
-        mesh_view
-            .vertex_normal()
-            .indices_view()
-            .set_count(dst_index);
-    }
+    let vertex_normal = mesh_view.vertex_normal();
+    vertex_normal.set_exists(true);
+    vertex_normal.values_view().set(normals_list);
+    vertex_normal.indices_view().set(vertex_indices.copied());
 
-    mesh_view.vertex_tangent().set_exists(true);
-    // SAFETY: as for `vertex_uv` above: `tangents` holds `num_indices`
-    // initialized slots past its zero element, the `values` count is C's
-    // `dst_index` and is not shown to be bounded by them, and the
-    // `(attrib_ix, dst_index)` index pair is sound.
-    unsafe {
-        mesh_view.vertex_tangent().values_view().set_data(tangents);
-        mesh_view
-            .vertex_tangent()
-            .values_view()
-            .set_count(dst_index);
-        mesh_view
-            .vertex_tangent()
-            .indices_view()
-            .set_data(attrib_ix);
-        mesh_view
-            .vertex_tangent()
-            .indices_view()
-            .set_count(dst_index);
-    }
+    let vertex_tangent = mesh_view.vertex_tangent();
+    vertex_tangent.set_exists(true);
+    vertex_tangent.values_view().set(tangents_list);
+    vertex_tangent
+        .indices_view()
+        .set(vertex_uv.indices_view().copied());
 
-    mesh_view.vertex_bitangent().set_exists(true);
-    // SAFETY: as for `vertex_uv` above: `bitangents` holds `num_indices`
-    // initialized slots past its zero element, the `values` count is C's
-    // `dst_index` and is not shown to be bounded by them, and the
-    // `(attrib_ix, dst_index)` index pair is sound.
-    unsafe {
-        mesh_view
-            .vertex_bitangent()
-            .values_view()
-            .set_data(bitangents);
-        mesh_view
-            .vertex_bitangent()
-            .values_view()
-            .set_count(dst_index);
-        mesh_view
-            .vertex_bitangent()
-            .indices_view()
-            .set_data(attrib_ix);
-        mesh_view
-            .vertex_bitangent()
-            .indices_view()
-            .set_count(dst_index);
-    }
+    let vertex_bitangent = mesh_view.vertex_bitangent();
+    vertex_bitangent.set_exists(true);
+    vertex_bitangent.values_view().set(bitangents_list);
+    vertex_bitangent
+        .indices_view()
+        .set(vertex_uv.indices_view().copied());
 
     mesh_view.set_num_faces(num_faces);
     mesh_view.set_num_triangles(num_triangles);

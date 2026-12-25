@@ -456,6 +456,22 @@ impl<'a, T, M: Mode> Run<'a, T, M> {
         }
     }
 
+    /// Mode-generic raw constructor (see [`View::mint`]).
+    ///
+    /// # Safety
+    /// `base` must address `count` contiguous slots that stay alive and unmoved
+    /// for `'a`, with provenance adequate for `M`; the slots must be
+    /// initialized before they are read. Null is allowed when `count == 0`.
+    #[inline(always)]
+    pub(crate) unsafe fn mint(base: *mut T, count: usize) -> Self {
+        debug_assert!(count == 0 || !base.is_null());
+        Self {
+            base,
+            count,
+            _marker: PhantomData,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn len(self) -> usize {
         self.count
@@ -571,6 +587,17 @@ impl<'a, T> Run<'a, T, Mut> {
         // SAFETY: both sub-runs were bounds-checked against this run's
         // allocated, write-capable slots; `ptr::copy` allows them to overlap.
         unsafe { core::ptr::copy(src.base, dst.base, count) };
+    }
+
+    /// C: `memcpy(data, src, count * sizeof(T))`; the lengths must match.
+    #[inline(always)]
+    pub(crate) fn copy_from_slice(self, src: &[T])
+    where
+        T: Copy,
+    {
+        assert!(self.count == src.len());
+        // SAFETY: both runs are `count` long, and `ptr::copy` allows overlap.
+        unsafe { core::ptr::copy(src.as_ptr(), self.base, self.count) };
     }
 
     /// Bounds-checked initialization or replacement of one slot.

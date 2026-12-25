@@ -546,6 +546,24 @@ bind). The goal is not a zero unsafe count — it is that every residual
     plain `fn(&View<T, Const>, &View<T, Const>) -> bool`; what C passes through
     `void *user` is captured by a closure.
   - A nested-struct accessor on a context view → `view_project_mut!`.
+  - `ufbxi_for_ptr_list(T, p, list)` → `for x in list_view.iter()`, and
+    `ufbxi_for_list(T, x, list)` → `for x in Run::from_list(list_view).iter()`.
+    `list.data[i]` of a pointer list is `ref_at(i)` / `set_ref_at(i, r)`;
+    `list.count = n` for a smaller `n` is `truncate(n)`.
+  - `&prop->value_vec3`, `prop->value_real`, `m->cols[i]`, `v.v[i]` →
+    `value_vec4_view().xyz_view()`, `.x()`/`.set_x()`, `m.col(i)`, `v.reals()`
+    (`native/components.rs`).
+  - `ufbxi_map_grow/find/insert(&uc->some_map, T, hash, &key)` → the context's
+    typed map accessor, e.g. `uc.fbx_id_map().find(hash, &key)`. It returns a
+    `MapSlot` holding an index, since growing the map moves its items.
+  - `ufbxi_pop(buf, T, n, dst)` → `buf.pop_run(run)`, or `pop_discard::<T>(n)`
+    for a null `dst`; the buffer asserts its depth.
+  - `(T*)arr->data` of a parsed value array → `arr.run::<T>()`, which asserts
+    the array's element type.
+  - `memcpy(dst, src, n * sizeof(T))` between bounded runs →
+    `run.copy_from_slice(src)`.
+  - A record pushed and then filled field by field →
+    `buf.push_one::<T>()` followed by `write_value(T { .. })`.
 - **Never assign through a getter.** `view.list().count = n` compiles and
   writes to a temporary copy. Use the setter or the `_view()` projection.
 - **Unsafe scope shrinks progressively**: function-wide `unsafe` gives way to

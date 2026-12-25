@@ -1011,7 +1011,8 @@ fn binary_parse_node_rec(
         // `tmp_buf`, which only appends, so it stays alive, unmoved and
         // write-capable for the rest of this branch.
         let arr: &View<ValueArray> = unsafe { View::<ValueArray>::from_ptr(arr) };
-        arr.set_type_(normalize_array_type(arr_info.type_, b'b'));
+        // SAFETY: every branch below sets a payload of this element type.
+        unsafe { arr.set_type_(normalize_array_type(arr_info.type_, b'b')) };
 
         // Peek the first bytes of the array. We can always look at least 13 bytes
         // ahead safely as valid FBX files must end in a 13/25 byte NULL record.
@@ -1325,16 +1326,17 @@ fn binary_parse_node_rec(
                 }?;
             }
 
-            arr.set_data(arr_data as *mut c_void);
-            arr.set_size(size as usize);
+            // SAFETY: the `size`-element `dst_type` allocation above, filled by
+            // the conversion or by the deferred task before the node is read.
+            unsafe { arr.set_payload(arr_data as *mut c_void, size as usize) };
         } else if c == b'0' || c == b'-' {
             // Ignore the array
-            arr.set_type_(if c == b'-' { b'-' } else { dst_type });
-            // SAFETY: points 32 bytes into the shared zero-size sentinel, a
-            // static of at least 64 bytes (so the offset is in bounds; the
-            // size-0 array is never dereferenced).
-            arr.set_data(unsafe { ZERO_SIZE_BUFFER.as_ptr().add(32) } as *mut c_void);
-            arr.set_size(0);
+            // SAFETY: an empty payload of either type. Its address is 32 bytes
+            // into the shared zero-size sentinel, a static of at least 64 bytes.
+            unsafe {
+                arr.set_type_(if c == b'-' { b'-' } else { dst_type });
+                arr.set_payload(ZERO_SIZE_BUFFER.as_ptr().add(32) as *mut c_void, 0);
+            }
         } else {
             // Allocate `num_values` elements for the array and parse single values into it.
             let arr_data: *mut u8 =
@@ -1351,8 +1353,8 @@ fn binary_parse_node_rec(
                     tmp_buf,
                 )
             }?;
-            arr.set_data(arr_data as *mut c_void);
-            arr.set_size(num_values as usize);
+            // SAFETY: the `num_values`-element `dst_type` run just filled.
+            unsafe { arr.set_payload(arr_data as *mut c_void, num_values as usize) };
         }
 
         // Post-process boolean arrays

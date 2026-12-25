@@ -3241,6 +3241,15 @@ def emit_view_impls(rs: RustStruct):
                 emit(f"self.{field.name}().view()")
             unindent()
             emit("}")
+        if field.type.ir.base_name in ("ufbx_vec2", "ufbx_vec3", "ufbx_vec4", "ufbx_quat"):
+            # In-place vector projection for component access (native/components.rs);
+            # the by-value read above serves whole-vector copies.
+            emit("#[inline(always)]")
+            emit(f"pub(crate) fn {base}_view(&self) -> &View<{field.type.name}, M> {{")
+            indent()
+            emit(f"view_project!(self, {field.name})")
+            unindent()
+            emit("}")
         if field.type.is_string:
             # In-place string projection: the anchored carrier for the safe
             # `bytes()` read (prelude.rs `View<String, M>`); the by-value read

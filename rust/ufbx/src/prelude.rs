@@ -612,6 +612,13 @@ impl<T> ListView<T> {
         self.set(unsafe { List::from_raw_parts(data, if data.is_null() { 0 } else { n }) });
         !data.is_null()
     }
+    /// C: `list.count = n;` where `n` does not grow the list.
+    #[inline(always)]
+    pub(crate) fn truncate(&self, n: usize) {
+        assert!(n <= self.count());
+        // SAFETY: a prefix of a valid run is a valid run.
+        unsafe { self.set_count(n) };
+    }
     /// Write the `count` half of the descriptor (C: `list.count = n;`).
     ///
     /// # Safety
@@ -667,9 +674,38 @@ impl<T, M: crate::native::view::Mode> crate::native::view::View<RefList<T>, M> {
             crate::native::view::View::mint(elem)
         }
     }
+    /// C: `ufbxi_for_ptr_list(T, p_elem, list)`.
+    #[inline(always)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &crate::native::view::View<T, M>> {
+        (0..self.count()).map(|index| self.at(index))
+    }
+    /// Bounds-checked read of the stored reference itself (C: `list.data[index]`),
+    /// for identity compares and stores.
+    #[inline(always)]
+    pub(crate) fn ref_at(&self, index: usize) -> Ref<T> {
+        assert!(index < self.count());
+        // SAFETY: as for `at`, the slot is inside the vouched run of non-null
+        // `Ref<T>`s.
+        unsafe { *self.data().add(index) }
+    }
 }
 
 impl<T> RefListView<T> {
+    /// Bounds-checked write of the stored reference (C: `list.data[index] = p;`).
+    #[inline(always)]
+    pub(crate) fn set_ref_at(&self, index: usize, value: Ref<T>) {
+        assert!(index < self.count());
+        // SAFETY: the slot is inside the list's own run, which a `Mut` view may
+        // write.
+        unsafe { (self.data() as *mut Ref<T>).add(index).write(value) }
+    }
+    /// C: `list.count = n;` where `n` does not grow the list.
+    #[inline(always)]
+    pub(crate) fn truncate(&self, n: usize) {
+        assert!(n <= self.count());
+        // SAFETY: a prefix of a valid run is a valid run.
+        unsafe { self.set_count(n) };
+    }
     /// Write the `count` half of the descriptor (C: `list.count = n;`).
     ///
     /// # Safety

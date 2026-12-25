@@ -37,7 +37,7 @@ use crate::native::allocator::free;
 #[cfg(feature = "obj")]
 use crate::native::api::EMPTY_STRING;
 #[cfg(feature = "obj")]
-use crate::native::buf::{buf_free, pop, BufView};
+use crate::native::buf::{buf_free, BufView};
 use crate::native::error::Fail;
 #[cfg(feature = "obj")]
 use crate::native::error::{
@@ -152,6 +152,13 @@ impl ObjMeshView {
     #[inline(always)]
     pub(crate) fn fbx_mesh(&self) -> *mut Mesh {
         view_read!(self, fbx_mesh)
+    }
+    #[inline(always)]
+    pub(crate) fn fbx_mesh_view(&self) -> &View<Mesh> {
+        assert!(!self.fbx_mesh().is_null());
+        // SAFETY: a non-null slot is the mesh's own element, pushed by
+        // `obj_push_mesh` in uc's element arena (write-capable provenance).
+        unsafe { View::<Mesh>::from_ptr(self.fbx_mesh()) }
     }
     #[inline(always)]
     pub(crate) fn fbx_node(&self) -> *mut UfbxNode {
@@ -295,9 +302,7 @@ pub(crate) fn obj_push_mesh(uc: &Context) -> Result<(), Fail> {
         "mesh->fbx_node && mesh->fbx_mesh"
     );
 
-    // SAFETY: `mesh->fbx_mesh` is the element push result, non-null past the
-    // check above, living in uc's own element arena (write-capable provenance).
-    let fbx_mesh: &View<Mesh> = unsafe { View::<Mesh>::from_ptr(mesh_view.fbx_mesh()) };
+    let fbx_mesh: &View<Mesh> = mesh_view.fbx_mesh_view();
     fbx_mesh.vertex_position().set_unique_per_vertex(true);
 
     ufbxi_check!(
@@ -329,17 +334,10 @@ pub(crate) fn obj_push_mesh(uc: &Context) -> Result<(), Fail> {
 #[cfg(feature = "obj")]
 #[inline(never)]
 pub(crate) fn obj_flush_mesh(uc: &Context) -> Result<(), Fail> {
-    if uc.obj().mesh().is_null() {
+    let Some(mesh) = uc.obj().mesh_view() else {
         return Ok(());
-    }
-
-    // SAFETY: the current mesh is a live `tmp_meshes` entry, non-null past the
-    // guard above; anchoring it as a view resolves `fbx_mesh` through the
-    // accessor.
-    let mesh: &ObjMeshView = unsafe { ObjMeshView::from_ptr(uc.obj().mesh()) };
-    // SAFETY: `mesh->fbx_mesh` is the mesh's own element (non-null since
-    // `obj_push_mesh`) in uc's element arena (write-capable provenance).
-    let fbx_mesh: &View<Mesh> = unsafe { View::<Mesh>::from_ptr(mesh.fbx_mesh()) };
+    };
+    let fbx_mesh: &View<Mesh> = mesh.fbx_mesh_view();
 
     let num_props: usize = uc.obj().tmp_props_view().num_items();
     obj_pop_props(uc, fbx_mesh.element().props().props_view(), num_props)?;
@@ -597,14 +595,7 @@ pub(crate) fn obj_span_token(uc: &Context, start_token: usize, end_token: usize)
     let end_token = min_sz(end_token, uc.obj().num_tokens() - 1);
 
     ufbx_assert!(start_token <= end_token);
-    // SAFETY: both indices are `< num_tokens` (asserted above / clamped into
-    // range), so they index the tokenizer's stored token run.
-    let (start, end): (String, String) = unsafe {
-        (
-            *uc.obj().tokens().add(start_token),
-            *uc.obj().tokens().add(end_token),
-        )
-    };
+    let (start, end): (String, String) = (uc.obj().token(start_token), uc.obj().token(end_token));
     let num_between: usize = to_size(end.data as isize - start.data as isize);
 
     let mut result = start;
@@ -918,40 +909,36 @@ pub(crate) fn obj_parse_indices(
     }
     // Anchor the current-mesh view at the ObjContext root; thread it into the
     // per-index leaf (`obj_parse_index`) below.
-    // SAFETY: the current mesh is a live `tmp_meshes` entry, non-null after the
-    // push above.
-    let mesh: &ObjMeshView = unsafe { ObjMeshView::from_ptr(uc.obj().mesh()) };
+    let mesh: &ObjMeshView = uc.obj().mesh_view().unwrap();
 
     if uc.obj().material_dirty() {
         if uc.obj().usemtl_fbx_id() != 0 {
-            let entry: *mut FbxIdEntry = find_fbx_id(uc, uc.obj().usemtl_fbx_id());
-            ufbx_assert!(!entry.is_null());
-            // SAFETY: `entry` is uc's own fbx-id map entry for the active
-            // `usemtl` id, non-null past the assert; the connection targets
-            // uc's connection arena and the mesh reads go through the anchored
-            // view.
-            unsafe {
-                if mesh.usemtl_base() == 0 || (*entry).user_id < mesh.usemtl_base() {
-                    connect_oo(uc, uc.obj().usemtl_fbx_id(), mesh.fbx_node_id())?;
+            let entry = find_fbx_id(uc, uc.obj().usemtl_fbx_id());
+            ufbx_assert!(entry.is_some());
+            let entry = entry.unwrap();
+            if mesh.usemtl_base() == 0 || entry.get().user_id < mesh.usemtl_base() {
+                connect_oo(uc, uc.obj().usemtl_fbx_id(), mesh.fbx_node_id())?;
 
-                    // C: `uint32_t index = ++uc->obj.usemtl_index;`
-                    uc.obj()
-                        .set_usemtl_index(uc.obj().usemtl_index().wrapping_add(1));
-                    let index: u32 = uc.obj().usemtl_index();
-                    ufbxi_check!(uc, index < u32::MAX, "index < UINT32_MAX");
-                    (*entry).user_id = index;
-
-                    if mesh.usemtl_base() == 0 {
-                        mesh.set_usemtl_base(index);
-                    }
-                    uc.obj()
-                        .set_face_material(index.wrapping_sub(mesh.usemtl_base()));
-                }
-                // C-parity: the assignment above is immediately overwritten
-                // here; both are in the C source and both are kept.
+                // C: `uint32_t index = ++uc->obj.usemtl_index;`
                 uc.obj()
-                    .set_face_material((*entry).user_id.wrapping_sub(mesh.usemtl_base()));
+                    .set_usemtl_index(uc.obj().usemtl_index().wrapping_add(1));
+                let index: u32 = uc.obj().usemtl_index();
+                ufbxi_check!(uc, index < u32::MAX, "index < UINT32_MAX");
+                entry.set(FbxIdEntry {
+                    user_id: index,
+                    ..entry.get()
+                });
+
+                if mesh.usemtl_base() == 0 {
+                    mesh.set_usemtl_base(index);
+                }
+                uc.obj()
+                    .set_face_material(index.wrapping_sub(mesh.usemtl_base()));
             }
+            // C-parity: the assignment above is immediately overwritten
+            // here; both are in the C source and both are kept.
+            uc.obj()
+                .set_face_material(entry.get().user_id.wrapping_sub(mesh.usemtl_base()));
         } else {
             uc.obj().set_face_material(NO_INDEX);
         }
@@ -986,51 +973,42 @@ pub(crate) fn obj_parse_indices(
         }
 
         let hash: u32 = hash_ptr!(name.data);
-        // SAFETY: looks the interned name pointer up in the obj parser's own
-        // group map (keyed by that pointer, whose address is taken from an
-        // unaliased local).
-        let mut entry: *mut ObjGroupEntry =
-            unsafe { uc.obj().group_map_view().find(hash, &name.data) };
-        if entry.is_null() {
-            // SAFETY: as for the `find` above — same map, same key.
-            entry = unsafe { uc.obj().group_map_view().insert(hash, &name.data) };
-            ufbxi_check!(uc, !entry.is_null(), "entry");
-            // SAFETY: `entry` is the fresh non-null insert result.
-            unsafe {
-                (*entry).name = name.data;
-                (*entry).mesh_id = 0;
-                (*entry).local_id = 0;
-            }
+        let mut entry = uc.obj().group_map().find(hash, &name.data);
+        if entry.is_none() {
+            let new_entry = uc.obj().group_map().insert(hash, &name.data);
+            ufbxi_check!(uc, new_entry.is_some(), "entry");
+            entry = Some(new_entry.unwrap().set(ObjGroupEntry {
+                name: name.data,
+                mesh_id: 0,
+                local_id: 0,
+            }));
         }
+        let entry = entry.unwrap();
 
-        // SAFETY: `mesh.fbx_mesh()` is the mesh's own element (non-null since
-        // `obj_push_mesh`) in uc's element arena (write-capable provenance).
-        let fbx_mesh: &View<Mesh> = unsafe { View::<Mesh>::from_ptr(mesh.fbx_mesh()) };
+        let fbx_mesh: &View<Mesh> = mesh.fbx_mesh_view();
         let mesh_id: u32 = fbx_mesh.element().element_id();
 
-        // SAFETY: `entry` is the group-map entry found or inserted above;
-        // `group` is the fresh result of the arena push, checked non-null, and
-        // lives on the obj parser's own `tmp_face_group_infos` arena.
-        unsafe {
-            if (*entry).mesh_id != mesh_id {
-                // C: `uint32_t id = mesh->num_groups++;`
-                let id: u32 = mesh.num_groups();
-                mesh.set_num_groups(mesh.num_groups().wrapping_add(1));
-                (*entry).mesh_id = mesh_id;
-                (*entry).local_id = id;
+        if entry.get().mesh_id != mesh_id {
+            // C: `uint32_t id = mesh->num_groups++;`
+            let id: u32 = mesh.num_groups();
+            mesh.set_num_groups(mesh.num_groups().wrapping_add(1));
+            entry.set(ObjGroupEntry {
+                mesh_id,
+                local_id: id,
+                ..entry.get()
+            });
 
-                let group: *mut FaceGroup = uc
-                    .obj()
-                    .tmp_face_group_infos_view()
-                    .push_zero::<FaceGroup>(1);
-                ufbxi_check!(uc, !group.is_null(), "group");
-                let group: &View<FaceGroup> = View::<FaceGroup>::from_ptr(group);
-                group.set_id(0);
-                group.set_name(name);
-            }
-
-            uc.obj().set_face_group((*entry).local_id);
+            let group = uc
+                .obj()
+                .tmp_face_group_infos_view()
+                .push_zero_one::<FaceGroup>();
+            ufbxi_check!(uc, group.is_some(), "group");
+            let group: &View<FaceGroup> = group.unwrap();
+            group.set_id(0);
+            group.set_name(name);
         }
+
+        uc.obj().set_face_group(entry.get().local_id);
 
         if !uc.obj().has_face_group() {
             uc.obj().set_has_face_group(true);
@@ -1088,10 +1066,9 @@ pub(crate) fn obj_parse_indices(
     }
 
     for ix in 0..num_indices {
-        // SAFETY: `token_begin + ix` is inside the caller's token window (its
-        // end is bounded by `num_tokens`), so it indexes a readable stored
-        // token span.
-        let mut tok = unsafe { (*uc.obj().tokens().add(token_begin + ix)).as_bytes() };
+        // SAFETY: a stored token's span lies in the current line window, which
+        // stays unmoved until the next `obj_tokenize_line`.
+        let mut tok = unsafe { uc.obj().token(token_begin + ix).as_bytes() };
         for attrib in 0..OBJ_NUM_ATTRIBS as u32 {
             tok = obj_parse_index(uc, mesh, tok, attrib)?;
         }
@@ -1160,21 +1137,10 @@ pub(crate) fn obj_parse_comment(uc: &Context) -> Result<(), Fail> {
         // Pop standard vertex colors and replace them with MRGB colors
         if num_color > uc.obj().mrgb_vertex_count() {
             let num_pop: usize = num_color - uc.obj().mrgb_vertex_count();
-            // SAFETY: discards `num_pop` entries from the obj parser's own
-            // color arenas (`num_pop` is the surplus over the MRGB count, so
-            // the arenas hold at least that much); null destination drops them.
-            unsafe {
-                pop::<bool>(
-                    uc.obj().tmp_color_valid_view(),
-                    num_pop,
-                    core::ptr::null_mut(),
-                );
-                pop::<Real>(
-                    uc.obj().tmp_vertices_at(ObjAttrib::Color as usize),
-                    num_pop * 4,
-                    core::ptr::null_mut(),
-                );
-            }
+            uc.obj().tmp_color_valid_view().pop_discard::<bool>(num_pop);
+            uc.obj()
+                .tmp_vertices_at(ObjAttrib::Color as usize)
+                .pop_discard::<Real>(num_pop * 4);
             uc.obj()
                 .vertex_count_at(ObjAttrib::Color as usize)
                 .set(uc.obj().vertex_count_at(ObjAttrib::Color as usize).get() - num_pop);
@@ -1252,11 +1218,11 @@ pub(crate) fn obj_parse_material(uc: &Context) -> Result<(), Fail> {
     let fbx_id: u64 = synthetic_id_from_string(uc, name.data);
     ufbxi_check!(uc, fbx_id != 0, "fbx_id");
 
-    let entry: *mut FbxIdEntry = find_fbx_id(uc, fbx_id);
+    let entry = find_fbx_id(uc, fbx_id);
 
     uc.obj().set_usemtl_fbx_id(fbx_id);
 
-    if entry.is_null() {
+    if entry.is_none() {
         // C: `ufbxi_element_info info = { 0 };`
         let mut info: ElementInfo = crate::native::zeroed::zeroed();
         info.fbx_id = fbx_id;
@@ -1327,26 +1293,19 @@ pub(crate) fn obj_pop_vertices(
 
     let count: usize =
         uc.obj().tmp_vertices_at(attrib as usize).num_items() - (min_index as usize) * stride;
-    let mut data: *mut Real = uc.result_view().push::<Real>(count + 4);
-    ufbxi_check!(uc, !data.is_null(), "data");
+    let data = uc.result_view().push_run::<Real>(count + 4);
+    ufbxi_check!(uc, data.is_some(), "data");
+    let data = data.unwrap();
 
-    // SAFETY: `data` is the fresh non-null `count + 4` element run, so its
-    // first four slots are the padding quad written here and the run holds
-    // `count` more elements past that quad.
-    unsafe {
-        *data.add(0) = 0.0f32 as Real;
-        *data.add(1) = 0.0f32 as Real;
-        *data.add(2) = 0.0f32 as Real;
-        *data.add(3) = 0.0f32 as Real;
-        data = data.add(4);
-    }
+    data.write_at(0, 0.0f32 as Real);
+    data.write_at(1, 0.0f32 as Real);
+    data.write_at(2, 0.0f32 as Real);
+    data.write_at(3, 0.0f32 as Real);
+    let data = data.subrun(4, count);
 
-    // SAFETY: pops `count` items off this attribute's own `tmp_vertices` arena
-    // (`count` is that arena's item count above `min_index`, computed above)
-    // into the `count`-element tail of the fresh run.
-    unsafe { pop::<Real>(uc.obj().tmp_vertices_at(attrib as usize), count, data) };
+    uc.obj().tmp_vertices_at(attrib as usize).pop_run(data);
 
-    dst.data = data;
+    dst.data = data.as_ptr();
     dst.count = count;
     Ok(())
 }
@@ -1377,31 +1336,18 @@ pub(crate) fn obj_setup_attrib(
         );
 
         // Pop indices without copying if the attribute is not used
-        // SAFETY: discards this mesh's `num_indices` entries from the
-        // attribute's own `tmp_indices` arena; a null destination drops them.
-        unsafe {
-            pop::<u64>(
-                uc.obj().tmp_indices_at(attrib as usize),
-                num_indices,
-                core::ptr::null_mut(),
-            );
-        }
+        uc.obj()
+            .tmp_indices_at(attrib as usize)
+            .pop_discard::<u64>(num_indices);
         return Ok(());
     }
 
     let min_index: u64 = if non_disjoint { 0 } else { mesh_min_ix };
     let tmp_indices = tmp_indices.subrun(0, num_indices);
 
-    // SAFETY: pops this mesh's `num_indices` entries off the attribute's own
-    // `tmp_indices` arena into `tmp_indices`, the caller-supplied scratch run
-    // sized for the widest mesh.
-    unsafe {
-        pop::<u64>(
-            uc.obj().tmp_indices_at(attrib as usize),
-            num_indices,
-            tmp_indices.as_mut_ptr(),
-        );
-    }
+    uc.obj()
+        .tmp_indices_at(attrib as usize)
+        .pop_run(tmp_indices);
 
     // SAFETY: the pop above initialized the first `num_indices` slots of the
     // caller's scratch run, which remains stable and unwritten while read here.
@@ -1504,15 +1450,9 @@ pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
 
     // Pop unused fast indices
     for i in 0..OBJ_NUM_ATTRIBS {
-        // SAFETY: discards the tail the fast-index writer reserved but never
-        // filled (`num_left` of the attribute's own `tmp_indices` arena).
-        unsafe {
-            pop::<u64>(
-                uc.obj().tmp_indices_at(i),
-                uc.obj().fast_indices_at(i).num_left(),
-                core::ptr::null_mut(),
-            );
-        }
+        uc.obj()
+            .tmp_indices_at(i)
+            .pop_discard::<u64>(uc.obj().fast_indices_at(i).num_left());
     }
 
     // Check if the file has disjoint vertices
@@ -1573,11 +1513,7 @@ pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
     while i > 0 {
         let mesh: &ObjMeshView = meshes.at(i - 1);
 
-        // SAFETY: `mesh->fbx_mesh` is this mesh's own `ufbx_mesh` element in
-        // uc's element arena (non-null since `obj_push_mesh`), so its
-        // provenance is write-capable; anchoring it once puts every field
-        // access below on the accessor path.
-        let fbx_mesh: &View<Mesh> = unsafe { View::<Mesh>::from_ptr(mesh.fbx_mesh()) };
+        let fbx_mesh: &View<Mesh> = mesh.fbx_mesh_view();
 
         let num_faces: usize = mesh.num_faces();
 
@@ -1673,15 +1609,7 @@ pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
                         .face_group_view()
                         .set(unsafe { List::from_raw_parts(face_group_data, num_faces) });
                 } else {
-                    // SAFETY: the discarding pop takes this mesh's own faces
-                    // off the obj parser's `tmp_face_group` arena.
-                    unsafe {
-                        pop::<u32>(
-                            uc.obj().tmp_face_group_view(),
-                            num_faces,
-                            core::ptr::null_mut(),
-                        );
-                    }
+                    uc.obj().tmp_face_group_view().pop_discard::<u32>(num_faces);
                 }
             }
 
@@ -1741,19 +1669,15 @@ pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
                     let mut all_valid: bool = true;
                     let max_index: usize = fbx_mesh.vertex_position().values_view().count();
                     // C: `ufbxi_for_list(uint32_t, p_ix, fbx_mesh->vertex_position.indices)`
-                    let mut p_ix: *mut u32 =
-                        fbx_mesh.vertex_position().indices_view().data() as *mut u32;
-                    let p_ix_end: *mut u32 =
-                        add_ptr(p_ix, fbx_mesh.vertex_position().indices_view().count());
-                    while p_ix != p_ix_end {
-                        if (*p_ix as usize) < max_index {
-                            if *color_valid.add(*p_ix as usize) {
+                    for p_ix in Run::from_list(fbx_mesh.vertex_position().indices_view()).iter() {
+                        let ix = p_ix.copied() as usize;
+                        if ix < max_index {
+                            if *color_valid.add(ix) {
                                 has_color = true;
                             } else {
                                 all_valid = false;
                             }
                         }
-                        p_ix = p_ix.add(1);
                     }
 
                     if has_color {
@@ -1773,31 +1697,19 @@ pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
                         fbx_mesh.vertex_color().set_unique_per_vertex(true);
 
                         if !all_valid {
-                            let mut indices: *mut u32 =
-                                fbx_mesh.vertex_color().indices_view().data() as *mut u32;
-                            indices = uc
-                                .result_view()
-                                .push_copy_raw::<u32>(mesh.num_indices(), indices);
-                            ufbxi_check!(uc, !indices.is_null(), "indices");
+                            // C: `indices = ufbxi_push_copy(...)`, published into
+                            // `vertex_color.indices` after the fix-up loop.
+                            let indices = fbx_mesh.vertex_color().indices_view();
+                            ufbxi_check!(uc, indices.push_dup(uc.result_view()), "indices");
 
                             let num_values: usize = fbx_mesh.vertex_color().values_view().count();
                             // C: `ufbxi_for(uint32_t, p_ix, indices, mesh->num_indices)`
-                            let mut p_ix: *mut u32 = indices;
-                            let p_ix_end: *mut u32 = add_ptr(p_ix, mesh.num_indices());
-                            while p_ix != p_ix_end {
-                                if *p_ix as usize >= num_values || !*color_valid.add(*p_ix as usize)
-                                {
-                                    // SAFETY: `p_ix` addresses a live,
-                                    // write-capable entry of the copied index
-                                    // run — an adequate mint for the `Mut`
-                                    // index-slot view.
-                                    let p_dst: &View<u32> = View::<u32, Mut>::from_ptr(p_ix);
-                                    fix_index(uc, p_dst, *p_ix, num_values)?;
+                            for p_ix in Run::from_list(indices).iter() {
+                                let ix = p_ix.copied();
+                                if ix as usize >= num_values || !*color_valid.add(ix as usize) {
+                                    fix_index(uc, p_ix, ix, num_values)?;
                                 }
-                                p_ix = p_ix.add(1);
                             }
-
-                            fbx_mesh.vertex_color().indices_view().set_data(indices);
                         }
                     }
                 }
@@ -1808,18 +1720,13 @@ pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
 
         if uc.retain_mesh_parts() {
             let num_parts: usize = mesh.num_groups() as usize;
-            let face_group_parts_data: *mut MeshPart =
-                uc.result_view().push_zero::<MeshPart>(num_parts);
             ufbxi_check!(
                 uc,
-                !face_group_parts_data.is_null(),
+                fbx_mesh
+                    .face_group_parts_view()
+                    .push_zero(uc.result_view(), num_parts),
                 "fbx_mesh->face_group_parts.data"
             );
-            // SAFETY: `face_group_parts_data` is the checked, zero-initialized
-            // `num_parts`-part run in uc's stable result arena.
-            fbx_mesh
-                .face_group_parts_view()
-                .set(unsafe { List::from_raw_parts(face_group_parts_data, num_parts) });
         }
 
         if mesh.num_groups() > 1 {
@@ -2014,14 +1921,18 @@ pub(crate) fn obj_flush_material(uc: &Context) -> Result<(), Fail> {
         return Ok(());
     }
 
-    let entry: *mut FbxIdEntry = find_fbx_id(uc, uc.obj().usemtl_fbx_id());
-    ufbx_assert!(!entry.is_null());
+    let entry = find_fbx_id(uc, uc.obj().usemtl_fbx_id());
+    ufbx_assert!(entry.is_some());
+    let entry = entry.unwrap();
     // SAFETY: `entry` is uc's own fbx-id map entry for the active `usemtl` id
     // (non-null past the assert), and `obj_parse_material` grew the obj
     // parser's `tmp_materials` array to cover that element id when it recorded
     // the material there.
-    let material: *mut Material =
-        unsafe { *uc.obj().tmp_materials().add((*entry).element_id as usize) };
+    let material: *mut Material = unsafe {
+        *uc.obj()
+            .tmp_materials()
+            .add(entry.get().element_id as usize)
+    };
 
     // SAFETY: `material` is the element stored for this id, living in uc's own
     // element arena (write-capable provenance).
@@ -2070,7 +1981,7 @@ pub(crate) unsafe fn obj_parse_prop(
     // 4-real view (ufbx.h); the generated struct keeps only the `value_vec4`
     // member (PORTING.md union table). The reinterpreted `value_vec4` field is
     // four contiguous `Real`s.
-    let value_real_arr: *mut Real = prop.value_vec4_raw() as *mut Real;
+    let value_real_arr = prop.value_vec4_view().reals();
 
     // C: `uc->obj.tokens[..]` — one carrier for both token walks below.
     // SAFETY: `tokens` / `num_tokens` are the obj context's own paired growth
@@ -2097,9 +2008,7 @@ pub(crate) unsafe fn obj_parse_prop(
             break;
         }
 
-        // SAFETY: `num_reals < 4` (loop condition) bounds the four-`Real` view
-        // of the prop's own `value_vec4`.
-        unsafe { *value_real_arr.add(num_reals) = val as Real };
+        value_real_arr.write_at(num_reals, val as Real);
         if num_reals == 0 {
             prop.set_value_int(f64_to_i64(val));
             flags |= PropFlags::VALUE_INT.raw();

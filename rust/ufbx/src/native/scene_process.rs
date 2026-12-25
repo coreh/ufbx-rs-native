@@ -185,29 +185,29 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+use crate::native::components::Reals;
 use crate::native::view::view_project_mut;
 use crate::native::zeroed::enum_from_raw;
-use core::ffi::c_void;
 use core::mem::{size_of, MaybeUninit};
 use core::ptr;
 
 use crate::generated::{
     Anim, AnimCurve, AnimLayer, AnimProp, AnimStack, AnimValue, ApertureFormat, ApertureMode,
-    AspectMode, AudioClip, AudioLayer, BlendChannel, BlendDeformer, BlendKeyframe, BlendMode,
-    BlendShape, Bone, BonePose, CacheDeformer, CacheFile, CacheFileFormat, Camera, ColorSet,
-    Connection, Constraint, ConstraintAimUpType, ConstraintTarget, ConstraintType, CoordinateAxes,
-    CoordinateAxis, DisplayLayer, Element, ElementType, Exporter, Face, FileFormat, GateFit,
-    GeometryTransformHandling, IndexErrorHandling, InheritMode, InheritModeHandling, Light,
-    LightAreaShape, LightDecay, LightType, LineCurve, LodDisplay, LodGroup, LodLevel, Material,
-    MaterialFbxMap, MaterialFbxMaps, MaterialFeature, MaterialFeatureInfo, MaterialFeatures,
-    MaterialMap, MaterialPbrMap, MaterialPbrMaps, MaterialTexture, Matrix, Mesh, MeshPart,
-    Metadata, MirrorAxis, NameElement, Node, NurbsBasis, NurbsCurve, NurbsSurface, NurbsTopology,
+    Application, AspectMode, AudioClip, AudioLayer, BlendChannel, BlendDeformer, BlendKeyframe,
+    BlendMode, BlendShape, Bone, BonePose, CacheDeformer, CacheFile, CacheFileFormat, Camera,
+    ColorSet, Connection, Constraint, ConstraintAimUpType, ConstraintTarget, ConstraintType,
+    CoordinateAxes, CoordinateAxis, DisplayLayer, Element, ElementType, Exporter, Face, FileFormat,
+    GateFit, GeometryTransformHandling, IndexErrorHandling, InheritMode, InheritModeHandling,
+    Light, LightAreaShape, LightDecay, LightType, LineCurve, LodDisplay, LodGroup, LodLevel,
+    Material, MaterialFbxMap, MaterialFbxMaps, MaterialFeature, MaterialFeatureInfo,
+    MaterialFeatures, MaterialMap, MaterialPbrMap, MaterialPbrMaps, MaterialTexture, Matrix, Mesh,
+    MeshPart, MirrorAxis, NameElement, Node, NurbsBasis, NurbsCurve, NurbsSurface, NurbsTopology,
     PivotHandling, Pose, ProjectionMode, Prop, PropFlags, PropType, Props, Quat, RotationOrder,
-    Scene, SceneSettings, SelectionNode, SelectionSet, Shader, ShaderBinding, ShaderPropBinding,
-    ShaderTexture, ShaderTextureInput, ShaderTextureType, ShaderType, SkinCluster, SkinDeformer,
-    SkinVertex, SkinWeight, SkinningMethod, SnapMode, SpaceConversion, StereoCamera, Texture,
-    TextureFile, TextureLayer, TextureType, TimeMode, TimeProtocol, TopoEdge, Transform,
-    TransformOverride, UvSet, Vec2, Vec3, Vec4, Video, VoidList, WarningType, WrapMode,
+    Scene, SelectionNode, SelectionSet, Shader, ShaderBinding, ShaderPropBinding, ShaderTexture,
+    ShaderTextureInput, ShaderTextureType, ShaderType, SkinCluster, SkinDeformer, SkinVertex,
+    SkinWeight, SkinningMethod, SnapMode, SpaceConversion, StereoCamera, Texture, TextureFile,
+    TextureLayer, TextureType, TimeMode, TimeProtocol, TopoEdge, Transform, TransformOverride,
+    UvSet, Vec2, Vec3, Vec4, Video, WarningType, WrapMode,
 };
 use crate::native::api::{
     compute_normals, compute_topology, coordinate_axes_valid, euler_to_quat, find_blob_len,
@@ -229,9 +229,9 @@ use crate::native::hash::{hash64, hash_ptr};
 use crate::native::parse::{
     find_enum, find_int, find_prop, find_prop_with_key, find_real, find_vec3, get_element_extra,
     get_name_key, is_node_property_name, is_quat_identity, is_transform_identity, is_vec3_zero,
-    is_vec4_zero, matrix_all_zero, name_key_less, Context, FbxAttrEntry, FbxIdEntry, FileContent,
-    MeshExtra, PropView, PropsView, Refcount, SceneMetadataView, SceneSettingsView, SceneView,
-    TextureExtra, TextureFileEntry, TmpBonePose, TmpConnection, TmpMaterialTexture, TmpMeshTexture,
+    is_vec4_zero, matrix_all_zero, name_key_less, Context, FileContent, MeshExtra, PropView,
+    PropsView, Refcount, SceneMetadataView, SceneSettingsView, SceneView, TextureExtra,
+    TextureFileEntry, TmpBonePose, TmpConnection, TmpMaterialTexture, TmpMeshTexture,
     ELEMENT_TYPE_COUNT,
 };
 // Only reachable from the two `ufbxi_regression_assert`s in `ufbxi_get_transform`
@@ -442,8 +442,16 @@ impl crate::native::view::View<TmpBonePose> {
         view_read!(self, bone_fbx_id)
     }
     #[inline(always)]
+    pub(crate) fn set_bone_fbx_id(&self, value: u64) {
+        view_write!(self, bone_fbx_id, value)
+    }
+    #[inline(always)]
     pub(crate) fn bone_to_world(&self) -> Matrix {
         view_read!(self, bone_to_world)
+    }
+    #[inline(always)]
+    pub(crate) fn bone_to_world_view(&self) -> &crate::native::view::View<Matrix> {
+        view_project_mut!(self, bone_to_world)
     }
 }
 
@@ -742,16 +750,16 @@ pub(crate) fn pre_finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             let tmp: *mut TmpConnection = tmp_connections.add(i);
             let pre: *mut PreConnection = pre_connections.add(i);
 
-            let src_entry: *mut FbxIdEntry = find_fbx_id(uc, (*tmp).src);
-            let dst_entry: *mut FbxIdEntry = find_fbx_id(uc, (*tmp).dst);
+            let src_entry = find_fbx_id(uc, (*tmp).src);
+            let dst_entry = find_fbx_id(uc, (*tmp).dst);
 
-            let src: *mut Element = if !src_entry.is_null() {
-                *elements.add((*src_entry).element_id as usize)
+            let src: *mut Element = if let Some(src_entry) = src_entry {
+                *elements.add(src_entry.get().element_id as usize)
             } else {
                 ptr::null_mut()
             };
-            let dst: *mut Element = if !dst_entry.is_null() {
-                *elements.add((*dst_entry).element_id as usize)
+            let dst: *mut Element = if let Some(dst_entry) = dst_entry {
+                *elements.add(dst_entry.get().element_id as usize)
             } else {
                 ptr::null_mut()
             };
@@ -1320,15 +1328,13 @@ pub(crate) fn pre_finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
 // ufbx.c:18626-18633 `ufbxi_find_element_by_fbx_id`
 #[inline(never)]
 pub(crate) fn find_element_by_fbx_id(uc: &Context, fbx_id: u64) -> *mut Element {
-    let entry: *mut FbxIdEntry = find_fbx_id(uc, fbx_id);
-    if !entry.is_null() {
-        // SAFETY: `entry` is non-null (checked) and a valid FbxIdEntry from the
-        // id map; its `element_id` indexes the scene's element array by
-        // construction.
-        return unsafe {
-            *(uc.scene_view().elements_view().data() as *mut *mut Element)
-                .add((*entry).element_id as usize)
-        };
+    if let Some(entry) = find_fbx_id(uc, fbx_id) {
+        // C: `return uc->scene.elements.data[entry->element_id];`
+        return uc
+            .scene_view()
+            .elements_view()
+            .at(entry.get().element_id as usize)
+            .get();
     }
     ptr::null_mut()
 }
@@ -1583,11 +1589,8 @@ pub(crate) fn sort_connections(
 // ufbx.c:18734-18742 `ufbxi_find_attribute_fbx_id`
 pub(crate) fn find_attribute_fbx_id(uc: &Context, node_fbx_id: u64) -> u64 {
     let hash: u32 = hash64(node_fbx_id);
-    // SAFETY: `fbx_attr_map` stores `FbxAttrEntry` items keyed by a `u64` value.
-    let entry: *mut FbxAttrEntry = unsafe { uc.fbx_attr_map_view().find(hash, &node_fbx_id) };
-    if !entry.is_null() {
-        // SAFETY: `entry` is non-null (checked) and a valid FbxAttrEntry.
-        return unsafe { (*entry).attr_fbx_id };
+    if let Some(entry) = uc.fbx_attr_map().find(hash, &node_fbx_id) {
+        return entry.get().attr_fbx_id;
     }
     node_fbx_id
 }
@@ -2234,13 +2237,9 @@ pub(crate) fn linearize_nodes(uc: &Context) -> Result<(), Fail> {
         }
     }
 
-    // SAFETY: pops the two temporary runs pushed above off uc's own tmp stack,
-    // discarding the values.
-    unsafe {
-        // Pop the temporary arrays
-        pop::<usize>(uc.tmp_stack_view(), num_nodes, ptr::null_mut());
-        pop::<*mut Node>(uc.tmp_stack_view(), num_nodes, ptr::null_mut());
-    }
+    // Pop the temporary arrays
+    uc.tmp_stack_view().pop_discard::<usize>(num_nodes);
+    uc.tmp_stack_view().pop_discard::<*mut Node>(num_nodes);
 
     Ok(())
 }
@@ -2865,9 +2864,7 @@ pub(crate) fn fetch_textures<M: Mode>(
             // C: `tex->shader_prop = tex->material_prop = conn->dst_prop;`
             tex.set_material_prop(conn.dst_prop());
             tex.set_shader_prop(tex.material_prop());
-            // SAFETY: the checked source type pins the stored ref to a live
-            // `ufbx_texture` in the scene arena.
-            tex.set_texture(unsafe { Ref::from_ptr(conn.src().ptr() as *mut Texture) });
+            tex.set_texture(conn.src().downcast::<Texture>().unwrap());
             num_textures += 1;
         }
     }
@@ -2965,15 +2962,7 @@ pub(crate) fn fetch_deformers(
             {
                 ufbxi_check!(
                     uc,
-                    // SAFETY: `conn.src_ptr()` addresses one initialized
-                    // `Ref<Element>` in the result-owned connection run. The
-                    // destination is in the distinct tmp-stack buffer, so the
-                    // one-item source and destination runs cannot overlap.
-                    !unsafe {
-                        uc.tmp_stack_view()
-                            .push_copy_raw::<Ref<Element>>(1, conn.src_ptr())
-                    }
-                    .is_null(),
+                    !uc.tmp_stack_view().push_copy_ref(&conn.src()).is_null(),
                     "((ufbx_element**)ufbxi_push_size_copy((&uc->tmp_stack), sizeof(ufbx_element*), (1), (&conn->src)))"
                 );
                 num_deformers += 1;
@@ -3020,9 +3009,7 @@ pub(crate) fn fetch_blend_keyframes(
             // C: `ufbx_blend_keyframe key = { (ufbx_blend_shape*)conn->src };`
             // — the remaining fields are zero-initialized.
             let key = BlendKeyframe {
-                // SAFETY: `type_ == BlendShape` (checked) pins the source ref to
-                // a live `ufbx_blend_shape`.
-                shape: unsafe { Ref::from_ptr(conn.src().ptr() as *mut BlendShape) },
+                shape: conn.src().downcast::<BlendShape>().unwrap(),
                 target_weight: 0.0,
                 effective_weight: 0.0,
             };
@@ -3064,11 +3051,7 @@ pub(crate) fn fetch_texture_layers(
             // The layer's source texture is an arena element reached through the
             // connection (write provenance), so its view anchors the property
             // lookups exactly like the typed element views in `finalize_scene`.
-            // SAFETY: `type_ == Texture` (checked) makes the source ref name a
-            // live, context-owned `ufbx_texture`; the checked cast establishes
-            // one typed Ref used by both the view and the stored layer field.
-            let texture: Ref<Texture> =
-                unsafe { Ref::from_ptr(conn.src().ptr().cast::<Texture>()) };
+            let texture: Ref<Texture> = conn.src().downcast::<Texture>().unwrap();
             let texture_view: &TextureView = texture.view();
             // C: `ufbx_texture_layer layer = { texture };` — the remaining
             // fields are zero-initialized (`UFBX_BLEND_TRANSLUCENT` == 0).
@@ -3342,47 +3325,36 @@ pub(crate) fn sort_blend_keyframes(
 // (ufbx.c:19451)
 
 // ufbx.c:19453 `typedef void (*ufbxi_mat_transform_fn)(ufbx_vec4 *a);`
-pub(crate) type MatTransformFn = unsafe extern "C" fn(a: *mut Vec4);
+// Internal to the material tables, so the parameter is the viewed vector.
+pub(crate) type MatTransformFn = fn(a: &View<Vec4>);
 
 // ufbx.c:19455 `ufbxi_mat_transform_invert_x`
-pub(crate) unsafe extern "C" fn mat_transform_invert_x(v: *mut Vec4) {
-    // SAFETY: `v` is the live `ufbx_vec4` the mapping walker hands its transform
-    // callback (C: `ufbxi_mat_transform_fn` is always called on `&map->value_vec4`).
-    unsafe { (*v).x = 1.0 - (*v).x };
+pub(crate) fn mat_transform_invert_x(v: &View<Vec4>) {
+    v.set_x(1.0 - v.x());
 }
 // ufbx.c:19456 `ufbxi_mat_transform_unknown_shininess`
 // C-parity: `ufbx_sqrt` takes/returns `double`, so the product and the
 // subtraction are evaluated in `double` regardless of `ufbx_real`'s width; the
 // `(ufbx_real)0.1` cast happens before the widening back to `double`.
-pub(crate) unsafe extern "C" fn mat_transform_unknown_shininess(v: *mut Vec4) {
-    // SAFETY: `v` is the live `ufbx_vec4` the mapping walker hands its transform
-    // callback (C: `ufbxi_mat_transform_fn` is always called on `&map->value_vec4`).
-    unsafe {
-        if (*v).x >= 0.0 {
-            (*v).x = (1.0f64 - math::sqrt(as_f64!((*v).x)) * as_f64!(0.1f64 as Real)) as Real;
-        }
-        if !((*v).x >= 0.0) {
-            (*v).x = 0.0;
-        }
+pub(crate) fn mat_transform_unknown_shininess(v: &View<Vec4>) {
+    if v.x() >= 0.0 {
+        v.set_x((1.0f64 - math::sqrt(as_f64!(v.x())) * as_f64!(0.1f64 as Real)) as Real);
+    }
+    if !(v.x() >= 0.0) {
+        v.set_x(0.0);
     }
 }
 // ufbx.c:19457 `ufbxi_mat_transform_blender_opacity`
-pub(crate) unsafe extern "C" fn mat_transform_blender_opacity(v: *mut Vec4) {
-    // SAFETY: `v` is the live `ufbx_vec4` the mapping walker hands its transform
-    // callback (C: `ufbxi_mat_transform_fn` is always called on `&map->value_vec4`).
-    unsafe { (*v).x = 1.0 - (*v).x };
+pub(crate) fn mat_transform_blender_opacity(v: &View<Vec4>) {
+    v.set_x(1.0 - v.x());
 }
 // ufbx.c:19458 `ufbxi_mat_transform_blender_shininess`
-pub(crate) unsafe extern "C" fn mat_transform_blender_shininess(v: *mut Vec4) {
-    // SAFETY: `v` is the live `ufbx_vec4` the mapping walker hands its transform
-    // callback (C: `ufbxi_mat_transform_fn` is always called on `&map->value_vec4`).
-    unsafe {
-        if (*v).x >= 0.0 {
-            (*v).x = (1.0f64 - math::sqrt(as_f64!((*v).x)) * as_f64!(0.1f64 as Real)) as Real;
-        }
-        if !((*v).x >= 0.0) {
-            (*v).x = 0.0;
-        }
+pub(crate) fn mat_transform_blender_shininess(v: &View<Vec4>) {
+    if v.x() >= 0.0 {
+        v.set_x((1.0f64 - math::sqrt(as_f64!(v.x())) * as_f64!(0.1f64 as Real)) as Real);
+    }
+    if !(v.x() >= 0.0) {
+        v.set_x(0.0);
     }
 }
 
@@ -4363,10 +4335,8 @@ pub(crate) unsafe fn fetch_mapping_maps(
                     if (mapping.flags & SHADER_MAPPING_MULTIPLY_VALUE) != 0 {
                         // C: `ufbxi_f64_to_i64(map->value_vec4.x)` — the real
                         // argument promotes to double at the call.
-                        // SAFETY: the map view's own live `value_vec4` field; the
-                        // C statement updates only its `x` lane, which no
-                        // single-level view accessor can address.
-                        unsafe { (*map.value_vec4_raw()).x *= prop.value_vec4().x };
+                        let value_vec4 = map.value_vec4_view();
+                        value_vec4.set_x(value_vec4.x() * prop.value_vec4_view().x());
                         map.set_value_int(f64_to_i64(as_f64!(map.value_vec4().x)));
                     } else {
                         map.set_value_vec4(prop.value_vec4());
@@ -4381,19 +4351,14 @@ pub(crate) unsafe fn fetch_mapping_maps(
                         let transform_fn: MatTransformFn = MAT_TRANSFORM_FNS
                             [mapping.transform as usize]
                             .expect("material transform fn");
-                        // SAFETY: the argument is the map view's own live
-                        // `value_vec4`, which those callbacks are contracted to
-                        // take.
-                        unsafe { transform_fn(map.value_vec4_raw()) };
+                        transform_fn(map.value_vec4_view());
                     }
 
                     let prop_flags: u32 = prop.flags().raw();
                     if (mapping.flags & SHADER_MAPPING_DEFAULT_W_1) != 0
                         && (prop_flags & PropFlags::VALUE_VEC4.raw()) == 0
                     {
-                        // SAFETY: the map view's own live `value_vec4` field; the
-                        // C statement updates only its `w` lane.
-                        unsafe { (*map.value_vec4_raw()).w = 1.0f32 as Real };
+                        map.value_vec4_view().set_w(1.0f32 as Real);
                     }
                     if (mapping.flags & SHADER_MAPPING_WIDEN_TO_RGB) != 0
                         && (prop_flags & PropFlags::VALUE_REAL.raw()) != 0
@@ -4401,12 +4366,9 @@ pub(crate) unsafe fn fetch_mapping_maps(
                         // C-parity: `map->value_vec3` is the `ufbx_material_map`
                         // value union's 3-real view; the generated struct keeps
                         // only `value_vec4`, whose x/y/z overlay it exactly.
-                        // SAFETY: the map view's own live `value_vec4` field; the
-                        // C statements update only its `y` and `z` lanes.
-                        unsafe {
-                            (*map.value_vec4_raw()).y = map.value_vec4().x;
-                            (*map.value_vec4_raw()).z = map.value_vec4().x;
-                        }
+                        let value_vec4 = map.value_vec4_view();
+                        value_vec4.set_y(value_vec4.x());
+                        value_vec4.set_z(value_vec4.x());
                     }
                     if (prop_flags & PropFlags::VALUE_REAL.raw()) != 0 {
                         map.set_value_components(1);
@@ -4445,12 +4407,10 @@ pub(crate) fn update_factor(factor_map: &MaterialMapView, color_map: &MaterialMa
         if color_map.has_value() && !is_vec4_zero(color_map.value_vec4()) {
             // C-parity: `factor_map->value_real` is the value union's first
             // real (`value_vec4.x` in the generated struct).
-            // SAFETY: the factor view's own live `value_vec4` field.
-            unsafe { (*factor_map.value_vec4_raw()).x = 1.0f32 as Real };
+            factor_map.value_vec4_view().set_x(1.0f32 as Real);
             factor_map.set_value_int(1);
         } else {
-            // SAFETY: as above.
-            unsafe { (*factor_map.value_vec4_raw()).x = 0.0f32 as Real };
+            factor_map.value_vec4_view().set_x(0.0f32 as Real);
             factor_map.set_value_int(0);
         }
     }
@@ -4668,16 +4628,11 @@ impl crate::native::view::View<Material> {
 impl MaterialMapView {
     #[inline(always)]
     pub(crate) fn value_real(&self) -> Real {
-        // SAFETY: one level past the leaf macros: `value_vec4_raw` projects the
-        // view's own live `value_vec4` member, initialized by the zero-fill in
-        // `ufbxi_fetch_maps`, and `.x` is the first `ufbx_real` of it.
-        unsafe { (*self.value_vec4_raw()).x }
+        self.value_vec4_view().x()
     }
     #[inline(always)]
     pub(crate) fn set_value_real(&self, value: Real) {
-        // SAFETY: as `value_real`; `value_vec4_raw` exists on `Mut` views only,
-        // so the projection carries write-capable provenance.
-        unsafe { (*self.value_vec4_raw()).x = value }
+        self.value_vec4_view().set_x(value);
     }
 }
 
@@ -5253,9 +5208,7 @@ pub(crate) unsafe fn generate_normals(
     // copy is spelled as a byte-identical `copy_nonoverlapping`.
     mesh.set_skinned_normal(mesh.vertex_normal().copied());
 
-    // SAFETY: `tmp_stack` is `uc`'s own live buffer and the `num_indices`
-    // `TopoEdge`s pushed above are still its topmost entries.
-    unsafe { pop::<TopoEdge>(uc.tmp_stack_view(), num_indices, ptr::null_mut()) };
+    uc.tmp_stack_view().pop_discard::<TopoEdge>(num_indices);
 
     Ok(())
 }
@@ -5303,9 +5256,7 @@ pub(crate) fn push_prop_prefix<M: Mode>(
     dst.set(prefix);
 
     if stack_size > 0 {
-        // SAFETY: `stack_size > 0` only when the push above ran, so those bytes
-        // are still `tmp_stack`'s topmost entries.
-        unsafe { pop::<u8>(uc.tmp_stack_view(), stack_size, ptr::null_mut()) };
+        uc.tmp_stack_view().pop_discard::<u8>(stack_size);
     }
 
     Ok(())
@@ -5538,7 +5489,6 @@ pub(crate) fn finalize_shader_texture<'a>(
         || classid == 0x896ef2fc44bd743f
     {
         type_ = ShaderTextureType::SelectOutput as u32;
-    // SAFETY: as above.
     } else if c_strcmp(
         View::<String, Const>::from_ref(&max_texture).bytes(),
         b"OSLMap",
@@ -5631,12 +5581,6 @@ pub(crate) fn finalize_shader_texture<'a>(
         return Ok(());
     }
 
-    // SAFETY: walks the texture's own property table (`count` entries); the
-    // growth targets uc's own paired `tmp_arr`/`tmp_arr_size` state, `input` is
-    // the entry the grow just made room for (and is zeroed before use), and every
-    // `base` is null-checked before its deref. Each stored `prop.to_ref()` refers
-    // to an entry of that scene-arena property table, which outlives the inputs
-    // (`to_ref` contract).
     let texture_props: List<Prop> = texture_view.props_view().props();
     unsafe {
         // C: `ufbxi_for_list(ufbx_prop, prop, texture->props.props)`
@@ -5924,34 +5868,28 @@ pub(crate) fn insert_texture_file(uc: &Context, texture: &TextureView) -> Result
         return Ok(());
     }
     let hash: u32 = hash_ptr!(key);
-    // SAFETY: `texture_file_map` stores `TextureFileEntry` items keyed by the
-    // interned filename pointer, compared as a pointer value only.
-    let mut entry: *mut TextureFileEntry = unsafe { uc.texture_file_map_view().find(hash, &key) };
-    if entry.is_null() {
-        // SAFETY: as for the `find` above — same map, same key.
-        entry = unsafe { uc.texture_file_map_view().insert(hash, &key) };
-        ufbxi_check!(uc, !entry.is_null(), "entry");
+    let mut entry = uc.texture_file_map().find(hash, &key);
+    if entry.is_none() {
+        let new_entry = uc.texture_file_map().insert(hash, &key);
+        ufbxi_check!(uc, new_entry.is_some(), "entry");
+        let new_entry = new_entry.unwrap();
 
         let file_view = uc.tmp_view().push_zero_one::<TextureFile>();
         ufbxi_check!(uc, file_view.is_some(), "file");
         let file_view = file_view.unwrap();
-        let file = file_view.get();
         // The insert grew the map, so its size is at least one.
         file_view.set_index(uc.texture_file_map_view().size() - 1);
 
-        // SAFETY: `entry` is the fresh non-null map slot above, and `file` the
-        // fresh push, which lives in `uc`'s `tmp` arena for the rest of the read.
-        unsafe {
-            (*entry).key = key;
-            (*entry).file = file;
-        }
+        entry = Some(new_entry.set(TextureFileEntry {
+            key,
+            file: file_view.get(),
+        }));
     }
+    let entry = entry.unwrap();
 
-    // SAFETY: `entry` is non-null — either the hit from `map_find` or the freshly
-    // filled insert above — and points to a live `TextureFileEntry` whose `file`
-    // link is a `ufbx_texture_file` pushed on uc's `tmp` arena, live and unmoved
-    // for the rest of the read.
-    let file: &TextureFileView = unsafe { TextureFileView::from_ptr((*entry).file) };
+    // SAFETY: the entry's `file` link is a `ufbx_texture_file` pushed on uc's
+    // `tmp` arena, live and unmoved for the rest of the read.
+    let file: &TextureFileView = unsafe { TextureFileView::from_ptr(entry.get().file) };
     texture.set_file_index(file.index());
     texture.set_has_file(true);
     patch_empty!(file, filename, set_filename, length, texture.filename());
@@ -6365,118 +6303,62 @@ pub(crate) fn fetch_file_textures(uc: &Context) -> Result<(), Fail> {
 // ufbx.c:21091-21098 `ufbxi_get_geometry_transform_node`
 #[inline(never)]
 #[must_use]
-pub(crate) fn get_geometry_transform_node(element: &ElementView) -> *mut Node {
+pub(crate) fn get_geometry_transform_node(element: &ElementView) -> Option<&NodeView> {
     if element.instances().count == 1 {
         let node: &View<Node> = element.instances_view().at(0);
         if node.has_geometry_transform() {
-            return node.get();
+            return Some(node);
         }
     }
-    ptr::null_mut()
+    None
 }
+
+// The three walks below take C's `void *p_list, size_t stride` as a typed list
+// view: the callers pass `ufbx_vec3_list`s with stride `0` (meaning
+// `sizeof(ufbx_vec3)`) and `ufbx_vec4_list`s with stride `sizeof(ufbx_vec4)`, so
+// the stride is always the element size.
 
 // ufbx.c:21100-21113 `ufbxi_mirror_vec3_list`
 #[inline(never)]
-pub(crate) unsafe fn mirror_vec3_list(v_list: *const c_void, axis: MirrorAxis, stride: usize) {
-    let mut stride: usize = stride;
-    let list: *const VoidList = v_list as *const VoidList;
-    // SAFETY: `v_list` is null or points to a live `ufbx_*_list` header — a
-    // `data`/`count` pair over `count` `ufbx_vec3`-shaped elements spaced by
-    // `stride` (fn contract); the null check short-circuits ahead of the read.
-    if axis == MirrorAxis::None || list.is_null() || unsafe { (*list).count } == 0 {
+pub(crate) fn mirror_vec3_list<T: Reals>(list: &ListView<T>, axis: MirrorAxis) {
+    if axis == MirrorAxis::None || list.count() == 0 {
         return;
     }
-    if stride == 0 {
-        stride = size_of::<Vec3>();
-    }
 
-    // C: `(char*)list->data + (size_t)((int)axis - 1) * sizeof(ufbx_real)` —
-    // the enum is narrowed to `int` before the subtraction, and `axis` is
-    // 1..=3 here because `UFBX_MIRROR_AXIS_NONE` returned above.
-    // SAFETY: `list` is non-null (checked) and its header is live (see above).
-    let (data, count) = unsafe { ((*list).data as *mut u8, (*list).count) };
-    let mut p: *mut u8 =
-        data.wrapping_add(((axis as i32 - 1) as usize).wrapping_mul(size_of::<Real>()));
-    let end: *mut u8 = p.wrapping_add(count.wrapping_mul(stride));
-    while p != end {
-        let v: *mut Real = p as *mut Real;
-        // SAFETY: `p` walks the `count` strided elements of the list; `axis` is
-        // 1..=3, so the component offset stays inside each element's three reals.
-        unsafe { *v = -*v };
-        p = p.wrapping_add(stride);
+    for v in Run::from_list(list).iter() {
+        let v = v.xyz_view().reals().at((axis as i32 - 1) as usize);
+        v.write_value(-v.copied());
     }
 }
 
 // ufbx.c:21115-21129 `ufbxi_scale_vec3_list`
 #[inline(never)]
-pub(crate) unsafe fn scale_vec3_list(v_list: *const c_void, scale: Real, stride: usize) {
-    let mut stride: usize = stride;
-    let list: *const VoidList = v_list as *const VoidList;
-    // SAFETY: `v_list` is null or points to a live `ufbx_*_list` header — a
-    // `data`/`count` pair over `count` `ufbx_vec3`-shaped elements spaced by
-    // `stride` (fn contract); the null check short-circuits ahead of the read.
-    if list.is_null() || unsafe { (*list).count } == 0 {
+pub(crate) fn scale_vec3_list<T: Reals>(list: &ListView<T>, scale: Real) {
+    if list.count() == 0 {
         return;
     }
-    if stride == 0 {
-        stride = size_of::<Vec3>();
-    }
 
-    // SAFETY: `list` is non-null (checked) and its header is live (see above).
-    let (mut p, count) = unsafe { ((*list).data as *mut u8, (*list).count) };
-    let end: *mut u8 = p.wrapping_add(count.wrapping_mul(stride));
-    while p != end {
-        let v: *mut Vec3 = p as *mut Vec3;
-        // SAFETY: `p` walks the `count` strided elements of the list, each a live
-        // `ufbx_vec3`.
-        unsafe {
-            (*v).x *= scale;
-            (*v).y *= scale;
-            (*v).z *= scale;
-        }
-        p = p.wrapping_add(stride);
+    for v in Run::from_list(list).iter() {
+        v.xyz_view().scale_by(scale);
     }
 }
 
 // ufbx.c:21131-21143 `ufbxi_transform_vec3_list`
-/// # Safety
-/// `stride` must be `0` or the size of the viewed list's own element type `T`,
-/// so that every strided slot the walk visits begins a live `ufbx_vec3`-shaped
-/// triple inside that list's run. That pairing is the C `void *` contract and
-/// is not expressible in the parameter types. `matrix` must point to a live
-/// `ufbx_matrix` for the duration of the walk; it stays a raw pointer so C's
-/// `&geo_node->geometry_to_node` transcribes as an address-of over arena memory
-/// rather than a frozen shared borrow held across the strided writes.
 #[inline(never)]
-pub(crate) unsafe fn transform_vec3_list<T>(
+pub(crate) fn transform_vec3_list<T: Reals, M: Mode>(
     v_list: Option<&ListView<T>>,
-    matrix: *const Matrix,
-    stride: usize,
+    matrix: &View<Matrix, M>,
 ) {
-    let mut stride: usize = stride;
     let Some(list) = v_list else {
         return;
     };
     if list.count() == 0 {
         return;
     }
-    if stride == 0 {
-        stride = size_of::<Vec3>();
-    }
 
-    let (mut p, count) = (list.data() as *mut u8, list.count());
-    let end: *mut u8 = p.wrapping_add(count.wrapping_mul(stride));
-    while p != end {
-        let v: *mut Vec3 = p as *mut Vec3;
-        // SAFETY: `p` walks the `count` strided slots of the viewed list's own
-        // run, each a live `ufbx_vec3` per the `stride` contract above;
-        // `matrix` addresses the live input matrix and stays frozen for this
-        // one value computation.
-        unsafe {
-            let transformed = transform_position(View::<Matrix, Const>::from_ptr(matrix), *v);
-            *v = transformed;
-        }
-        p = p.wrapping_add(stride);
+    for v in Run::from_list(list).iter() {
+        let v = v.xyz_view();
+        v.set_vec3(transform_position(matrix, v.vec3()));
     }
 }
 
@@ -6485,17 +6367,8 @@ pub(crate) unsafe fn transform_vec3_list<T>(
 pub(crate) fn normalize_vec3_list(list: &ListView<Vec3>) {
     // C: `ufbxi_nounroll ufbxi_for_list(ufbx_vec3, normal, *list)` — the
     // no-unroll pragma is optimizer-only and has no Rust analogue.
-    let (mut normal, count) = (list.data() as *mut Vec3, list.count());
-    let normal_end: *mut Vec3 = add_ptr(normal, count);
-    while normal != normal_end {
-        // SAFETY: the viewed list's `data`/`count` describe one live run of
-        // initialized vectors (list invariant), and `normal != normal_end` keeps
-        // it inside that run, so the advance lands at or before the run's
-        // one-past-the-end pointer.
-        unsafe {
-            *normal = normalize3(*normal);
-            normal = normal.add(1);
-        }
+    for normal in Run::from_list(list).iter() {
+        normal.write_value(normalize3(normal.copied()));
     }
 }
 
@@ -6542,9 +6415,6 @@ pub(crate) unsafe fn flip_attrib_winding(
         uc.set_tmp_mesh_consecutive_indices(indices.data() as *mut u32);
     }
 
-    // `indices`' `data` is a writable run of `count` indices — either the mesh's
-    // own or the result-arena copy pushed above.
-    let data: *mut u32 = indices.data() as *mut u32;
     // C: `ufbxi_for_list(ufbx_face, face, mesh->faces)`
     for face in Run::from_list(mesh.faces_view()).iter() {
         if face.num_indices() == 0 {
@@ -6558,14 +6428,10 @@ pub(crate) unsafe fn flip_attrib_winding(
             .wrapping_add(face.num_indices())
             .wrapping_sub(1) as usize;
         while begin < end {
-            // SAFETY: every face's `[index_begin, index_begin + num_indices)` span
-            // lies inside the mesh's `num_indices` attribute indices, which is the
-            // length of the `data` run; `begin < end` keeps both inside that span.
-            unsafe {
-                let tmp: u32 = *data.add(begin);
-                *data.add(begin) = *data.add(end);
-                *data.add(end) = tmp;
-            }
+            // `begin`/`end` lie in the face's span of the mesh's `num_indices`.
+            let tmp: u32 = indices.copy_at(begin);
+            indices.at(begin).write_value(indices.copy_at(end));
+            indices.at(end).write_value(tmp);
             begin += 1;
             end -= 1;
         }
@@ -6699,7 +6565,7 @@ pub(crate) fn flip_winding(uc: &Context, mesh: &View<Mesh>) -> Result<(), Fail> 
 
 // ufbx.c:21247-21414 `ufbxi_modify_geometry`
 #[inline(never)]
-pub(crate) fn modify_geometry<'a>(uc: &'a Context) -> Result<(), Fail> {
+pub(crate) fn modify_geometry(uc: &Context) -> Result<(), Fail> {
     let mut do_mirror: bool = false;
     let do_winding: bool = uc.opts_view().reverse_winding();
     let mut do_scale: bool = false;
@@ -6709,32 +6575,21 @@ pub(crate) fn modify_geometry<'a>(uc: &'a Context) -> Result<(), Fail> {
             == GeometryTransformHandling::ModifyGeometryNoFallback
     {
         // Prefetch geometry transforms for processing, they will later be overwritten in `ufbxi_update_node()`.
-        // SAFETY: walks the stored `nodes` element-pointer run of the uc-owned scene
-        // (`count` entries); each node's props are reached through an arena-anchored
-        // view, and the transform helpers read that node's own fields.
-        unsafe {
-            // C: `ufbxi_for_ptr_list(ufbx_node, p_node, uc->scene.nodes)`
-            let mut p_node: *mut *mut Node = uc.scene_view().nodes_view().data() as *mut *mut Node;
-            let p_node_end: *mut *mut Node = add_ptr(p_node, uc.scene_view().nodes_view().count());
-            while p_node != p_node_end {
-                let node_view: &'a NodeView = NodeView::from_ptr(*p_node);
-                let node: *mut Node = node_view.get();
-                if (*node).is_root {
-                    p_node = p_node.add(1);
-                    continue;
-                }
+        // C: `ufbxi_for_ptr_list(ufbx_node, p_node, uc->scene.nodes)`
+        for node_view in uc.scene_view().nodes_view().iter() {
+            if node_view.is_root() {
+                continue;
+            }
 
-                (*node).geometry_transform =
-                    get_geometry_transform(node_view.props_view(), node_view);
-                if !is_transform_identity(node_view.geometry_transform_view()) {
-                    (*node).geometry_to_node =
-                        transform_to_matrix(node_view.geometry_transform_view());
-                    (*node).has_geometry_transform = true;
-                } else {
-                    (*node).geometry_to_node = IDENTITY_MATRIX;
-                    (*node).has_geometry_transform = false;
-                }
-                p_node = p_node.add(1);
+            node_view
+                .set_geometry_transform(get_geometry_transform(node_view.props_view(), node_view));
+            if !is_transform_identity(node_view.geometry_transform_view()) {
+                node_view
+                    .set_geometry_to_node(transform_to_matrix(node_view.geometry_transform_view()));
+                node_view.set_has_geometry_transform(true);
+            } else {
+                node_view.set_geometry_to_node(IDENTITY_MATRIX);
+                node_view.set_has_geometry_transform(false);
             }
         }
         do_geometry_transforms = true;
@@ -6749,321 +6604,161 @@ pub(crate) fn modify_geometry<'a>(uc: &'a Context) -> Result<(), Fail> {
     let geometry_scale: Real = uc.scene_view().metadata_view().geometry_scale();
     let mirror_axis: MirrorAxis = uc.mirror_axis();
 
-    // SAFETY: walks the stored `blend_shapes` element-pointer run of the uc-owned
-    // scene (`count` entries); the list helpers take `&raw const` places of that
-    // shape's own offset lists, which carry their own lengths.
-    unsafe {
-        // C: `ufbxi_for_ptr_list(ufbx_blend_shape, p_shape, uc->scene.blend_shapes)`
-        let mut p_shape: *mut *mut BlendShape =
-            uc.scene_view().blend_shapes_view().data() as *mut *mut BlendShape;
-        let p_shape_end: *mut *mut BlendShape =
-            add_ptr(p_shape, uc.scene_view().blend_shapes_view().count());
-        while p_shape != p_shape_end {
-            let shape: *mut BlendShape = *p_shape;
+    // C: `ufbxi_for_ptr_list(ufbx_blend_shape, p_shape, uc->scene.blend_shapes)`
+    for shape in uc.scene_view().blend_shapes_view().iter() {
+        if do_scale {
+            scale_vec3_list(shape.position_offsets_view(), geometry_scale);
+        }
 
-            if do_scale {
-                scale_vec3_list(
-                    &raw const (*shape).position_offsets as *const c_void,
-                    geometry_scale,
-                    0,
-                );
-            }
-
-            if do_mirror {
-                mirror_vec3_list(
-                    &raw const (*shape).position_offsets as *const c_void,
-                    mirror_axis,
-                    0,
-                );
-                mirror_vec3_list(
-                    &raw const (*shape).normal_offsets as *const c_void,
-                    mirror_axis,
-                    0,
-                );
-            }
-            p_shape = p_shape.add(1);
+        if do_mirror {
+            mirror_vec3_list(shape.position_offsets_view(), mirror_axis);
+            mirror_vec3_list(shape.normal_offsets_view(), mirror_axis);
         }
     }
 
-    // SAFETY: walks the stored `meshes` element-pointer run of the uc-owned scene
-    // (`count` entries) and, inside it, each mesh's own `uv_sets` run; the list
-    // helpers take view projections of the mesh's own attribute lists (each
-    // carrying its own length), and `geo_node` is null-checked before its
-    // transform is read.
-    unsafe {
-        // C: `ufbxi_for_ptr_list(ufbx_mesh, p_mesh, uc->scene.meshes)`
-        let mut p_mesh: *mut *mut Mesh = uc.scene_view().meshes_view().data() as *mut *mut Mesh;
-        let p_mesh_end: *mut *mut Mesh = add_ptr(p_mesh, uc.scene_view().meshes_view().count());
-        while p_mesh != p_mesh_end {
-            // The stored entry is a context-owned mesh element, so its
-            // provenance is write-capable: `Mut` is the right mode.
-            let mesh = View::<Mesh>::from_ptr(*p_mesh);
+    // C: `ufbxi_for_ptr_list(ufbx_mesh, p_mesh, uc->scene.meshes)`
+    for mesh in uc.scene_view().meshes_view().iter() {
+        // The stored entry is a context-owned mesh element, so its
+        // provenance is write-capable: `Mut` is the right mode.
 
-            if do_scale {
-                scale_vec3_list(
-                    mesh.vertex_position().values_ptr() as *const c_void,
-                    geometry_scale,
-                    0,
-                );
+        if do_scale {
+            scale_vec3_list(mesh.vertex_position().values_view(), geometry_scale);
+        }
+
+        let mut do_flip_winding: bool = do_winding;
+        if do_mirror {
+            mirror_vec3_list(mesh.vertex_position().values_view(), mirror_axis);
+            mirror_vec3_list(mesh.vertex_normal().values_view(), mirror_axis);
+            // C: `ufbxi_for_list(ufbx_uv_set, set, mesh->uv_sets)`
+            let sets = Run::from_list(mesh.uv_sets_view()).iter();
+            for set in sets {
+                mirror_vec3_list(set.vertex_tangent().values_view(), mirror_axis);
+                mirror_vec3_list(set.vertex_bitangent().values_view(), mirror_axis);
             }
-
-            let mut do_flip_winding: bool = do_winding;
-            if do_mirror {
-                mirror_vec3_list(
-                    mesh.vertex_position().values_ptr() as *const c_void,
-                    mirror_axis,
-                    0,
-                );
-                mirror_vec3_list(
-                    mesh.vertex_normal().values_ptr() as *const c_void,
-                    mirror_axis,
-                    0,
-                );
-                // C: `ufbxi_for_list(ufbx_uv_set, set, mesh->uv_sets)`
-                let sets = SliceViewIter::<UvSet>::from_raw_parts(
-                    mesh.uv_sets().data as *mut UvSet,
-                    mesh.uv_sets().count,
-                );
-                for set in sets {
-                    mirror_vec3_list(
-                        set.vertex_tangent().values_ptr() as *const c_void,
-                        mirror_axis,
-                        0,
-                    );
-                    mirror_vec3_list(
-                        set.vertex_bitangent().values_ptr() as *const c_void,
-                        mirror_axis,
-                        0,
-                    );
-                }
-                if !uc.opts_view().handedness_conversion_retain_winding() {
-                    do_flip_winding = !do_flip_winding;
-                }
+            if !uc.opts_view().handedness_conversion_retain_winding() {
+                do_flip_winding = !do_flip_winding;
             }
+        }
 
-            // Flip face winding retaining the first vertex
-            if do_flip_winding {
-                mesh.set_reversed_winding(true);
-                flip_winding(uc, mesh)?;
-            }
+        // Flip face winding retaining the first vertex
+        if do_flip_winding {
+            mesh.set_reversed_winding(true);
+            flip_winding(uc, mesh)?;
+        }
 
-            let geo_node: *mut Node = get_geometry_transform_node(mesh.element());
-            if do_geometry_transforms && !geo_node.is_null() {
-                let mut tangent_matrix: Matrix = (*geo_node).geometry_to_node;
-                tangent_matrix.m03 = 0.0;
-                tangent_matrix.m13 = 0.0;
-                tangent_matrix.m23 = 0.0;
-                let normal_matrix: Matrix = matrix_for_normals(View::<Matrix, Const>::from_ptr(
-                    &raw const (*geo_node).geometry_to_node,
-                ));
+        let geo_node: Option<&NodeView> = get_geometry_transform_node(mesh.element());
+        if let Some(geo_node) = geo_node.filter(|_| do_geometry_transforms) {
+            let mut tangent_matrix: Matrix = geo_node.geometry_to_node();
+            tangent_matrix.m03 = 0.0;
+            tangent_matrix.m13 = 0.0;
+            tangent_matrix.m23 = 0.0;
+            let normal_matrix: Matrix = matrix_for_normals(geo_node.geometry_to_node_view());
 
+            transform_vec3_list(
+                Some(mesh.vertex_position().values_view()),
+                geo_node.geometry_to_node_view(),
+            );
+            transform_vec3_list(
+                Some(mesh.vertex_normal().values_view()),
+                View::<Matrix, Const>::from_ref(&normal_matrix),
+            );
+            normalize_vec3_list(mesh.vertex_normal().values_view());
+
+            // C: `ufbxi_for_list(ufbx_uv_set, set, mesh->uv_sets)`
+            let sets = Run::from_list(mesh.uv_sets_view()).iter();
+            for set in sets {
                 transform_vec3_list(
-                    Some(mesh.vertex_position().values_view()),
-                    &raw const (*geo_node).geometry_to_node,
-                    0,
+                    Some(set.vertex_tangent().values_view()),
+                    View::<Matrix, Const>::from_ref(&tangent_matrix),
                 );
                 transform_vec3_list(
-                    Some(mesh.vertex_normal().values_view()),
-                    &raw const normal_matrix,
-                    0,
+                    Some(set.vertex_bitangent().values_view()),
+                    View::<Matrix, Const>::from_ref(&tangent_matrix),
                 );
-                normalize_vec3_list(mesh.vertex_normal().values_view());
-
-                // C: `ufbxi_for_list(ufbx_uv_set, set, mesh->uv_sets)`
-                let sets = SliceViewIter::<UvSet>::from_raw_parts(
-                    mesh.uv_sets().data as *mut UvSet,
-                    mesh.uv_sets().count,
-                );
-                for set in sets {
-                    transform_vec3_list(
-                        Some(set.vertex_tangent().values_view()),
-                        &raw const tangent_matrix,
-                        0,
-                    );
-                    transform_vec3_list(
-                        Some(set.vertex_bitangent().values_view()),
-                        &raw const tangent_matrix,
-                        0,
-                    );
-                    normalize_vec3_list(set.vertex_tangent().values_view());
-                    normalize_vec3_list(set.vertex_bitangent().values_view());
-                }
+                normalize_vec3_list(set.vertex_tangent().values_view());
+                normalize_vec3_list(set.vertex_bitangent().values_view());
             }
-            p_mesh = p_mesh.add(1);
         }
     }
 
-    // SAFETY: walks the stored `line_curves` element-pointer run of the uc-owned
-    // scene (`count` entries); same list-helper and null-checked `geo_node`
-    // contract as the loops around it.
-    unsafe {
-        // C: `ufbxi_for_ptr_list(ufbx_line_curve, p_curve, uc->scene.line_curves)`
-        let mut p_curve: *mut *mut LineCurve =
-            uc.scene_view().line_curves_view().data() as *mut *mut LineCurve;
-        let p_curve_end: *mut *mut LineCurve =
-            add_ptr(p_curve, uc.scene_view().line_curves_view().count());
-        while p_curve != p_curve_end {
-            let curve: *mut LineCurve = *p_curve;
+    // C: `ufbxi_for_ptr_list(ufbx_line_curve, p_curve, uc->scene.line_curves)`
+    for curve in uc.scene_view().line_curves_view().iter() {
+        if do_scale {
+            scale_vec3_list(curve.control_points_view(), geometry_scale);
+        }
 
-            if do_scale {
-                scale_vec3_list(
-                    &raw const (*curve).control_points as *const c_void,
-                    geometry_scale,
-                    0,
-                );
-            }
+        if do_mirror {
+            mirror_vec3_list(curve.control_points_view(), mirror_axis);
+        }
 
-            if do_mirror {
-                mirror_vec3_list(
-                    &raw const (*curve).control_points as *const c_void,
-                    mirror_axis,
-                    0,
-                );
-            }
-
-            // SAFETY: `curve` is that live arena curve, so `&raw mut (*curve).element`
-            // addresses its own element header, which anchors an `ElementView`.
-            let geo_node: *mut Node =
-                get_geometry_transform_node(ElementView::from_ptr(&raw mut (*curve).element));
-            if do_geometry_transforms && !geo_node.is_null() {
-                // SAFETY: `curve` is that live arena curve, so
-                // `&raw mut (*curve).control_points` addresses its own
-                // control-point list header, whose provenance is write-capable.
-                transform_vec3_list(
-                    Some(ListView::from_ptr(&raw mut (*curve).control_points)),
-                    &raw const (*geo_node).geometry_to_node,
-                    0,
-                );
-            }
-            p_curve = p_curve.add(1);
+        let geo_node: Option<&NodeView> = get_geometry_transform_node(curve.element());
+        if let Some(geo_node) = geo_node.filter(|_| do_geometry_transforms) {
+            transform_vec3_list(
+                Some(curve.control_points_view()),
+                geo_node.geometry_to_node_view(),
+            );
         }
     }
 
-    // SAFETY: walks the stored `nurbs_curves` element-pointer run of the uc-owned
-    // scene (`count` entries); same list-helper and null-checked `geo_node`
-    // contract as the loops around it.
-    unsafe {
-        // C: `ufbxi_for_ptr_list(ufbx_nurbs_curve, p_curve, uc->scene.nurbs_curves)`
-        let mut p_curve: *mut *mut NurbsCurve =
-            uc.scene_view().nurbs_curves_view().data() as *mut *mut NurbsCurve;
-        let p_curve_end: *mut *mut NurbsCurve =
-            add_ptr(p_curve, uc.scene_view().nurbs_curves_view().count());
-        while p_curve != p_curve_end {
-            let curve: *mut NurbsCurve = *p_curve;
+    // C: `ufbxi_for_ptr_list(ufbx_nurbs_curve, p_curve, uc->scene.nurbs_curves)`
+    for curve in uc.scene_view().nurbs_curves_view().iter() {
+        if do_scale {
+            scale_vec3_list(curve.control_points_view(), geometry_scale);
+        }
 
-            if do_scale {
-                scale_vec3_list(
-                    &raw const (*curve).control_points as *const c_void,
-                    geometry_scale,
-                    size_of::<Vec4>(),
-                );
-            }
+        if do_mirror {
+            mirror_vec3_list(curve.control_points_view(), mirror_axis);
+        }
 
-            if do_mirror {
-                mirror_vec3_list(
-                    &raw const (*curve).control_points as *const c_void,
-                    mirror_axis,
-                    size_of::<Vec4>(),
-                );
-            }
-
-            // SAFETY: `curve` is that live arena curve, so `&raw mut (*curve).element`
-            // addresses its own element header, which anchors an `ElementView`.
-            let geo_node: *mut Node =
-                get_geometry_transform_node(ElementView::from_ptr(&raw mut (*curve).element));
-            if do_geometry_transforms && !geo_node.is_null() {
-                // SAFETY: `curve` is that live arena curve, so
-                // `&raw mut (*curve).control_points` addresses its own
-                // control-point list header, whose provenance is write-capable.
-                transform_vec3_list(
-                    Some(ListView::from_ptr(&raw mut (*curve).control_points)),
-                    &raw const (*geo_node).geometry_to_node,
-                    size_of::<Vec4>(),
-                );
-            }
-            p_curve = p_curve.add(1);
+        let geo_node: Option<&NodeView> = get_geometry_transform_node(curve.element());
+        if let Some(geo_node) = geo_node.filter(|_| do_geometry_transforms) {
+            transform_vec3_list(
+                Some(curve.control_points_view()),
+                geo_node.geometry_to_node_view(),
+            );
         }
     }
 
-    // SAFETY: walks the stored `nurbs_surfaces` element-pointer run of the
-    // uc-owned scene (`count` entries); each list helper is handed a `&raw const`
-    // of that surface's own control-point list, which carries its own length, and
-    // `geo_node` is null-checked before its transform is read.
-    unsafe {
-        // C: `ufbxi_for_ptr_list(ufbx_nurbs_surface, p_surface, uc->scene.nurbs_surfaces)`
-        let mut p_surface: *mut *mut NurbsSurface =
-            uc.scene_view().nurbs_surfaces_view().data() as *mut *mut NurbsSurface;
-        let p_surface_end: *mut *mut NurbsSurface =
-            add_ptr(p_surface, uc.scene_view().nurbs_surfaces_view().count());
-        while p_surface != p_surface_end {
-            let surface: *mut NurbsSurface = *p_surface;
+    // C: `ufbxi_for_ptr_list(ufbx_nurbs_surface, p_surface, uc->scene.nurbs_surfaces)`
+    for surface in uc.scene_view().nurbs_surfaces_view().iter() {
+        if do_scale {
+            scale_vec3_list(surface.control_points_view(), geometry_scale);
+        }
 
-            if do_scale {
-                scale_vec3_list(
-                    &raw const (*surface).control_points as *const c_void,
-                    geometry_scale,
-                    size_of::<Vec4>(),
-                );
-            }
+        if do_mirror {
+            mirror_vec3_list(surface.control_points_view(), mirror_axis);
+        }
 
-            if do_mirror {
-                mirror_vec3_list(
-                    &raw const (*surface).control_points as *const c_void,
-                    mirror_axis,
-                    size_of::<Vec4>(),
-                );
-            }
-
-            // SAFETY: `surface` is that live arena surface, so
-            // `&raw mut (*surface).element` addresses its own element header, which
-            // anchors an `ElementView`.
-            let geo_node: *mut Node =
-                get_geometry_transform_node(ElementView::from_ptr(&raw mut (*surface).element));
-            if do_geometry_transforms && !geo_node.is_null() {
-                // SAFETY: `surface` is that live arena surface, so
-                // `&raw mut (*surface).control_points` addresses its own
-                // control-point list header, whose provenance is write-capable.
-                transform_vec3_list(
-                    Some(ListView::from_ptr(&raw mut (*surface).control_points)),
-                    &raw const (*geo_node).geometry_to_node,
-                    size_of::<Vec4>(),
-                );
-            }
-            p_surface = p_surface.add(1);
+        let geo_node: Option<&NodeView> = get_geometry_transform_node(surface.element());
+        if let Some(geo_node) = geo_node.filter(|_| do_geometry_transforms) {
+            transform_vec3_list(
+                Some(surface.control_points_view()),
+                geo_node.geometry_to_node_view(),
+            );
         }
     }
 
     if uc.opts_view().geometry_transform_handling() != GeometryTransformHandling::Preserve {
         // Reset all geometry transforms if we're not preserving them
         let mut defaults: Option<&PropsView> = None;
-        // SAFETY: walks the stored `nodes` element-pointer run of the uc-owned scene
-        // (`count` entries); each `PropsView` is minted over that node's own props,
-        // arena memory with write-capable provenance, live for the mint's use.
-        unsafe {
-            // C: `ufbxi_for_ptr_list(ufbx_node, p_node, uc->scene.nodes)`
-            let mut p_node: *mut *mut Node = uc.scene_view().nodes_view().data() as *mut *mut Node;
-            let p_node_end: *mut *mut Node = add_ptr(p_node, uc.scene_view().nodes_view().count());
-            while p_node != p_node_end {
-                let node: *mut Node = *p_node;
-                if defaults.is_none() {
-                    defaults = ptr::read(&raw const (*node).element.props.defaults).map(Ref::view);
-                }
-
-                if (*node).has_geometry_transform {
-                    let node_props: &PropsView =
-                        PropsView::from_ptr(&raw mut (*node).element.props);
-                    set_own_prop_vec3_uniform(node_props, &sp::GeometricTranslation, 0.0);
-                    set_own_prop_vec3_uniform(node_props, &sp::GeometricRotation, 0.0);
-                    set_own_prop_vec3_uniform(node_props, &sp::GeometricScaling, 1.0);
-                }
-                p_node = p_node.add(1);
+        // C: `ufbxi_for_ptr_list(ufbx_node, p_node, uc->scene.nodes)`
+        for node in uc.scene_view().nodes_view().iter() {
+            if defaults.is_none() {
+                defaults = node.props_view().defaults_view();
             }
 
-            if let Some(defaults) = defaults {
-                set_own_prop_vec3_uniform(defaults, &sp::GeometricTranslation, 0.0);
-                set_own_prop_vec3_uniform(defaults, &sp::GeometricRotation, 0.0);
-                set_own_prop_vec3_uniform(defaults, &sp::GeometricScaling, 1.0);
+            if node.has_geometry_transform() {
+                let node_props: &PropsView = node.props_view();
+                set_own_prop_vec3_uniform(node_props, &sp::GeometricTranslation, 0.0);
+                set_own_prop_vec3_uniform(node_props, &sp::GeometricRotation, 0.0);
+                set_own_prop_vec3_uniform(node_props, &sp::GeometricScaling, 1.0);
             }
+        }
+
+        if let Some(defaults) = defaults {
+            set_own_prop_vec3_uniform(defaults, &sp::GeometricTranslation, 0.0);
+            set_own_prop_vec3_uniform(defaults, &sp::GeometricRotation, 0.0);
+            set_own_prop_vec3_uniform(defaults, &sp::GeometricScaling, 1.0);
         }
     }
 
@@ -7074,34 +6769,22 @@ pub(crate) fn modify_geometry<'a>(uc: &'a Context) -> Result<(), Fail> {
 #[inline(never)]
 pub(crate) fn postprocess_scene(uc: &Context) {
     if uc.opts_view().normalize_normals() || uc.opts_view().normalize_tangents() {
-        // SAFETY: walks the stored `meshes` element-pointer run of the uc-owned scene
-        // (`count` entries) and, inside it, each mesh's own `uv_sets` run;
-        // `normalize_vec3_list` is handed a view projection of the mesh's own
-        // attribute list, which carries its own length.
-        unsafe {
-            // C: `ufbxi_for_ptr_list(ufbx_mesh, p_mesh, uc->scene.meshes)`
-            let mut p_mesh: *mut *mut Mesh = uc.scene_view().meshes_view().data() as *mut *mut Mesh;
-            let p_mesh_end: *mut *mut Mesh = add_ptr(p_mesh, uc.scene_view().meshes_view().count());
-            while p_mesh != p_mesh_end {
-                // The stored entry is a context-owned mesh element, so its
-                // provenance is write-capable: `Mut` is the right mode.
-                let mesh = View::<Mesh>::from_ptr(*p_mesh);
-                if uc.opts_view().normalize_normals() {
-                    normalize_vec3_list(mesh.vertex_normal().values_view());
+        // C: `ufbxi_for_ptr_list(ufbx_mesh, p_mesh, uc->scene.meshes)`
+        for mesh in uc.scene_view().meshes_view().iter() {
+            // The stored entry is a context-owned mesh element, so its
+            // provenance is write-capable: `Mut` is the right mode.
+
+            if uc.opts_view().normalize_normals() {
+                normalize_vec3_list(mesh.vertex_normal().values_view());
+            }
+            if uc.opts_view().normalize_tangents() {
+                // C-parity: the loop body normalizes the MESH-level tangent and
+                // bitangent lists (not `set->...`), so it repeats the same work
+                // once per UV set. Ported verbatim.
+                for _ in 0..mesh.uv_sets().count {
+                    normalize_vec3_list(mesh.vertex_tangent().values_view());
+                    normalize_vec3_list(mesh.vertex_bitangent().values_view());
                 }
-                if uc.opts_view().normalize_tangents() {
-                    // C-parity: the loop body normalizes the MESH-level tangent and
-                    // bitangent lists (not `set->...`), so it repeats the same work
-                    // once per UV set. Ported verbatim.
-                    let mut set: *mut UvSet = mesh.uv_sets().data as *mut UvSet;
-                    let set_end: *mut UvSet = add_ptr(set, mesh.uv_sets().count);
-                    while set != set_end {
-                        normalize_vec3_list(mesh.vertex_tangent().values_view());
-                        normalize_vec3_list(mesh.vertex_bitangent().values_view());
-                        set = set.add(1);
-                    }
-                }
-                p_mesh = p_mesh.add(1);
             }
         }
     }
@@ -7665,9 +7348,7 @@ pub(crate) fn finalize_mesh_material(
             "mesh->material_part_usage_order.data"
         );
         for i in 0..num_parts {
-            // SAFETY: the non-null usage-order run was pushed with `num_parts`
-            // `u32`s, so `i < num_parts` stays inside it.
-            unsafe { *(usage_order.data() as *mut u32).add(i) = i as u32 };
+            usage_order.at(i).write_value(i as u32);
         }
         unstable_sort_run(Run::from_list(usage_order), |a, b| {
             material_part_usage_less(Run::from_list(mesh.material_parts_view()), a, b)
@@ -7846,9 +7527,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
         unsafe { *scene_elements.add(i) = element };
     }
 
-    // SAFETY: rewrites the same count the list already holds; the loop above
-    // filled all `num_elements` slots of the result-buffer run.
-    unsafe { uc.scene_view().elements_view().set_count(num_elements) };
+    uc.scene_view().elements_view().truncate(num_elements);
     buf_free(uc.tmp_element_offsets_view());
     buf_free(uc.tmp_elements_view());
 
@@ -7940,17 +7619,13 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
         "uc->scene.elements_by_name.data"
     );
 
-    // SAFETY: the scene's element array is the result-buffer run filled by the
-    // pass above: `num_elements` initialized, non-null `Ref<ufbx_element>` slots
-    // that stay live and unwritten for this walk.
-    let element_refs: &[Ref<Element>] =
-        unsafe { slice_from_ptr(uc.scene_view().elements_view().data(), num_elements) };
+    let elements: &RefListView<Element> = uc.scene_view().elements_view();
     // C writes `&uc->scene.elements_by_name.data[i]`; the destination run is
     // the viewed list allocated and checked above.
     let name_elems = Run::from_list(uc.scene_view().elements_by_name_view());
 
     for i in 0..num_elements {
-        let elem: Ref<Element> = element_refs[i];
+        let elem: Ref<Element> = elements.ref_at(i);
         let elem_view: &ElementView = elem.view();
         let name_elem: &View<NameElement> = name_elems.at(i);
 
@@ -7970,9 +7645,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
         // C keeps the ITERATOR itself as `parent->children.data`, so the slot
         // pointer is derived from the list base rather than from `node`.
         let p_node: *const Ref<Node> = scene_nodes.data().wrapping_add(node_ix);
-        // SAFETY: `node_ix < count()`, so the slot is inside the scene's own
-        // node run and holds the same non-null `Ref<ufbx_node>` that `at` read.
-        let node_ref: Ref<Node> = unsafe { *p_node };
+        let node_ref: Ref<Node> = scene_nodes.ref_at(node_ix);
         if let Some(parent_ref) = node.parent() {
             let parent: &NodeView = parent_ref.view();
             // SAFETY (this count bump and the `set_data` below):
@@ -8046,15 +7719,9 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                 if index == 1 {
                     ufbxi_check!(
                         uc,
-                        // SAFETY: `attrib_ptr` addresses the live node's own single
-                        // element-pointer field, which is niche-packed to the bare
-                        // `ufbx_element*` the copy reads.
-                        !unsafe {
-                            uc.tmp_stack_view().push_copy_raw::<*mut Element>(1,
-                                node.attrib_ptr() as *const *mut Element,
-                            )
-                        }
-                        .is_null(),
+                        // `Option<Ref<ufbx_element>>` is niche-packed to the bare
+                        // `ufbx_element*`.
+                        !uc.tmp_stack_view().push_copy_ref(&node.attrib()).is_null(),
                         "((ufbx_element**)ufbxi_push_size_copy((&uc->tmp_stack), sizeof(ufbx_element*), (1), (&node->attrib)))"
                     );
                 }
@@ -8066,26 +7733,10 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             }
 
             match elem_view.type_() {
-                // SAFETY: the arm pins the type, so the non-null `src` element
-                // header is the head of a live `ufbx_mesh`.
-                ElementType::Mesh => {
-                    node.set_mesh(Some(unsafe { Ref::from_ptr(elem as *mut Mesh) }))
-                }
-                // SAFETY: the arm pins the type, so the non-null `src` element
-                // header is the head of a live `ufbx_light`.
-                ElementType::Light => {
-                    node.set_light(Some(unsafe { Ref::from_ptr(elem as *mut Light) }))
-                }
-                // SAFETY: the arm pins the type, so the non-null `src` element
-                // header is the head of a live `ufbx_camera`.
-                ElementType::Camera => {
-                    node.set_camera(Some(unsafe { Ref::from_ptr(elem as *mut Camera) }))
-                }
-                // SAFETY: the arm pins the type, so the non-null `src` element
-                // header is the head of a live `ufbx_bone`.
-                ElementType::Bone => {
-                    node.set_bone(Some(unsafe { Ref::from_ptr(elem as *mut Bone) }))
-                }
+                ElementType::Mesh => node.set_mesh(elem_ref.downcast::<Mesh>()),
+                ElementType::Light => node.set_light(elem_ref.downcast::<Light>()),
+                ElementType::Camera => node.set_camera(elem_ref.downcast::<Camera>()),
+                ElementType::Bone => node.set_bone(elem_ref.downcast::<Bone>()),
                 _ => { /* No shorthand */ }
             }
         }
@@ -8137,9 +7788,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
     let scene_poses: &RefListView<Pose> = uc.scene_view().poses_view();
     for pose_ix in 0..scene_poses.count() {
         let pose: &View<Pose> = scene_poses.at(pose_ix);
-        // SAFETY: `pose_ix < count()`, so the slot is inside the scene's own pose
-        // run and holds the same non-null `Ref<ufbx_pose>` that `at` read.
-        let pose_ref: Ref<Pose> = unsafe { *scene_poses.data().add(pose_ix) };
+        let pose_ref: Ref<Pose> = scene_poses.ref_at(pose_ix);
 
         // HACK: Transport `ufbxi_tmp_bone_pose` array through the `ufbx_bone_pose` pointer
         let num_bones: usize = pose.bone_poses_view().count();
@@ -8159,8 +7808,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
         );
 
         // Filter only found bones
-        // SAFETY: a zero count is valid for any data.
-        unsafe { pose.bone_poses_view().set_count(0) };
+        pose.bone_poses_view().truncate(0);
         // SAFETY: the stashed run is the one `ufbxi_push_pop`-materialized block
         // the pose parse left in this field (ufbx.c:14766), `num_bones`
         // contiguous initialized records, live and unwritten for the walk.
@@ -8216,10 +7864,8 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                     if dst_view.type_() != ElementType::SkinCluster {
                         continue;
                     }
-                    // SAFETY: the check pins the destination's type, so its
-                    // non-null header is the head of a live `ufbx_skin_cluster`.
                     let cluster: &View<SkinCluster> =
-                        unsafe { View::<SkinCluster>::from_ptr(dst_ref.ptr() as *mut SkinCluster) };
+                        dst_ref.downcast::<SkinCluster>().unwrap().view();
                     if matrix_all_zero(cluster.bind_to_world_view()) {
                         cluster.set_bind_to_world(bone.bone_to_world());
                     }
@@ -8282,23 +7928,15 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             let num_clusters: usize = clusters.count();
             // C compacts `skin->clusters.data[i - num_broken] = ...[i]`; both ends
             // are derived from the list base.
-            let clusters_data: *mut Ref<SkinCluster> = clusters.data() as *mut Ref<SkinCluster>;
             let mut num_broken: usize = 0;
             for i in 0..num_clusters {
                 if clusters.at(i).bone_node().is_none() {
                     num_broken += 1;
                 } else if num_broken > 0 {
-                    // SAFETY: `i` indexes the deformer's own cluster run and
-                    // `num_broken <= i`, so the compacted destination is inside it
-                    // too.
-                    unsafe { *clusters_data.add(i - num_broken) = *clusters_data.add(i) };
+                    clusters.set_ref_at(i - num_broken, clusters.ref_at(i));
                 }
             }
-            // SAFETY: shrinks the count over the same result-buffer run; the
-            // loop above compacted the `num_clusters - num_broken` clusters
-            // with a bone node into that prefix, each still a non-null live
-            // cluster ref.
-            unsafe { clusters.set_count(num_clusters - num_broken) };
+            clusters.truncate(num_clusters - num_broken);
         }
 
         let mut total_weights: usize = 0;
@@ -8328,14 +7966,9 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                 let dst_ref: Ref<Element> = conn.dst();
                 let dst_view: &ElementView = dst_ref.view();
                 if dst_view.type_() == ElementType::Mesh {
-                    // SAFETY: the check pins the type, so the non-null header is
-                    // the head of a live `ufbx_mesh`.
-                    mesh = Some(unsafe { Ref::from_ptr(dst_ref.ptr() as *mut Mesh) });
+                    mesh = Some(dst_ref.downcast::<Mesh>().unwrap());
                 } else if dst_view.type_() == ElementType::Node {
-                    // SAFETY: the check pins the type, so the non-null header is
-                    // the head of a live `ufbx_node`.
-                    let mut node: &NodeView =
-                        unsafe { NodeView::from_ptr(dst_ref.ptr() as *mut Node) };
+                    let mut node: &NodeView = dst_ref.downcast::<Node>().unwrap().view();
                     if let Some(helper) = node.geometry_transform_helper() {
                         node = helper.view();
                     }
@@ -8610,16 +8243,10 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                     // header; `List<T>` is not `Copy` in the generated
                     // bindings, so the copy is a byte-identical
                     // `copy_nonoverlapping`.
-                    // SAFETY: the source is this channel's own list header (see
-                    // above); the destination is the live blend shape's own
-                    // `offset_weights` header, a distinct field of the same type.
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            full_weights.as_ptr(),
-                            key.shape().view::<Mut>().offset_weights_raw(),
-                            1,
-                        )
-                    };
+                    key.shape()
+                        .view::<Mut>()
+                        .offset_weights_view()
+                        .write_value(full_weights.copied());
                 }
             }
         }
@@ -9172,12 +8799,10 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                     // C indexes the `ufbx_vec3` value union's `ufbx_real v[3]`
                     // view; the generated struct keeps only `x`/`y`/`z`, so the
                     // index is pointer arithmetic from the field base.
-                    // SAFETY: `default_value_raw()` addresses the anim value's
-                    // own `ufbx_vec3`, whose three reals `index <= 2` bounds.
-                    unsafe {
-                        *(value.default_value_raw() as *mut Real).add(index as usize) =
-                            prop.value_vec4().x;
-                    }
+                    value
+                        .default_value_view()
+                        .reals()
+                        .write_at(index as usize, prop.value_vec4_view().x());
                 }
                 // SAFETY: `curves_raw()` addresses the anim value's own
                 // three-entry curve array, which `index <= 2` bounds; `curve`
@@ -9733,10 +9358,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             if dst.type_() != ElementType::Node {
                 continue;
             }
-            // SAFETY: the check above pins the destination's type, so the element
-            // heads a live `ufbx_node` of the uc-owned scene and its provenance is
-            // write-capable.
-            let node: &NodeView = unsafe { NodeView::from_ptr(conn_dst.ptr() as *mut Node) };
+            let node: &NodeView = conn_dst.downcast::<Node>().unwrap().view();
             add_constraint_prop(uc, constraint, node, conn.src_prop_view().bytes())?;
         }
         // C: `ufbxi_for_list(ufbx_connection, conn, constraint->element.connections_dst)`
@@ -9749,10 +9371,7 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             if src.type_() != ElementType::Node {
                 continue;
             }
-            // SAFETY: the check above pins the source's type, so the element heads
-            // a live `ufbx_node` of the uc-owned scene and its provenance is
-            // write-capable.
-            let node: &NodeView = unsafe { NodeView::from_ptr(conn_src.ptr() as *mut Node) };
+            let node: &NodeView = conn_src.downcast::<Node>().unwrap().view();
             add_constraint_prop(uc, constraint, node, conn.dst_prop_view().bytes())?;
         }
 
@@ -9907,19 +9526,15 @@ pub(crate) fn mul_quat(a: Quat, b: Quat) -> Quat {
 }
 
 // ufbx.c:22755-22760 `ufbxi_add_weighted_vec3`
-// The target stays a raw pointer: C's `&vertices[index]` at
+// The target stays a view: C's `&vertices[index]` at
 // `ufbx_add_blend_shape_vertex_offsets` (ufbx.c:32187) addresses caller- or
 // arena-owned memory that other raw pointers also reach, so a `&mut` retag
 // there would mint an exclusivity claim C never made.
 #[inline(always)]
-pub(crate) unsafe fn add_weighted_vec3(r: *mut Vec3, b: Vec3, w: Real) {
-    // SAFETY: `r` points at a live, initialized, writable `ufbx_vec3` per this
-    // fn's contract; each field is read-modify-written in place through it.
-    unsafe {
-        (*r).x += b.x * w;
-        (*r).y += b.y * w;
-        (*r).z += b.z * w;
-    }
+pub(crate) fn add_weighted_vec3(r: &View<Vec3>, b: Vec3, w: Real) {
+    r.set_x(r.x() + b.x * w);
+    r.set_y(r.y() + b.y * w);
+    r.set_z(r.z() + b.z * w);
 }
 
 // ufbx.c:22762-22768 `ufbxi_add_weighted_quat`
@@ -9937,18 +9552,12 @@ pub(crate) fn add_weighted_quat(r: &mut Quat, b: Quat, w: Real) {
 // exactly as four consecutive `ufbx_vec3` columns.
 #[inline(never)]
 pub(crate) fn add_weighted_mat(r: &mut Matrix, b: &Matrix, w: Real) {
-    let r_cols: *mut Vec3 = (&raw mut *r).cast::<Vec3>();
-    let b_cols: *const Vec3 = (&raw const *b).cast::<Vec3>();
-    // SAFETY: `r` and `b` borrow live `ufbx_matrix` values, each laid out as
-    // exactly four consecutive `ufbx_vec3` columns, so column `0` of both is in
-    // bounds; the column pointer carries `r`'s own whole-matrix provenance.
-    unsafe { add_weighted_vec3(r_cols.add(0), *b_cols.add(0), w) };
-    // SAFETY: as above, for column `1` of both matrices.
-    unsafe { add_weighted_vec3(r_cols.add(1), *b_cols.add(1), w) };
-    // SAFETY: as above, for column `2` of both matrices.
-    unsafe { add_weighted_vec3(r_cols.add(2), *b_cols.add(2), w) };
-    // SAFETY: as above, for column `3` of both matrices.
-    unsafe { add_weighted_vec3(r_cols.add(3), *b_cols.add(3), w) };
+    let r: &View<Matrix> = View::<Matrix>::from_mut(r);
+    let b: &View<Matrix, Const> = View::<Matrix, Const>::from_ref(b);
+    add_weighted_vec3(r.col(0), b.col(0).vec3(), w);
+    add_weighted_vec3(r.col(1), b.col(1).vec3(), w);
+    add_weighted_vec3(r.col(2), b.col(2).vec3(), w);
+    add_weighted_vec3(r.col(3), b.col(3).vec3(), w);
 }
 
 // ufbx.c:22778-22792 `ufbxi_mul_rotate`
@@ -10022,13 +9631,10 @@ pub(crate) fn mirror_translation(p_vec: &mut Vec3, axis: MirrorAxis) {
     ufbx_assert!(axis != MirrorAxis::None);
     // C: `ufbxi_dev_assert(axis);` — enum truthiness.
     ufbxi_dev_assert!(axis != MirrorAxis::None);
-    let v: *mut Real = ptr::from_mut(p_vec).cast::<Real>();
+    let v: Run<'_, Real> = View::<Vec3>::from_mut(p_vec).reals();
     // C: `axis - 1` — the enum is promoted to `int` before the subtraction.
     let i: usize = (axis as i32 - 1) as usize;
-    // SAFETY: `p_vec` borrows a live, initialized, writable `ufbx_vec3`, which
-    // is three consecutive `ufbx_real`s, and `axis` is one of `X`/`Y`/`Z`
-    // (asserted above) so `i = axis - 1` is in `0..3`.
-    unsafe { *v.add(i) = -*v.add(i) };
+    v.write_at(i, -v.at(i).copied());
 }
 
 // ufbx.c:22834-22839 `ufbxi_mirror_rotation`
@@ -10039,15 +9645,12 @@ pub(crate) fn mirror_translation(p_vec: &mut Vec3, axis: MirrorAxis) {
 pub(crate) fn mirror_rotation(p_quat: &mut Quat, axis: MirrorAxis) {
     // C: `ufbxi_dev_assert(axis);` — enum truthiness.
     ufbxi_dev_assert!(axis != MirrorAxis::None);
-    let v: *mut Real = ptr::from_mut(p_quat).cast::<Real>();
+    let v: Run<'_, Real> = View::<Quat>::from_mut(p_quat).reals();
     // C: `axis % 3` / `(axis + 1) % 3` — the enum is promoted to `int` first.
     let i0: usize = (axis as i32 % 3) as usize;
-    // SAFETY: `p_quat` borrows a live, initialized, writable `ufbx_quat`, which
-    // is four consecutive `ufbx_real`s, and `i0 = axis % 3` is in `0..3`.
-    unsafe { *v.add(i0) = -*v.add(i0) };
+    v.write_at(i0, -v.at(i0).copied());
     let i1: usize = ((axis as i32 + 1) % 3) as usize;
-    // SAFETY: as above; `i1 = (axis + 1) % 3` is in `0..3`.
-    unsafe { *v.add(i1) = -*v.add(i1) };
+    v.write_at(i1, -v.at(i1).copied());
 }
 
 // ufbx.c:22841-22867 `ufbxi_get_geometry_transform`
@@ -10458,15 +10061,11 @@ pub(crate) fn update_node(node_view: &NodeView, overrides: &[TransformOverride])
                     if let Some(scale_helper) = scale_parent.scale_helper() {
                         let scale_helper_view: &NodeView = scale_helper.view();
                         let inherit_scale: Vec3 = scale_helper_view.local_transform().scale;
-                        // SAFETY: `local_transform_raw()` is the node view's own
-                        // live, writable transform field, so the nested `scale`
-                        // members lie inside it (no `View<Transform>` impl
-                        // exists to reach them safely).
-                        unsafe {
-                            (*node_view.local_transform_raw()).scale.x *= inherit_scale.x;
-                            (*node_view.local_transform_raw()).scale.y *= inherit_scale.y;
-                            (*node_view.local_transform_raw()).scale.z *= inherit_scale.z;
-                        }
+                        let mut local_transform = node_view.local_transform();
+                        local_transform.scale.x *= inherit_scale.x;
+                        local_transform.scale.y *= inherit_scale.y;
+                        local_transform.scale.z *= inherit_scale.z;
+                        node_view.set_local_transform(local_transform);
                     }
                 }
             }
@@ -10576,58 +10175,59 @@ pub(crate) fn update_node(node_view: &NodeView, overrides: &[TransformOverride])
 // ufbx.c:23127-23145 `ufbxi_update_light`
 #[inline(never)]
 pub(crate) fn update_light(light_view: &LightView) {
-    let light: *mut Light = light_view.get();
     // NOTE: FBX seems to store intensities 100x of what's specified in at least
     // Maya and Blender, should there be a quirks mode to not do this for specific
     // exporters. Does the FBX SDK do this transparently as well?
-    // SAFETY: `light` is the light view's own storage; `ufbxi_find_enum` clamps
-    // each result to the `[0, LAST]` range passed, so the transmutes are of
-    // in-range discriminants.
-    unsafe {
-        (*light).intensity =
-            find_real(light_view.props_view(), &sp::Intensity, 100.0 as Real) / (100.0 as Real);
+    light_view.set_intensity(
+        find_real(light_view.props_view(), &sp::Intensity, 100.0 as Real) / (100.0 as Real),
+    );
 
-        (*light).color = find_vec3(light_view.props_view(), &sp::Color, 1.0, 1.0, 1.0);
-        // C: `(ufbx_light_type)ufbxi_find_enum(...)` etc — `ufbxi_find_enum` clamps
-        // each result to its enum's `[0, LAST]` range.
-        (*light).type_ = enum_from_raw::<LightType>(find_enum(
-            light_view.props_view(),
-            &sp::LightType,
-            0,
-            LightType::Volume as i64,
-        ));
-        (*light).decay = enum_from_raw::<LightDecay>(find_enum(
-            light_view.props_view(),
-            &sp::DecayType,
-            LightDecay::None as i64,
-            LightDecay::Cubic as i64,
-        ));
-        (*light).area_shape = enum_from_raw::<LightAreaShape>(find_enum(
-            light_view.props_view(),
-            &sp::AreaLightShape,
-            0,
-            LightAreaShape::Sphere as i64,
-        ));
-        (*light).inner_angle = find_real(light_view.props_view(), &sp::HotSpot, 0.0);
-        (*light).inner_angle = find_real(
-            light_view.props_view(),
-            &sp::InnerAngle,
-            (*light).inner_angle,
-        );
-        (*light).outer_angle = find_real(light_view.props_view(), &sp::Cone_angle, 0.0);
-        (*light).outer_angle = find_real(
-            light_view.props_view(),
-            &sp::ConeAngle,
-            (*light).outer_angle,
-        );
-        (*light).outer_angle = find_real(
-            light_view.props_view(),
-            &sp::OuterAngle,
-            (*light).outer_angle,
-        );
-        (*light).cast_light = find_int(light_view.props_view(), &sp::CastLight, 1) != 0;
-        (*light).cast_shadows = find_int(light_view.props_view(), &sp::CastShadows, 0) != 0;
-    }
+    light_view.set_color(find_vec3(
+        light_view.props_view(),
+        &sp::Color,
+        1.0,
+        1.0,
+        1.0,
+    ));
+    // C: `(ufbx_light_type)ufbxi_find_enum(...)` etc — `ufbxi_find_enum` clamps
+    // each result to its enum's `[0, LAST]` range.
+    light_view.set_type(enum_from_raw::<LightType>(find_enum(
+        light_view.props_view(),
+        &sp::LightType,
+        0,
+        LightType::Volume as i64,
+    )));
+    light_view.set_decay(enum_from_raw::<LightDecay>(find_enum(
+        light_view.props_view(),
+        &sp::DecayType,
+        LightDecay::None as i64,
+        LightDecay::Cubic as i64,
+    )));
+    light_view.set_area_shape(enum_from_raw::<LightAreaShape>(find_enum(
+        light_view.props_view(),
+        &sp::AreaLightShape,
+        0,
+        LightAreaShape::Sphere as i64,
+    )));
+    light_view.set_inner_angle(find_real(light_view.props_view(), &sp::HotSpot, 0.0));
+    light_view.set_inner_angle(find_real(
+        light_view.props_view(),
+        &sp::InnerAngle,
+        light_view.inner_angle(),
+    ));
+    light_view.set_outer_angle(find_real(light_view.props_view(), &sp::Cone_angle, 0.0));
+    light_view.set_outer_angle(find_real(
+        light_view.props_view(),
+        &sp::ConeAngle,
+        light_view.outer_angle(),
+    ));
+    light_view.set_outer_angle(find_real(
+        light_view.props_view(),
+        &sp::OuterAngle,
+        light_view.outer_angle(),
+    ));
+    light_view.set_cast_light(find_int(light_view.props_view(), &sp::CastLight, 1) != 0);
+    light_view.set_cast_shadows(find_int(light_view.props_view(), &sp::CastShadows, 0) != 0);
 }
 
 // ufbx.c:23147-23150 `ufbxi_aperture_format`
@@ -11010,18 +10610,14 @@ pub(crate) fn update_camera<'a>(scene: &'a SceneView, camera_view: &'a CameraVie
 // ufbx.c:23337-23347 `ufbxi_update_bone`
 #[inline(never)]
 pub(crate) fn update_bone<'a>(scene: &'a SceneView, bone_view: &'a BoneView) {
-    let scene: *mut Scene = scene.get();
-    let bone: *mut Bone = bone_view.get();
-    // SAFETY: `scene` and `bone` are the storage of the views passed in.
-    unsafe {
-        let unit: Real = (*scene).metadata.bone_prop_size_unit;
+    let metadata = scene.metadata_view();
+    let unit: Real = metadata.bone_prop_size_unit();
 
-        (*bone).radius = find_real(bone_view.props_view(), &sp::Size, unit) / unit;
-        if (*scene).metadata.bone_prop_limb_length_relative {
-            (*bone).relative_length = find_real(bone_view.props_view(), &sp::LimbLength, 1.0);
-        } else {
-            (*bone).relative_length = 1.0;
-        }
+    bone_view.set_radius(find_real(bone_view.props_view(), &sp::Size, unit) / unit);
+    if metadata.bone_prop_limb_length_relative() {
+        bone_view.set_relative_length(find_real(bone_view.props_view(), &sp::LimbLength, 1.0));
+    } else {
+        bone_view.set_relative_length(1.0);
     }
 }
 
@@ -11180,41 +10776,31 @@ pub(crate) fn update_material(scene_view: &SceneView, material_view: &MaterialVi
 // ufbx.c:23434-23452 `ufbxi_update_texture`
 #[inline(never)]
 pub(crate) fn update_texture(texture_view: &TextureView) {
-    let texture: *mut Texture = texture_view.get();
-    // SAFETY: `texture` is the texture view's own storage and the transform is
-    // derived from that same view's props; the matrix helpers are pure value
-    // math over the texture's own fields.
-    unsafe {
-        (*texture).uv_transform = get_texture_transform(texture_view.props_view());
-        if !is_transform_identity(texture_view.uv_transform_view()) {
-            (*texture).has_uv_transform = true;
-            (*texture).texture_to_uv = transform_to_matrix(texture_view.uv_transform_view());
-            (*texture).uv_to_texture = matrix_invert(View::<Matrix, Const>::from_ptr(
-                &raw const (*texture).texture_to_uv,
-            ));
-        } else {
-            (*texture).has_uv_transform = false;
-            (*texture).texture_to_uv = IDENTITY_MATRIX;
-            (*texture).uv_to_texture = IDENTITY_MATRIX;
-        }
+    texture_view.set_uv_transform(get_texture_transform(texture_view.props_view()));
+    if !is_transform_identity(texture_view.uv_transform_view()) {
+        texture_view.set_has_uv_transform(true);
+        texture_view.set_texture_to_uv(transform_to_matrix(texture_view.uv_transform_view()));
+        texture_view.set_uv_to_texture(matrix_invert(View::<Matrix, Const>::from_ref(
+            &texture_view.texture_to_uv(),
+        )));
+    } else {
+        texture_view.set_has_uv_transform(false);
+        texture_view.set_texture_to_uv(IDENTITY_MATRIX);
+        texture_view.set_uv_to_texture(IDENTITY_MATRIX);
     }
-    // SAFETY: `texture` as above; `ufbxi_find_enum` clamps each result to the
-    // `[0, LAST]` range passed, so both transmutes are of in-range discriminants.
-    unsafe {
-        // C: `(ufbx_wrap_mode)ufbxi_find_enum(...)` — clamped to `[0, LAST]`.
-        (*texture).wrap_u = enum_from_raw::<WrapMode>(find_enum(
-            texture_view.props_view(),
-            &sp::WrapModeU,
-            0,
-            WrapMode::Clamp as i64,
-        ));
-        (*texture).wrap_v = enum_from_raw::<WrapMode>(find_enum(
-            texture_view.props_view(),
-            &sp::WrapModeV,
-            0,
-            WrapMode::Clamp as i64,
-        ));
-    }
+    // C: `(ufbx_wrap_mode)ufbxi_find_enum(...)` — clamped to `[0, LAST]`.
+    texture_view.set_wrap_u(enum_from_raw::<WrapMode>(find_enum(
+        texture_view.props_view(),
+        &sp::WrapModeU,
+        0,
+        WrapMode::Clamp as i64,
+    )));
+    texture_view.set_wrap_v(enum_from_raw::<WrapMode>(find_enum(
+        texture_view.props_view(),
+        &sp::WrapModeV,
+        0,
+        WrapMode::Clamp as i64,
+    )));
 
     // C: `if (texture->shader)` — pointer truthiness.
     if let Some(shader) = texture_view.shader_view() {
@@ -11257,21 +10843,17 @@ pub(crate) fn update_anim_stack<'a>(scene: &'a SceneView, stack_view: &'a AnimSt
 // ufbx.c:23473-23478 `ufbxi_update_display_layer`
 #[inline(never)]
 pub(crate) fn update_display_layer(layer_view: &DisplayLayerView) {
-    let layer: *mut DisplayLayer = layer_view.get();
-    // SAFETY: `layer` is the display-layer view's own storage.
-    unsafe {
-        (*layer).visible = find_int(layer_view.props_view(), &sp::Show, 1) != 0;
-        (*layer).frozen = find_int(layer_view.props_view(), &sp::Freeze, 1) != 0;
-        // C-parity: `0.8f` is a `float` literal widened to `ufbx_real` (double) —
-        // NOT the decimal value 0.8 (PORTING.md "Floats").
-        (*layer).ui_color = find_vec3(
-            layer_view.props_view(),
-            &sp::Color,
-            0.8f32 as Real,
-            0.8f32 as Real,
-            0.8f32 as Real,
-        );
-    }
+    layer_view.set_visible(find_int(layer_view.props_view(), &sp::Show, 1) != 0);
+    layer_view.set_frozen(find_int(layer_view.props_view(), &sp::Freeze, 1) != 0);
+    // C-parity: `0.8f` is a `float` literal widened to `ufbx_real` (double) —
+    // NOT the decimal value 0.8 (PORTING.md "Floats").
+    layer_view.set_ui_color(find_vec3(
+        layer_view.props_view(),
+        &sp::Color,
+        0.8f32 as Real,
+        0.8f32 as Real,
+        0.8f32 as Real,
+    ));
 }
 
 // Rust-port infrastructure (not a ufbx.c section): the three `bool[3]` axis
@@ -11364,50 +10946,40 @@ pub(crate) fn update_constraint(constraint_view: &ConstraintView) {
     // C: `ufbxi_find_real` — the internal 4-byte-key lookup, NOT `ufbx_find_real`.
     constraint_view.set_weight(find_real(props, &sp::Weight, 100.0 as Real) / (100.0 as Real));
 
-    let targets: List<ConstraintTarget> = constraint_view.targets();
-    // SAFETY: walks the constraint's own `targets` run (`count` entries); `node`
-    // is an always-resolved reference from the same arena, `parts` is a local
-    // two-element array fully written before each lookup, and every `prop` is
-    // null-checked before its deref (`value_vec4`'s leading three reals are the
-    // `ufbx_prop` value union's `ufbx_vec3` view).
-    unsafe {
-        // C: `ufbxi_for_list(ufbx_constraint_target, target, constraint->targets)`
-        let mut target: *mut ConstraintTarget = targets.data as *mut ConstraintTarget;
-        let target_end: *mut ConstraintTarget = add_ptr(target, targets.count);
-        while target != target_end {
-            let node: &NodeView = ptr::read(&raw const (*target).node).view();
+    // C: `ufbxi_for_list(ufbx_constraint_target, target, constraint->targets)`
+    for target in Run::from_list(constraint_view.targets_view()).iter() {
+        let node: &NodeView = target.node().view();
 
-            let mut weight_scale: Real = 100.0 as Real;
-            if constraint_type == ConstraintType::SingleChainIk {
-                // IK weights seem to be not scaled 100x?
-                weight_scale = 1.0 as Real;
-            }
+        let mut weight_scale: Real = 100.0 as Real;
+        if constraint_type == ConstraintType::SingleChainIk {
+            // IK weights seem to be not scaled 100x?
+            weight_scale = 1.0 as Real;
+        }
 
-            let mut prop: Option<&PropView>; // ufbxi_uninit
-                                             // C: `ufbx_string parts[2];` (ufbxi_uninit) — both entries are
-                                             // written before every lookup.
-            let mut parts: [&[u8]; 2] = [node.element().name_view().bytes(), b".Weight"];
+        let mut prop: Option<&PropView>; // ufbxi_uninit
+                                         // C: `ufbx_string parts[2];` (ufbxi_uninit) — both entries are
+                                         // written before every lookup.
+        let mut parts: [&[u8]; 2] = [node.element().name_view().bytes(), b".Weight"];
+        prop = find_prop_concat(props, ConcatParts::borrowed(&parts));
+        // C: `prop->value_real` — the `ufbx_prop` value union's first real.
+        target.set_weight(prop.map_or(weight_scale, |p| p.value_vec4().x) / weight_scale);
+
+        if constraint_type == ConstraintType::Parent {
+            parts[1] = b".Offset T";
             prop = find_prop_concat(props, ConcatParts::borrowed(&parts));
-            // C: `prop->value_real` — the `ufbx_prop` value union's first real.
-            (*target).weight = prop.map_or(weight_scale, |p| p.value_vec4().x) / weight_scale;
+            let t: Vec3 = prop.map_or(ZERO_VEC3, PropView::value_vec3);
+            parts[1] = b".Offset R";
+            prop = find_prop_concat(props, ConcatParts::borrowed(&parts));
+            let r: Vec3 = prop.map_or(ZERO_VEC3, PropView::value_vec3);
+            parts[1] = b".Offset S";
+            prop = find_prop_concat(props, ConcatParts::borrowed(&parts));
+            let s: Vec3 = prop.map_or(ONE_VEC3, PropView::value_vec3);
 
-            if constraint_type == ConstraintType::Parent {
-                parts[1] = b".Offset T";
-                prop = find_prop_concat(props, ConcatParts::borrowed(&parts));
-                let t: Vec3 = prop.map_or(ZERO_VEC3, PropView::value_vec3);
-                parts[1] = b".Offset R";
-                prop = find_prop_concat(props, ConcatParts::borrowed(&parts));
-                let r: Vec3 = prop.map_or(ZERO_VEC3, PropView::value_vec3);
-                parts[1] = b".Offset S";
-                prop = find_prop_concat(props, ConcatParts::borrowed(&parts));
-                let s: Vec3 = prop.map_or(ONE_VEC3, PropView::value_vec3);
-
-                (*target).transform.translation = t;
-                (*target).transform.rotation = euler_to_quat(r, RotationOrder::Xyz);
-                (*target).transform.scale = s;
-            }
-
-            target = target.add(1);
+            target.set_transform(Transform {
+                translation: t,
+                rotation: euler_to_quat(r, RotationOrder::Xyz),
+                scale: s,
+            });
         }
     }
 
@@ -11586,20 +11158,12 @@ pub(crate) fn mirror_matrix_dst(m: &View<Matrix>, axis: MirrorAxis) {
     let ax: i32 = axis as i32 - 1;
     // The four `ufbx_vec3` columns are twelve consecutive `ufbx_real`s, so
     // `m->cols[col].v[ax]` is flat slot `col * 3 + ax` of the run below.
-    // SAFETY: the view covers a live, initialized, writable `ufbx_matrix` laid
-    // out as exactly four consecutive `ufbx_vec3` columns, i.e. twelve
-    // contiguous write-capable `ufbx_real` slots that stay alive and unmoved
-    // for this borrow of `m`.
-    let reals: Run<'_, Real, Mut> = unsafe { Run::from_raw_parts(m.get() as *mut Real, 12) };
+    let reals: Run<'_, Real, Mut> = m.reals();
     // The early return above established `axis != None`, so `ax = axis - 1` is
     // in `0..3` and every `col * 3 + ax` is inside the twelve-slot run.
     let negate = |col: usize| {
         let slot: &View<Real> = reals.at(col * 3 + ax as usize);
-        // SAFETY: `at` bounds the slot to the run vouched above, whose
-        // `ufbx_real`s are initialized, so the value negated in place is read
-        // back from the same slot it is written to.
-        let value: Real = unsafe { *slot.get() };
-        slot.write_value(-value);
+        slot.write_value(-slot.copied());
     };
     negate(0);
     negate(1);
@@ -11617,17 +11181,10 @@ pub(crate) fn mirror_matrix_src(m: &View<Matrix>, axis: MirrorAxis) {
         return;
     }
     let ax: i32 = axis as i32 - 1;
-    let cols: *mut Vec3 = m.get() as *mut Vec3;
-    // SAFETY: the view covers a live, writable `ufbx_matrix` laid out as four
-    // consecutive `ufbx_vec3` columns, and the early return above established
-    // `axis != None`, so `ax = axis - 1` is in `0..3`.
-    let col: *mut Vec3 = unsafe { cols.add(ax as usize) };
-    // SAFETY: `col` addresses one of the matrix's own columns (see above).
-    unsafe {
-        (*col).x = -(*col).x;
-        (*col).y = -(*col).y;
-        (*col).z = -(*col).z;
-    }
+    let col: &View<Vec3> = m.col(ax as usize);
+    col.set_x(-col.x());
+    col.set_y(-col.y());
+    col.set_z(-col.z());
 }
 
 // ufbx.c:23599-23604 `ufbxi_mirror_matrix`
@@ -11693,14 +11250,10 @@ pub(crate) fn update_initial_clusters(scene_view: &SceneView) {
             );
             cluster.set_bind_to_world(bind_to_world);
             // C: `cluster->bind_to_world.cols[3].x` — the `cols[4]` overlay.
-            let bind_cols: *mut Vec3 = cluster.bind_to_world_raw() as *mut Vec3;
-            // SAFETY: an `ufbx_matrix` is laid out as exactly four consecutive
-            // `ufbx_vec3` columns, so column `3` is its last one, in bounds.
-            unsafe {
-                (*bind_cols.add(3)).x *= translation_scale;
-                (*bind_cols.add(3)).y *= translation_scale;
-                (*bind_cols.add(3)).z *= translation_scale;
-            }
+            cluster
+                .bind_to_world_view()
+                .col(3)
+                .scale_by(translation_scale);
             mirror_matrix(cluster.bind_to_world_view(), mirror_axis);
         }
 
@@ -11717,15 +11270,7 @@ pub(crate) fn update_initial_clusters(scene_view: &SceneView) {
                 );
                 pose.set_bone_to_world(bone_to_world);
                 // C: `pose->bone_to_world.cols[3].x` — the `cols[4]` overlay.
-                let pose_cols: *mut Vec3 = pose.bone_to_world_raw() as *mut Vec3;
-                // SAFETY: an `ufbx_matrix` is laid out as exactly four
-                // consecutive `ufbx_vec3` columns, so column `3` is its last one,
-                // in bounds.
-                unsafe {
-                    (*pose_cols.add(3)).x *= translation_scale;
-                    (*pose_cols.add(3)).y *= translation_scale;
-                    (*pose_cols.add(3)).z *= translation_scale;
-                }
+                pose.bone_to_world_view().col(3).scale_by(translation_scale);
                 mirror_matrix(pose.bone_to_world_view(), mirror_axis);
             }
         }
@@ -11802,15 +11347,10 @@ pub(crate) fn update_initial_clusters(scene_view: &SceneView) {
             mirror_matrix(cluster.mesh_node_to_bone_view(), mirror_axis);
             if geometry_scale != 1.0 {
                 // C: `cluster->mesh_node_to_bone.cols[3].x` — the `cols[4]` overlay.
-                let cols: *mut Vec3 = cluster.mesh_node_to_bone_raw() as *mut Vec3;
-                // SAFETY: an `ufbx_matrix` is laid out as exactly four
-                // consecutive `ufbx_vec3` columns, so column `3` is its last one,
-                // in bounds.
-                unsafe {
-                    (*cols.add(3)).x *= geometry_scale;
-                    (*cols.add(3)).y *= geometry_scale;
-                    (*cols.add(3)).z *= geometry_scale;
-                }
+                cluster
+                    .mesh_node_to_bone_view()
+                    .col(3)
+                    .scale_by(geometry_scale);
             }
         }
 
@@ -11913,11 +11453,7 @@ pub(crate) fn axis_matrix(mat: &View<Matrix>, src: CoordinateAxes, dst: Coordina
     // C: `mat->cols[i].v[j]` — the `cols[4]` / `v[3]` union overlay, flattened
     // to the matrix's twelve consecutive `ufbx_real`s, where `cols[i].v[j]` is
     // slot `i * 3 + j`.
-    // SAFETY: the view covers writable `ufbx_matrix` storage laid out as
-    // exactly four consecutive `ufbx_vec3` columns, i.e. twelve contiguous
-    // write-capable `ufbx_real` slots — zeroed by the `write_bytes` just above
-    // — that stay alive and unmoved for this borrow of `mat`.
-    let reals: Run<'_, Real, Mut> = unsafe { Run::from_raw_parts(mat.get() as *mut Real, 12) };
+    let reals: Run<'_, Real, Mut> = mat.reals();
     // `src`/`dst` carry real axes (asserted above), so each `>> 1` is in `0..3`
     // and every `(src >> 1) * 3 + (dst >> 1)` is inside the twelve-slot run.
     reals.write_at(
@@ -12021,19 +11557,13 @@ pub(crate) fn update_adjust_transforms<'a>(uc: &'a Context, scene: &'a SceneView
     }
 
     let lights = scene.lights_view();
-    // SAFETY: walks the scene's stored `lights` element-pointer run (uc-owned
-    // arena, `count` entries), resetting each light's own direction.
-    unsafe {
-        // C: `ufbxi_for_ptr_list(ufbx_light, p_light, scene->lights)`
-        let mut p_light: *mut *mut Light = lights.data() as *mut *mut Light;
-        let p_light_end: *mut *mut Light = add_ptr(p_light, lights.count());
-        while p_light != p_light_end {
-            let light: *mut Light = *p_light;
-            (*light).local_direction.x = 0.0;
-            (*light).local_direction.y = -1.0;
-            (*light).local_direction.z = 0.0;
-            p_light = p_light.add(1);
-        }
+    // C: `ufbxi_for_ptr_list(ufbx_light, p_light, scene->lights)`
+    for light in lights.iter() {
+        light.set_local_direction(Vec3 {
+            x: 0.0,
+            y: -1.0,
+            z: 0.0,
+        });
     }
 
     let metadata: &SceneMetadataView = scene.metadata_view();
@@ -12054,96 +11584,84 @@ pub(crate) fn update_adjust_transforms<'a>(uc: &'a Context, scene: &'a SceneView
     metadata.set_root_rotation(root_transform.rotation);
 
     let nodes = scene.nodes_view();
-    // SAFETY: walks the scene's stored `nodes` element-pointer run (uc-owned arena,
-    // `count` entries) and writes each node's own adjust fields; optional
-    // reference reads are null-checked before every deref, and `parent` is another node
-    // of that same arena (hence the `&'a NodeView` anchor).
-    unsafe {
-        // C: `ufbxi_for_ptr_list(ufbx_node, p_node, scene->nodes)`
-        let mut p_node: *mut *mut Node = nodes.data() as *mut *mut Node;
-        let p_node_end: *mut *mut Node = add_ptr(p_node, nodes.count());
-        while p_node != p_node_end {
-            let node: *mut Node = *p_node;
+    // C: `ufbxi_for_ptr_list(ufbx_node, p_node, scene->nodes)`
+    for node in nodes.iter() {
+        node.set_adjust_post_rotation(IDENTITY_QUAT);
+        node.set_adjust_pre_rotation(IDENTITY_QUAT);
+        node.set_adjust_pre_scale(1.0 as Real);
+        node.set_adjust_post_scale(1.0 as Real);
+        node.set_adjust_translation_scale(1.0 as Real);
 
-            (*node).adjust_post_rotation = IDENTITY_QUAT;
-            (*node).adjust_pre_rotation = IDENTITY_QUAT;
-            (*node).adjust_pre_scale = 1.0 as Real;
-            (*node).adjust_post_scale = 1.0 as Real;
-            (*node).adjust_translation_scale = 1.0 as Real;
-
-            if conversion == SpaceConversion::AdjustTransforms {
-                if (*node).node_depth <= 1 && !(*node).is_root {
-                    (*node).adjust_pre_rotation = root_transform.rotation;
-                    (*node).adjust_pre_scale = root_scale;
-                    (*node).has_adjust_transform = true;
-                    (*node).has_root_adjust_transform = true;
+        if conversion == SpaceConversion::AdjustTransforms {
+            if node.node_depth() <= 1 && !node.is_root() {
+                node.set_adjust_pre_rotation(root_transform.rotation);
+                node.set_adjust_pre_scale(root_scale);
+                node.set_has_adjust_transform(true);
+                node.set_has_root_adjust_transform(true);
+            }
+        } else if conversion == SpaceConversion::ModifyGeometry {
+            if !node.is_root() {
+                if node.node_depth() <= 1 {
+                    node.set_adjust_pre_rotation(root_transform.rotation);
                 }
-            } else if conversion == SpaceConversion::ModifyGeometry {
-                if !(*node).is_root {
-                    if (*node).node_depth <= 1 {
-                        (*node).adjust_pre_rotation = root_transform.rotation;
-                    }
-                    (*node).adjust_translation_scale = root_scale;
-                    (*node).has_adjust_transform = true;
+                node.set_adjust_translation_scale(root_scale);
+                node.set_has_adjust_transform(true);
+            }
+        }
+
+        // C: `if (node->parent)` — pointer truthiness.
+        if let Some(parent) = node.parent() {
+            // We are not inheriting local scale, so propagate root scale manually and
+            // apply scale compensation if necessary.
+            // Anchor the traversed parent node to `'a` (= uc) via an explicit
+            // annotation: `parent` lives in the same uc arena, so its props
+            // table is provably `<= uc` with no free-lifetime bridge.
+            let parent_view: &'a NodeView = parent.view();
+            if parent_view.has_root_adjust_transform()
+                && node.inherit_mode() == InheritMode::IgnoreParentScale
+            {
+                node.set_adjust_post_scale(node.adjust_post_scale() * root_scale);
+                node.set_has_adjust_transform(true);
+                node.set_has_root_adjust_transform(true);
+            }
+            if parent_view.is_scale_compensate_parent()
+                && node.original_inherit_mode() == InheritMode::IgnoreParentScale
+            {
+                let scale: Vec3 =
+                    find_vec3(parent_view.props_view(), &sp::Lcl_Scaling, 1.0, 1.0, 1.0);
+                let mut size: Real = scale.x;
+                // C: `ufbx_fabs(scale.y - 1.0f) < ufbx_fabs(size - 1.0f)` — real
+                // subtractions, promoted to double at the `fabs` calls, compared
+                // in double.
+                if math::fabs(as_f64!(scale.y - 1.0)) < math::fabs((size - 1.0) as f64) {
+                    size = scale.y;
+                }
+                if math::fabs(as_f64!(scale.z - 1.0)) < math::fabs((size - 1.0) as f64) {
+                    size = scale.z;
+                }
+                node.set_adjust_post_scale(node.adjust_post_scale() * 1.0 / size);
+                node.set_has_adjust_transform(true);
+            }
+        }
+
+        if node.all_attribs().count == 1 {
+            // C: `if (has_light_transform && node->light)` — pointer truthiness.
+            if has_light_transform {
+                if let Some(light) = node.light() {
+                    node.set_adjust_post_rotation(light_post_rotation);
+                    light.view::<Mut>().set_local_direction(light_direction);
+                    node.set_has_adjust_transform(true);
                 }
             }
-
-            // C: `if (node->parent)` — pointer truthiness.
-            if let Some(parent) = ptr::read(&raw const (*node).parent) {
-                // We are not inheriting local scale, so propagate root scale manually and
-                // apply scale compensation if necessary.
-                // Anchor the traversed parent node to `'a` (= uc) via an explicit
-                // annotation: `parent` lives in the same uc arena, so its props
-                // table is provably `<= uc` with no free-lifetime bridge.
-                let parent_view: &'a NodeView = parent.view();
-                if parent_view.has_root_adjust_transform()
-                    && (*node).inherit_mode == InheritMode::IgnoreParentScale
-                {
-                    (*node).adjust_post_scale *= root_scale;
-                    (*node).has_adjust_transform = true;
-                    (*node).has_root_adjust_transform = true;
-                }
-                if parent_view.is_scale_compensate_parent()
-                    && (*node).original_inherit_mode == InheritMode::IgnoreParentScale
-                {
-                    let scale: Vec3 =
-                        find_vec3(parent_view.props_view(), &sp::Lcl_Scaling, 1.0, 1.0, 1.0);
-                    let mut size: Real = scale.x;
-                    // C: `ufbx_fabs(scale.y - 1.0f) < ufbx_fabs(size - 1.0f)` — real
-                    // subtractions, promoted to double at the `fabs` calls, compared
-                    // in double.
-                    if math::fabs(as_f64!(scale.y - 1.0)) < math::fabs((size - 1.0) as f64) {
-                        size = scale.y;
-                    }
-                    if math::fabs(as_f64!(scale.z - 1.0)) < math::fabs((size - 1.0) as f64) {
-                        size = scale.z;
-                    }
-                    (*node).adjust_post_scale *= 1.0 / size;
-                    (*node).has_adjust_transform = true;
+            if has_camera_transform {
+                if let Some(camera) = node.camera() {
+                    node.set_adjust_post_rotation(camera_post_rotation);
+                    camera
+                        .view::<Mut>()
+                        .set_projection_axes(uc.opts_view().target_camera_axes());
+                    node.set_has_adjust_transform(true);
                 }
             }
-
-            if (*node).all_attribs.count == 1 {
-                // C: `if (has_light_transform && node->light)` — pointer truthiness.
-                if has_light_transform {
-                    if let Some(light) = ptr::read(&raw const (*node).light) {
-                        (*node).adjust_post_rotation = light_post_rotation;
-                        light.view::<Mut>().set_local_direction(light_direction);
-                        (*node).has_adjust_transform = true;
-                    }
-                }
-                if has_camera_transform {
-                    if let Some(camera) = ptr::read(&raw const (*node).camera) {
-                        (*node).adjust_post_rotation = camera_post_rotation;
-                        camera
-                            .view::<Mut>()
-                            .set_projection_axes(uc.opts_view().target_camera_axes());
-                        (*node).has_adjust_transform = true;
-                    }
-                }
-            }
-
-            p_node = p_node.add(1);
         }
     }
 }
@@ -12279,24 +11797,17 @@ pub(crate) unsafe fn update_scene<'a>(
 // ufbx.c:23952-23961 `ufbxi_update_scene_metadata`
 #[inline(never)]
 pub(crate) fn update_scene_metadata(metadata_view: &SceneMetadataView) {
-    let metadata: *mut Metadata = metadata_view.get();
     let props: &PropsView = metadata_view.props_view();
-    // SAFETY: `metadata` is the metadata view's own storage and `props` is that
-    // same view's props; every lookup name is a NUL-terminated literal.
-    unsafe {
-        (*metadata).original_application.vendor =
-            find_string_len(props, b"Original|ApplicationVendor", EMPTY_STRING.0);
-        (*metadata).original_application.name =
-            find_string_len(props, b"Original|ApplicationName", EMPTY_STRING.0);
-        (*metadata).original_application.version =
-            find_string_len(props, b"Original|ApplicationVersion", EMPTY_STRING.0);
-        (*metadata).latest_application.vendor =
-            find_string_len(props, b"LastSaved|ApplicationVendor", EMPTY_STRING.0);
-        (*metadata).latest_application.name =
-            find_string_len(props, b"LastSaved|ApplicationName", EMPTY_STRING.0);
-        (*metadata).latest_application.version =
-            find_string_len(props, b"LastSaved|ApplicationVersion", EMPTY_STRING.0);
-    }
+    metadata_view.set_original_application(Application {
+        vendor: find_string_len(props, b"Original|ApplicationVendor", EMPTY_STRING.0),
+        name: find_string_len(props, b"Original|ApplicationName", EMPTY_STRING.0),
+        version: find_string_len(props, b"Original|ApplicationVersion", EMPTY_STRING.0),
+    });
+    metadata_view.set_latest_application(Application {
+        vendor: find_string_len(props, b"LastSaved|ApplicationVendor", EMPTY_STRING.0),
+        name: find_string_len(props, b"LastSaved|ApplicationName", EMPTY_STRING.0),
+        version: find_string_len(props, b"LastSaved|ApplicationVersion", EMPTY_STRING.0),
+    });
 }
 
 // ufbx.c:23963-23970 `ufbxi_pow10_targets`
@@ -12454,21 +11965,18 @@ pub(crate) fn update_scene_settings(settings_view: &SceneSettingsView) {
 // ufbx.c:24016-24027 `ufbxi_update_scene_settings_obj`
 #[inline(never)]
 pub(crate) fn update_scene_settings_obj(uc: &Context) {
-    let settings: *mut SceneSettings = uc.scene_view().settings_mut_ptr();
-    // SAFETY: `settings` is uc's own scene-settings storage, reached through
-    // its raw-ptr getter (&Context construction invariant); this run writes
-    // only that struct's fields.
-    unsafe {
-        // C: `settings->original_unit_meters = settings->unit_meters = uc->opts.obj_unit_meters;`
-        (*settings).unit_meters = uc.opts_view().obj_unit_meters();
-        (*settings).original_unit_meters = (*settings).unit_meters;
-        if coordinate_axes_valid(uc.opts_view().obj_axes()) {
-            (*settings).axes = uc.opts_view().obj_axes();
-        } else {
-            (*settings).axes.right = CoordinateAxis::Unknown;
-            (*settings).axes.up = CoordinateAxis::Unknown;
-            (*settings).axes.front = CoordinateAxis::Unknown;
-        }
+    let settings = uc.scene_view().settings_view();
+    // C: `settings->original_unit_meters = settings->unit_meters = uc->opts.obj_unit_meters;`
+    settings.set_unit_meters(uc.opts_view().obj_unit_meters());
+    settings.set_original_unit_meters(settings.unit_meters());
+    if coordinate_axes_valid(uc.opts_view().obj_axes()) {
+        settings.set_axes(uc.opts_view().obj_axes());
+    } else {
+        settings.set_axes(CoordinateAxes {
+            right: CoordinateAxis::Unknown,
+            up: CoordinateAxis::Unknown,
+            front: CoordinateAxis::Unknown,
+        });
     }
 }
 

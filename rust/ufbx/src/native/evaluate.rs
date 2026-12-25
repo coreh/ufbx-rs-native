@@ -605,10 +605,6 @@ impl View<SceneImp, Mut> {
         view_project!(self, scene)
     }
     #[inline(always)]
-    pub(crate) fn scene_mut_ptr(&self) -> *mut Scene {
-        view_raw_mut!(self, scene)
-    }
-    #[inline(always)]
     pub(crate) fn set_magic(&self, magic: u32) {
         view_write!(self, magic, magic)
     }
@@ -1114,10 +1110,7 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
 
     imp_view.set_magic(SCENE_IMP_MAGIC);
     // C: `imp->scene = uc->scene;` (struct copy)
-    // SAFETY: the source is `uc`'s own scene field (live for the borrow) and the
-    // destination is `imp`'s own scene field; the context and the freshly pushed
-    // header are distinct allocations.
-    unsafe { ptr::copy_nonoverlapping(uc.scene_mut_ptr(), imp_view.scene_mut_ptr(), 1) };
+    imp_view.scene_view().write_value(uc.scene_view().copied());
     imp_view.refcount_view().set_ator(uc.ator_result());
     // SAFETY: this retained allocator is used only to own/account and finally
     // free the transferred result buffers; no later path allocates or reports
@@ -1990,16 +1983,8 @@ pub(crate) unsafe fn evaluate_props(
         // read-only view), so it keeps the scene's write-capable provenance
         // that the callees' non-const `ufbx_anim_layer *` parameters
         // (ufbx.c:19408, ufbx.c:25787) are entitled to.
-        // SAFETY: `layer_ix < num_layers` is the anim's own layer count, so the
-        // slot is inside the list's `[data, data + count)` run; the non-null
-        // `Ref<AnimLayer>` is read as bare pointer bits and names a live
-        // scene-owned layer.
-        let layer: *mut AnimLayer =
-            unsafe { *(anim_view.layers_view().data() as *const *mut AnimLayer).add(layer_ix) };
-        // SAFETY: `layer` is that live, unmoved scene-owned `ufbx_anim_layer`,
-        // reached through the stored `*mut` — write-capable provenance, the
-        // `Mut` mint's contract — and no `&mut` to it is ever formed.
-        let layer_view: &View<AnimLayer> = unsafe { View::<AnimLayer>::from_ptr(layer) };
+        let layer: Ref<AnimLayer> = anim_view.layers_view().ref_at(layer_ix);
+        let layer_view: &View<AnimLayer> = layer.view();
         if !anim_layer_might_contain_id(layer_view, element_id) {
             continue;
         }
@@ -2105,20 +2090,11 @@ pub(crate) unsafe fn evaluate_props(
                 if layer_ix == 0 {
                     // C: `prop->value_vec3 = v;` — the `ufbx_prop` value
                     // union's 3-real view over `value_vec4`.
-                    // SAFETY: `value_vec4` is four `ufbx_real`s of the viewed
-                    // prop, so writing the union's leading `ufbx_vec3` view
-                    // stays inside it.
-                    unsafe { *(prop.value_vec4_raw() as *mut Vec3) = v };
+                    prop.value_vec4_view().xyz_view().set_vec3(v);
                 } else {
                     // C: the in/out slot is `prop`'s own `value_vec4` union
                     // viewed as a `ufbx_vec3`.
-                    // SAFETY: `value_vec4` is four `ufbx_real`s of the viewed
-                    // prop, so the leading `ufbx_vec3` stays inside it; the
-                    // prop is reached through the caller's `*mut` prop run,
-                    // which is the write-capable provenance the `Mut` mint
-                    // requires.
-                    let result: &View<Vec3, Mut> =
-                        unsafe { View::<Vec3, Mut>::from_ptr(prop.value_vec4_raw() as *mut Vec3) };
+                    let result: &View<Vec3, Mut> = prop.value_vec4_view().xyz_view();
                     combine_anim_layer(
                         &mut combine_ctx,
                         layer_view,
@@ -3188,9 +3164,7 @@ pub(crate) unsafe fn translate_anim(
 #[inline(never)]
 pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     // C: `ec->scene = ec->src_scene;` — struct assignment (memcpy).
-    // SAFETY: source and destination are two distinct `ufbx_scene` fields of
-    // `ec`'s own live context struct, so both are valid, aligned and disjoint.
-    unsafe { ptr::copy_nonoverlapping(ec.src_scene_mut_ptr(), ec.scene_mut_ptr(), 1) };
+    ec.scene_view().write_value(ec.src_scene_view().copied());
     let num_elements: usize = ec.scene_view().elements_view().count();
 
     // C: `char *element_data = (char*)ufbxi_push(&ec->result, uint64_t, ec->scene.metadata.element_buffer_size/8);`
@@ -3364,11 +3338,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // `memcpy` below reads the full per-type struct, which a `View<Element>`
         // mint would narrow to the `ufbx_element` header (the same reason the
         // destination view is minted only after its copy).
-        // SAFETY: per the source-scene premise the source element list holds
-        // `num_elements` live element pointers and `i < num_elements`, so slot
-        // `i` is in bounds and holds a source-scene element.
-        let src: *mut Element =
-            unsafe { *(ec.src_scene_view().elements_view().data() as *mut *mut Element).add(i) };
+        let src: *mut Element = ec.src_scene_view().elements_view().ref_at(i).ptr();
         // SAFETY: `src` is a source-scene element — `translate_element`'s
         // contract — so `dst` is the matching slot of the destination element
         // buffer.
@@ -4786,8 +4756,7 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
     };
 
     for i in 0..num_layers {
-        // SAFETY: `i < num_layers` is the opts' own `layer_ids` count, so the
-        // read stays inside the caller's `layer_ids` run.
+        // SAFETY: `i < num_layers`, the length of the user's `layer_ids` run.
         let index: u32 = unsafe { *ac.opts_view().layer_ids_view().data().add(i) };
         ufbxi_check_err_msg!(
             ac.error_view(),
@@ -4796,13 +4765,8 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
             "index < scene->anim_layers.count"
         );
         // C: `anim->layers.data[i] = ac->scene->anim_layers.data[index];`
-        // SAFETY: `index` was just bounds-checked against the live scene's
-        // `anim_layers`, and `i < num_layers` indexes the fresh layer push;
-        // both element addresses are derived from their own list base.
-        unsafe {
-            *(anim.layers_view().data() as *mut *mut AnimLayer).add(i) =
-                *(scene_anim_layers.data() as *const *mut AnimLayer).add(index as usize);
-        }
+        anim.layers_view()
+            .set_ref_at(i, scene_anim_layers.ref_at(index as usize));
     }
 
     // C: `ufbx_const_prop_override_desc_list prop_overrides = ac->opts.prop_overrides;`
@@ -4851,11 +4815,7 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
                 // C assigns the single `.x` lane; the view surface carries no
                 // sub-field setter for it, so the write goes through the
                 // element's own `value` place.
-                // SAFETY: `value_raw()` is this element view's own `Vec4`
-                // field address, write-capable by the view's `Mut` mode.
-                unsafe {
-                    (*dst.value_raw()).x = dst.value_int() as Real;
-                }
+                dst.value_view().set_x(dst.value_int() as Real);
             }
 
             // C: `ufbxi_check_err(&ac->error, ufbxi_check_string(&ac->error, &dst->prop_name, &src->prop_name));`
@@ -5759,6 +5719,13 @@ impl<M: Mode> View<BakeProp, M> {
     #[inline(always)]
     pub(crate) fn anim_value(&self) -> *mut AnimValue {
         view_read_shared!(self, anim_value)
+    }
+    #[inline(always)]
+    pub(crate) fn anim_value_view(&self) -> &View<AnimValue, Const> {
+        // SAFETY: `ufbxi_bake_anim` fills every record with the non-null
+        // `anim_value` of an anim prop of the baked scene, which stays live and
+        // frozen while baking.
+        unsafe { View::<AnimValue, Const>::from_ptr(self.anim_value()) }
     }
 
     #[inline(always)]
@@ -6837,31 +6804,18 @@ pub(crate) unsafe fn bake_node_imp(
                 } else {
                     0
                 };
-                // SAFETY: `prop` is one of the live bake props, whose
-                // `anim_value` is the `ufbx_anim_value` it was collected from.
-                unsafe {
-                    bake_times(
-                        bc,
-                        View::<AnimValue, Const>::from_ptr(prop.anim_value()),
-                        resample_linear,
-                        key_flag,
-                    )
-                }?;
+                bake_times(bc, prop.anim_value_view(), resample_linear, key_flag)?;
             }
         }
     } else {
         for prop in props.iter() {
             if prop.prop_name() == sp::Lcl_Translation.as_ptr() {
-                // SAFETY: `prop.anim_value()` is the live `ufbx_anim_value` this
-                // bake prop was collected from.
-                unsafe {
-                    bake_times(
-                        bc,
-                        View::<AnimValue, Const>::from_ptr(prop.anim_value()),
-                        resample_translation,
-                        BakedKeyFlags::KEYFRAME.raw(),
-                    )
-                }?;
+                bake_times(
+                    bc,
+                    prop.anim_value_view(),
+                    resample_translation,
+                    BakedKeyFlags::KEYFRAME.raw(),
+                )?;
             }
         }
     }
@@ -6879,31 +6833,18 @@ pub(crate) unsafe fn bake_node_imp(
                 } else {
                     0
                 };
-                // SAFETY: `prop.anim_value()` is the live `ufbx_anim_value` this
-                // bake prop was collected from.
-                unsafe {
-                    bake_times(
-                        bc,
-                        View::<AnimValue, Const>::from_ptr(prop.anim_value()),
-                        resample_linear,
-                        key_flag,
-                    )
-                }?;
+                bake_times(bc, prop.anim_value_view(), resample_linear, key_flag)?;
             }
         }
     } else {
         for prop in props.iter() {
             if prop.prop_name() == sp::Lcl_Rotation.as_ptr() {
-                // SAFETY: `prop.anim_value()` is the live `ufbx_anim_value` this
-                // bake prop was collected from.
-                unsafe {
-                    bake_times(
-                        bc,
-                        View::<AnimValue, Const>::from_ptr(prop.anim_value()),
-                        !bc.opts_view().no_resample_rotation(),
-                        BakedKeyFlags::KEYFRAME.raw(),
-                    )
-                }?;
+                bake_times(
+                    bc,
+                    prop.anim_value_view(),
+                    !bc.opts_view().no_resample_rotation(),
+                    BakedKeyFlags::KEYFRAME.raw(),
+                )?;
             }
         }
     }
@@ -6957,16 +6898,12 @@ pub(crate) unsafe fn bake_node_imp(
     {
         for prop in props.iter() {
             if prop.prop_name() == sp::Lcl_Scaling.as_ptr() {
-                // SAFETY: `prop.anim_value()` is the live `ufbx_anim_value` this
-                // bake prop was collected from.
-                unsafe {
-                    bake_times(
-                        bc,
-                        View::<AnimValue, Const>::from_ptr(prop.anim_value()),
-                        resample_scale,
-                        BakedKeyFlags::KEYFRAME.raw(),
-                    )
-                }?;
+                bake_times(
+                    bc,
+                    prop.anim_value_view(),
+                    resample_scale,
+                    BakedKeyFlags::KEYFRAME.raw(),
+                )?;
             }
         }
     }
@@ -7308,16 +7245,12 @@ pub(crate) unsafe fn bake_anim_prop(
 ) -> Result<(), Fail> {
     // C: `ufbxi_for(ufbxi_bake_prop, prop, props, count)`
     for prop in props.iter() {
-        // SAFETY: `prop.anim_value()` is the live `ufbx_anim_value` this bake
-        // prop was collected from.
-        unsafe {
-            bake_times(
-                bc,
-                View::<AnimValue, Const>::from_ptr(prop.anim_value()),
-                false,
-                BakedKeyFlags::KEYFRAME.raw(),
-            )
-        }?;
+        bake_times(
+            bc,
+            prop.anim_value_view(),
+            false,
+            BakedKeyFlags::KEYFRAME.raw(),
+        )?;
     }
 
     // C: `ufbxi_bake_time_list times;`
@@ -7612,12 +7545,7 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
                     *(scene.elements().data as *const *mut Element).add(prop.element_id() as usize),
                 );
                 if element.type_() as u32 == ElementType::AnimLayer as u32 {
-                    bake_times(
-                        bc,
-                        View::<AnimValue, Const>::from_ptr(prop.anim_value()),
-                        true,
-                        0,
-                    )?;
+                    bake_times(bc, prop.anim_value_view(), true, 0)?;
                     has_weight_times = true;
                 }
             }

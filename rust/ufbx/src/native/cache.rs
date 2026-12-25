@@ -1287,8 +1287,9 @@ pub(crate) fn cache_load_mc(cc: &CacheContext) -> Result<(), Fail> {
         }
 
         if format != CacheDataFormat::Unknown {
-            let frame: *mut CacheFrame = cc.tmp_stack_view().push_zero(1);
-            ufbxi_check_err!(cc.error_view(), !frame.is_null(), "frame");
+            let frame = cc.tmp_stack_view().push_zero_one::<CacheFrame>();
+            ufbxi_check_err!(cc.error_view(), frame.is_some(), "frame");
+            let frame = frame.unwrap();
 
             let elem_size: u32 = CACHE_DATA_FORMAT_SIZE[format as u32 as usize] as u32;
             let total_size: u64 = elem_size as u64 * count as u64;
@@ -1300,19 +1301,21 @@ pub(crate) fn cache_load_mc(cc: &CacheContext) -> Result<(), Fail> {
                 "size >= elem_size * count"
             );
 
-            // SAFETY: `frame` is the fresh non-null result of the push above.
-            unsafe {
-                (*frame).channel = cc.channel_name();
-                (*frame).time = time as f64 * (1.0 / 6000.0);
-                (*frame).filename = cc.stream_filename();
-                (*frame).data_format = format;
-                (*frame).data_encoding = CacheDataEncoding::BigEndian;
-                (*frame).data_offset = cc.file_offset();
-                (*frame).data_count = count;
-                (*frame).data_element_bytes = elem_size;
-                (*frame).data_total_bytes = total_size;
-                (*frame).file_format = CacheFileFormat::Mc;
-            }
+            frame.write_value(CacheFrame {
+                channel: cc.channel_name(),
+                time: time as f64 * (1.0 / 6000.0),
+                filename: cc.stream_filename(),
+                data_format: format,
+                data_encoding: CacheDataEncoding::BigEndian,
+                data_offset: cc.file_offset(),
+                data_count: count,
+                data_element_bytes: elem_size,
+                data_total_bytes: total_size,
+                file_format: CacheFileFormat::Mc,
+                // From the zeroed push.
+                mirror_axis: MirrorAxis::None,
+                scale_factor: 0.0,
+            });
 
             let end: u64 = begin.wrapping_add(
                 size.wrapping_add(alignment as u64).wrapping_sub(1) & !((alignment - 1) as u64),
@@ -1343,8 +1346,11 @@ pub(crate) fn cache_load_pc2(cc: &CacheContext) -> Result<(), Fail> {
 
     let _ = version;
 
-    let frames: *mut CacheFrame = cc.tmp_stack_view().push_zero(num_samples as usize);
-    ufbxi_check_err!(cc.error_view(), !frames.is_null(), "frames");
+    let frames = cc
+        .tmp_stack_view()
+        .push_zero_run::<CacheFrame>(num_samples as usize);
+    ufbxi_check_err!(cc.error_view(), frames.is_some(), "frames");
+    let frames = frames.unwrap();
 
     let total_points: u64 = num_points as u64 * num_samples as u64;
     ufbxi_check_err!(
@@ -1364,26 +1370,26 @@ pub(crate) fn cache_load_pc2(cc: &CacheContext) -> Result<(), Fail> {
 
     let mut i: u32 = 0;
     while i < num_samples {
-        // SAFETY: `i < num_samples`, indexing the fresh non-null
-        // `num_samples`-element push result above.
-        let frame: *mut CacheFrame = unsafe { frames.add(i as usize) };
+        let frame = frames.at(i as usize);
 
         let sample_frame: f64 = start_frame + i as f64 * frames_per_sample;
-        // SAFETY: `frame` is in bounds of the fresh push result (above).
-        unsafe {
-            (*frame).channel = cc.channel_name();
-            (*frame).time = sample_frame / cc.frames_per_second();
-            (*frame).filename = cc.stream_filename();
-            (*frame).data_format = CacheDataFormat::Vec3Float;
-            (*frame).data_encoding = CacheDataEncoding::LittleEndian;
-            (*frame).data_offset = offset;
-            (*frame).data_count = num_points;
-            (*frame).data_element_bytes = 12;
+        frame.write_value(CacheFrame {
+            channel: cc.channel_name(),
+            time: sample_frame / cc.frames_per_second(),
+            filename: cc.stream_filename(),
+            data_format: CacheDataFormat::Vec3Float,
+            data_encoding: CacheDataEncoding::LittleEndian,
+            data_offset: offset,
+            data_count: num_points,
+            data_element_bytes: 12,
             // C: `num_points * 12` is `uint32_t` arithmetic (wraps mod 2^32)
             // that is only then widened to `uint64_t`.
-            (*frame).data_total_bytes = num_points.wrapping_mul(12) as u64;
-            (*frame).file_format = CacheFileFormat::Pc2;
-        }
+            data_total_bytes: num_points.wrapping_mul(12) as u64,
+            file_format: CacheFileFormat::Pc2,
+            // From the zeroed push.
+            mirror_axis: MirrorAxis::None,
+            scale_factor: 0.0,
+        });
         offset = offset.wrapping_add(num_points.wrapping_mul(12) as u64);
         i += 1;
     }
@@ -2697,28 +2703,17 @@ pub(crate) fn load_external_files(uc: &Context) -> Result<(), Fail> {
 
     // Gather external files to deduplicate them
     // C: `ufbxi_for_ptr_list(ufbx_cache_file, p_cache, uc->scene.cache_files)`
-    // SAFETY: walking the stored `cache_files` element-pointer run of the
-    // uc-owned scene (write-provenance arena, `count` entries); each pushed
-    // `file` is the fresh non-null result of a push onto uc's own tmp stack.
-    unsafe {
-        let mut p_cache: *mut *mut CacheFile =
-            uc.scene_view().cache_files_view().data() as *mut *mut CacheFile;
-        let p_cache_end: *mut *mut CacheFile =
-            add_ptr(p_cache, uc.scene_view().cache_files_view().count());
-        while p_cache != p_cache_end {
-            let cache: *mut CacheFile = *p_cache;
-            if (*cache).filename.length > 0 {
-                let file: *mut ExternalFile = uc.tmp_stack_view().push_zero(1);
-                ufbxi_check!(uc, !file.is_null(), "file");
-                let file = ExternalFileView::from_ptr(file);
-                // C: `file->index = num_files++;`
-                file.set_index(num_files);
-                num_files += 1;
-                file.set_type(ExternalFileType::GeometryCache);
-                file.set_filename((*cache).filename);
-                file.set_absolute_filename((*cache).absolute_filename);
-            }
-            p_cache = p_cache.add(1);
+    for cache in uc.scene_view().cache_files_view().iter() {
+        if cache.filename().length > 0 {
+            let file = uc.tmp_stack_view().push_zero_one::<ExternalFile>();
+            ufbxi_check!(uc, file.is_some(), "file");
+            let file = file.unwrap();
+            // C: `file->index = num_files++;`
+            file.set_index(num_files);
+            num_files += 1;
+            file.set_type(ExternalFileType::GeometryCache);
+            file.set_filename(cache.filename());
+            file.set_absolute_filename(cache.absolute_filename());
         }
     }
 
@@ -2752,13 +2747,7 @@ pub(crate) fn load_external_files(uc: &Context) -> Result<(), Fail> {
     // data pointer was produced by `load_external_cache` and remains retained
     // by the scene before it is wrapped as a `Ref`.
     unsafe {
-        let mut p_cache: *mut *mut CacheFile =
-            uc.scene_view().cache_files_view().data() as *mut *mut CacheFile;
-        let p_cache_end: *mut *mut CacheFile =
-            add_ptr(p_cache, uc.scene_view().cache_files_view().count());
-        while p_cache != p_cache_end {
-            let cache: *mut CacheFile = *p_cache;
-            let cache = View::<CacheFile>::from_ptr(cache);
+        for cache in uc.scene_view().cache_files_view().iter() {
             let file = find_external_file(
                 files,
                 ExternalFileType::GeometryCache,
@@ -2767,7 +2756,6 @@ pub(crate) fn load_external_files(uc: &Context) -> Result<(), Fail> {
             if let Some(file) = file.filter(|file| !file.data().is_null()) {
                 cache.set_external_cache(Some(Ref::from_ptr(file.data() as *mut GeometryCache)));
             }
-            p_cache = p_cache.add(1);
         }
     }
 
@@ -2780,32 +2768,25 @@ pub(crate) fn load_external_files(uc: &Context) -> Result<(), Fail> {
     // deformer's channel list (`count == 1` fast path / lower-bound hit
     // `ix < count`).
     unsafe {
-        let mut p_deformer: *mut *mut CacheDeformer =
-            uc.scene_view().cache_deformers_view().data() as *mut *mut CacheDeformer;
-        let p_deformer_end: *mut *mut CacheDeformer =
-            add_ptr(p_deformer, uc.scene_view().cache_deformers_view().count());
-        while p_deformer != p_deformer_end {
-            let deformer: *mut CacheDeformer = *p_deformer;
-            let deformer_view: &View<CacheDeformer> = View::<CacheDeformer>::from_ptr(deformer);
-            let cache_view: Option<&View<GeometryCache>> = deformer_view
+        for deformer in uc.scene_view().cache_deformers_view().iter() {
+            let cache_view: Option<&View<GeometryCache>> = deformer
                 .file_view()
                 .and_then(|file_view| file_view.external_cache_view());
             let Some(cache_view) = cache_view else {
-                p_deformer = p_deformer.add(1);
                 continue;
             };
             // `cache_view` views the file's retained external cache, which the
             // scene keeps alive for the deformer that stores the ref (`to_ref`
             // contract).
-            deformer_view.set_external_cache(Some(cache_view.to_ref()));
+            deformer.set_external_cache(Some(cache_view.to_ref()));
             let channels = Run::from_list(cache_view.channels_list_view());
 
             // HACK: It seems like channels may be connected even if the name is wrong
             // and they work when exporting from Marvelous to Maya...
             if channels.len() == 1 {
-                (*deformer).external_channel = Some(channels.at(0).to_ref());
+                deformer.set_external_channel(Some(channels.at(0).to_ref()));
             } else {
-                let channel: String = (*deformer).channel;
+                let channel: String = deformer.channel();
                 // C: `size_t ix = SIZE_MAX;` — pre-initialized because
                 // `ufbxi_macro_lower_bound_eq` does NOT write the out-param on a miss.
                 let mut ix: usize = usize::MAX;
@@ -2823,10 +2804,9 @@ pub(crate) fn load_external_files(uc: &Context) -> Result<(), Fail> {
                     |channel_ix| channels.at(channel_ix).name().data == channel.data,
                 );
                 if ix != usize::MAX {
-                    (*deformer).external_channel = Some(channels.at(ix).to_ref());
+                    deformer.set_external_channel(Some(channels.at(ix).to_ref()));
                 }
             }
-            p_deformer = p_deformer.add(1);
         }
     }
 
@@ -2861,19 +2841,9 @@ pub(crate) fn transform_to_axes(uc: &Context, dst_axes: CoordinateAxes) {
             ufbxi_dev_assert!(matrix_determinant(axis_matrix_view) >= 0.0f32 as Real);
 
             // C: `ufbxi_for_ptr_list(ufbx_node, p_node, uc->scene.nodes)`
-            // SAFETY: walking the stored `nodes` element-pointer run of the
-            // uc-owned scene (write-provenance arena, `count` entries).
-            unsafe {
-                let mut p_node: *mut *mut Node =
-                    uc.scene_view().nodes_view().data() as *mut *mut Node;
-                let p_node_end: *mut *mut Node =
-                    add_ptr(p_node, uc.scene_view().nodes_view().count());
-                while p_node != p_node_end {
-                    let node: *mut Node = *p_node;
-                    if !(*node).is_root {
-                        (*node).adjust_mirror_axis = mirror_axis;
-                    }
-                    p_node = p_node.add(1);
+            for node in uc.scene_view().nodes_view().iter() {
+                if !node.is_root() {
+                    node.set_adjust_mirror_axis(mirror_axis);
                 }
             }
         }
@@ -2915,23 +2885,14 @@ pub(crate) fn scale_units(uc: &Context, mut target_meters: Real) -> Result<(), F
     uc.set_unit_scale(ratio);
 
     if uc.opts_view().space_conversion() == SpaceConversion::TransformRoot {
-        let root_node: *mut Node = uc.scene_view().root_node().ptr();
-        // SAFETY: `root_node` is the scene's stored (always-resolved) root
-        // reference from the uc arena — live, unmoved and write-capable; the
-        // writes stay within its own initialized fields.
-        unsafe {
-            (*root_node).local_transform.scale.x *= ratio;
-            (*root_node).local_transform.scale.y *= ratio;
-            (*root_node).local_transform.scale.z *= ratio;
-            (*root_node).node_to_parent.m00 *= ratio;
-            (*root_node).node_to_parent.m01 *= ratio;
-            (*root_node).node_to_parent.m02 *= ratio;
-            (*root_node).node_to_parent.m10 *= ratio;
-            (*root_node).node_to_parent.m11 *= ratio;
-            (*root_node).node_to_parent.m12 *= ratio;
-            (*root_node).node_to_parent.m20 *= ratio;
-            (*root_node).node_to_parent.m21 *= ratio;
-            (*root_node).node_to_parent.m22 *= ratio;
+        let root_node = uc.scene_view().root_node().view::<Mut>();
+        let mut local_transform = root_node.local_transform();
+        local_transform.scale.x *= ratio;
+        local_transform.scale.y *= ratio;
+        local_transform.scale.z *= ratio;
+        root_node.set_local_transform(local_transform);
+        for col in 0..3 {
+            root_node.node_to_parent_view().col(col).scale_by(ratio);
         }
     }
 

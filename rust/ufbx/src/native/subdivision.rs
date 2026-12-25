@@ -10,9 +10,9 @@
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
 #[cfg(feature = "subdivision")]
 use crate::generated::{
-    ColorSet, Edge, Error, Face, Mesh, MeshPart, RawSubdivideOpts, SkinDeformer,
-    SubdivisionBoundary, SubdivisionResult, SubdivisionWeight, SubdivisionWeightRange, TopoEdge,
-    TopoFlags, UvSet, VertexAttrib, VertexReal, VertexVec3,
+    Edge, Error, Face, Mesh, MeshPart, RawSubdivideOpts, SkinDeformer, SubdivisionBoundary,
+    SubdivisionResult, SubdivisionWeight, SubdivisionWeightRange, TopoEdge, TopoFlags,
+    VertexAttrib, VertexReal, VertexVec3,
 };
 #[cfg(not(feature = "subdivision"))]
 use crate::generated::{Error, Mesh, RawSubdivideOpts};
@@ -541,12 +541,6 @@ impl SubdivideContext {
         view_project_mut!(self, error)
     }
 
-    // `dst_mesh` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn dst_mesh_mut_ptr(&self) -> *mut Mesh {
-        view_raw_mut!(self, dst_mesh)
-    }
-
     // `ator_tmp` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn ator_tmp_mut_ptr(&self) -> *mut Allocator {
@@ -886,10 +880,7 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
             let vx: u32 = src_weight.index();
             ufbxi_dev_assert!((vx as usize) < sc.src_mesh_view().num_vertices());
 
-            // SAFETY: the checked accumulator slot was initialized by the
-            // zero-push and stays initialized between updates. A malformed
-            // out-of-range `vx` is rejected by `subrun()` before this read.
-            let prev: Real = unsafe { *vertex_weights.subrun(vx as usize, 1).as_ptr() };
+            let prev: Real = vertex_weights.at(vx as usize).copied();
             vertex_weights.write_at(vx as usize, prev + weight);
             if prev == 0.0 {
                 // SAFETY: at most one entry is pushed per distinct index, and
@@ -919,9 +910,7 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
     while i != num_weights {
         let tmp_weight = tmp_weights_write.at(i);
         let vx = tmp_weight.index();
-        // SAFETY: `vx` was accepted into the checked accumulator run above, and
-        // that initialized slot has not been reset yet.
-        let weight = unsafe { *vertex_weights.subrun(vx as usize, 1).as_ptr() };
+        let weight = vertex_weights.at(vx as usize).copied();
         tmp_weight.set_weight(weight);
         vertex_weights.write_at(vx as usize, 0.0);
         i += 1;
@@ -1117,9 +1106,7 @@ pub(crate) fn subdivide_layer(
             // SAFETY: every stored index in this topology neighborhood addresses a
             // live `stride`-byte value in the input buffer.
             if twin < ix && !unsafe { is_edge_split(input, input_indices, topo_view, ix) } {
-                // SAFETY: `twin < ix`, so the sequential loop initialized this
-                // checked slot before the current write.
-                let twin_index = unsafe { *edge_indices_write.subrun(twin as usize, 1).as_ptr() };
+                let twin_index = edge_indices_write.at(twin as usize).copied();
                 edge_indices_write.write_at(ix as usize, twin_index);
             } else {
                 edge_indices_write.write_at(ix as usize, num_edge_values as u32);
@@ -1598,9 +1585,7 @@ pub(crate) fn subdivide_layer(
 
             ufbxi_check_err!(
                 sc.error_view(),
-                // SAFETY: `start` is checked into the destination run, and the
-                // sentinel pass initialized every slot before guarded claims.
-                unsafe { *vertex_indices_write.subrun(start as usize, 1).as_ptr() } == NO_INDEX,
+                vertex_indices_write.at(start as usize).copied() == NO_INDEX,
                 "vertex_indices[start] == UFBX_NO_INDEX"
             );
             vertex_indices_write.write_at(start as usize, value_index);
@@ -1628,10 +1613,7 @@ pub(crate) fn subdivide_layer(
                     non_manifold |= cur_topo.flags().has_any(TopoFlags::NON_MANIFOLD);
                     ufbxi_check_err!(
                         sc.error_view(),
-                        // SAFETY: `cur` is checked into the destination run, and
-                        // the sentinel pass initialized every slot before claims.
-                        unsafe { *vertex_indices_write.subrun(cur as usize, 1).as_ptr() }
-                            == NO_INDEX,
+                        vertex_indices_write.at(cur as usize).copied() == NO_INDEX,
                         "vertex_indices[cur] == UFBX_NO_INDEX"
                     );
                     vertex_indices_write.write_at(cur as usize, value_index);
@@ -2473,10 +2455,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
     let result: &MeshView = sc.dst_mesh_view();
 
     // C: `*result = *mesh;` — struct assignment (memcpy).
-    // SAFETY: `mesh`/`result` view `sc`'s own distinct source/destination `Mesh`
-    // slots, so the one-element copy between their own pointers is
-    // non-overlapping.
-    unsafe { core::ptr::copy_nonoverlapping(mesh.as_ptr(), result.get(), 1) };
+    result.write_value(mesh.copied());
 
     let topo: *mut TopoEdge = sc.tmp_view().push::<TopoEdge>(mesh.num_indices());
     ufbxi_check_err!(sc.error_view(), !topo.is_null(), "topo");
@@ -2529,29 +2508,17 @@ pub(crate) unsafe fn subdivide_mesh_level(
     let uv_sets = result.uv_sets_view();
     let color_sets = result.color_sets_view();
 
-    // SAFETY: `uv_sets` describes `result`'s live UV-set array. `push_copy_raw`
-    // copies that complete run into `sc`'s result arena; after the null check it
-    // remains live and unmoved for every use of the published list.
-    unsafe {
-        let count = uv_sets.count();
-        let data = sc
-            .result_view()
-            .push_copy_raw::<UvSet>(count, uv_sets.data());
-        ufbxi_check_err!(sc.error_view(), !data.is_null(), "result->uv_sets.data");
-        uv_sets.set(List::from_raw_parts(data, count));
-    }
+    ufbxi_check_err!(
+        sc.error_view(),
+        uv_sets.push_dup(sc.result_view()),
+        "result->uv_sets.data"
+    );
 
-    // SAFETY: `color_sets` describes `result`'s live color-set array.
-    // `push_copy_raw` copies that complete run into `sc`'s result arena; after
-    // the null check it remains live and unmoved for every use of the list.
-    unsafe {
-        let count = color_sets.count();
-        let data = sc
-            .result_view()
-            .push_copy_raw::<ColorSet>(count, color_sets.data());
-        ufbxi_check_err!(sc.error_view(), !data.is_null(), "result->color_sets.data");
-        color_sets.set(List::from_raw_parts(data, count));
-    }
+    ufbxi_check_err!(
+        sc.error_view(),
+        color_sets.push_dup(sc.result_view()),
+        "result->color_sets.data"
+    );
 
     // C: `ufbxi_for_list(ufbx_uv_set, set, result->uv_sets)`
     {
@@ -2608,28 +2575,12 @@ pub(crate) unsafe fn subdivide_mesh_level(
 
     if uv_sets.count() > 0 {
         // C: struct assignments from `uv_sets.data[0]`.
-        // SAFETY: the count is > 0, so element 0 of the run is live; each
-        // destination `*_raw()` is a distinct live field of `result`, so every
-        // one-element copy is non-overlapping.
         let set0 = uv_sets.at(0);
-        unsafe {
-            result.set_vertex_uv(set0.vertex_uv().copied());
-            core::ptr::copy_nonoverlapping(
-                set0.vertex_bitangent_ptr(),
-                result.vertex_bitangent_raw(),
-                1,
-            );
-            core::ptr::copy_nonoverlapping(
-                set0.vertex_tangent_ptr(),
-                result.vertex_tangent_raw(),
-                1,
-            );
-        }
+        result.set_vertex_uv(set0.vertex_uv().copied());
+        result.set_vertex_bitangent(set0.vertex_bitangent().copied());
+        result.set_vertex_tangent(set0.vertex_tangent().copied());
     }
     if color_sets.count() > 0 {
-        // SAFETY: the count is > 0, so element 0 of the run is live; the
-        // destination is a distinct live field of `result`, so the copy is
-        // non-overlapping.
         let set0 = color_sets.at(0);
         result.set_vertex_color(set0.vertex_color().copied());
     }
@@ -2644,15 +2595,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
         // C: `ufbxi_for_list(ufbx_vec3, normal, result->vertex_normal.values)`
         normalize_vec3_list(result.vertex_normal().values_view());
         if mesh.skinned_normal().values().data == mesh.vertex_normal().values().data {
-            // SAFETY: `vertex_normal`/`skinned_normal` are two distinct live
-            // fields of `result`, so the one-element copy is non-overlapping.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    result.vertex_normal_raw(),
-                    result.skinned_normal_raw(),
-                    1,
-                );
-            }
+            result.set_skinned_normal(result.vertex_normal().copied());
         } else {
             subdivide_attrib(
                 sc,
@@ -2670,15 +2613,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
     }
 
     if mesh.skinned_position().values().data == mesh.vertex_position().values().data {
-        // SAFETY: `vertex_position`/`skinned_position` are two distinct live
-        // fields of `result`, so the one-element copy is non-overlapping.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                result.vertex_position_raw(),
-                result.skinned_position_raw(),
-                1,
-            );
-        }
+        result.set_skinned_position(result.vertex_position().copied());
     } else {
         subdivide_attrib(
             sc,
@@ -3163,8 +3098,7 @@ pub(crate) unsafe fn subdivide_mesh_level(
     }
 
     // Will be filled in by `ufbxi_finalize_mesh()`.
-    // SAFETY: a zero count describes a valid empty list whatever `data` holds.
-    unsafe { result.vertex_first_index_view().set_count(0) };
+    result.vertex_first_index_view().truncate(0);
 
     finalize_mesh_material(sc.result_view(), sc.error_view(), result)?;
     finalize_mesh(sc.result_view(), sc.error_view(), result)?;
@@ -3237,7 +3171,7 @@ pub(crate) fn subdivide_mesh_imp(
             subdivide_mesh_level(sc)?;
 
             // C: `sc->src_mesh = sc->dst_mesh;` — struct assignment (memcpy).
-            core::ptr::copy_nonoverlapping(sc.dst_mesh_mut_ptr(), sc.src_mesh_mut_ptr(), 1);
+            sc.src_mesh_view().write_value(sc.dst_mesh_view().copied());
 
             buf_free(sc.source_view());
             buf_free(sc.tmp_view());
@@ -3343,11 +3277,7 @@ pub(crate) fn subdivide_mesh_imp(
         mesh.vertex_normal().values_view().set(normal_values);
         mesh.vertex_normal().indices_view().set(normal_mapping);
 
-        // SAFETY: `vertex_normal` and `skinned_normal` are distinct live fields
-        // of the same mesh, so the copy is non-overlapping.
-        unsafe {
-            core::ptr::copy_nonoverlapping(mesh.vertex_normal_raw(), mesh.skinned_normal_raw(), 1);
-        }
+        mesh.set_skinned_normal(mesh.vertex_normal().copied());
     }
 
     // SAFETY: `src_mesh_ptr` is the mesh handed to `ufbx_subdivide_mesh`, live

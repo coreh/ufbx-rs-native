@@ -37,6 +37,7 @@ use crate::generated::{
 };
 use crate::native::allocator::{grow_array, Allocator};
 use crate::native::buf::{buf_clear, buf_free, pop, push_size_zero, Buf, BufView};
+use crate::native::components::Reals;
 use crate::native::error::utf8_valid_length;
 use crate::native::error::{
     c_strcmp, memcmp, ufbxi_check, ufbxi_check_msg, ufbxi_check_return, ufbxi_fail, Fail,
@@ -54,9 +55,9 @@ use crate::native::thread::{ThreadPool, ThreadPoolView, THREAD_GROUP_COUNT};
 use crate::native::view::{
     view_project, view_raw_const, view_raw_mut, view_read, view_read_shared, view_write,
 };
-use crate::native::view::{Mode, Run, SliceViewIter, View};
+use crate::native::view::{Const, Mode, Run, SliceViewIter, View};
 use crate::native::warnings::Warnings;
-use crate::prelude::{Blob, Real, Ref, ScalarView, String, StringView};
+use crate::prelude::{Blob, List, Real, Ref, ScalarView, String, StringView};
 
 // ufbx.h:744 `UFBX_ENUM_TYPE(ufbx_element_type, UFBX_ELEMENT_TYPE, UFBX_ELEMENT_METADATA_OBJECT);`
 // expanding via ufbx.h:235-236 to `enum { UFBX_ELEMENT_TYPE_COUNT = UFBX_ELEMENT_METADATA_OBJECT + 1 }`.
@@ -121,8 +122,8 @@ pub(crate) struct ValueArray {
 }
 
 // Read surface over an array descriptor returned by `get_array`/`find_array`;
-// mode-generic because the descriptor is only ever read (the payload run it
-// names is addressed through the raw `data()` pointer, which carries its own
+// mode-generic because the descriptor itself is only ever read. The payload is
+// read through `run::<T>()`, or addressed through the raw `data()` pointer, which carries its own
 // stored provenance).
 impl<M: Mode> View<ValueArray, M> {
     #[inline(always)]
@@ -139,20 +140,121 @@ impl<M: Mode> View<ValueArray, M> {
     }
 }
 
-// Write surface over the array descriptor the node parsers fill in. The
-// `data` run is only ever handed back out as the raw `data()` pointer, so no
-// safe reader derives a slice from the `(data, size)` pair on its own.
+/// Element types of a [`ValueArray`] payload.
+///
+/// # Safety
+/// An array whose `type_` satisfies `accepts` must be readable as consecutive
+/// `Self`s: [`N`](ArrayElem::N) array elements make up one `Self`, without
+/// padding, at the alignment of the array elements, and valid for every value
+/// the array parsers write.
+pub(crate) unsafe trait ArrayElem: Copy {
+    /// Array elements per `Self`.
+    const N: usize = 1;
+    fn accepts(type_: u8) -> bool;
+}
+
+// SAFETY: `'i'` elements are `int32_t`, which C also reads as `uint32_t`.
+unsafe impl ArrayElem for i32 {
+    fn accepts(type_: u8) -> bool {
+        type_ == b'i'
+    }
+}
+// SAFETY: as for `i32`.
+unsafe impl ArrayElem for u32 {
+    fn accepts(type_: u8) -> bool {
+        type_ == b'i'
+    }
+}
+// SAFETY: `'l'` elements are `int64_t`.
+unsafe impl ArrayElem for i64 {
+    fn accepts(type_: u8) -> bool {
+        type_ == b'l'
+    }
+}
+// SAFETY: `'f'` elements are `float`. C also reinterprets `'i'` payloads as
+// `float` (`KeyAttrDataFloat`); both are four bytes, any bit pattern is valid.
+unsafe impl ArrayElem for f32 {
+    fn accepts(type_: u8) -> bool {
+        type_ == b'f' || type_ == b'i'
+    }
+}
+// SAFETY: `'d'` elements are `double`.
+unsafe impl ArrayElem for f64 {
+    fn accepts(type_: u8) -> bool {
+        type_ == b'd'
+    }
+}
+// SAFETY: `'s'`, `'S'` and `'C'` elements are `ufbx_string`.
+unsafe impl ArrayElem for String {
+    fn accepts(type_: u8) -> bool {
+        matches!(type_, b's' | b'S' | b'C')
+    }
+}
+// SAFETY: `ufbx_real` elements (`'r'` normalized), of which `Reals` structs are
+// flat runs.
+unsafe impl ArrayElem for Vec3 {
+    const N: usize = <Vec3 as Reals>::N;
+    fn accepts(type_: u8) -> bool {
+        type_ == normalize_array_type(b'r', b'b')
+    }
+}
+// SAFETY: as for `Vec3`.
+unsafe impl ArrayElem for Vec4 {
+    const N: usize = <Vec4 as Reals>::N;
+    fn accepts(type_: u8) -> bool {
+        type_ == normalize_array_type(b'r', b'b')
+    }
+}
+
+impl<M: Mode> View<ValueArray, M> {
+    /// C: `(T*)arr->data`, as a run of the `arr->size` elements (`arr->size/3`
+    /// for `ufbx_vec3` and so on).
+    #[inline]
+    pub(crate) fn run<T: ArrayElem>(&self) -> Run<'_, T, Const> {
+        let count = self.size() / T::N;
+        if count == 0 {
+            return Run::from_slice(&[]);
+        }
+        assert!(T::accepts(self.type_()));
+        // SAFETY: the payload is `size` initialized elements of `type_`
+        // (`set_payload`), readable as `T`s (`ArrayElem`), in parse-tree memory
+        // that outlives the borrowed descriptor.
+        unsafe { Run::from_const_raw_parts(self.data() as *const T, count) }
+    }
+
+    /// `arr->data`/`arr->size` as a list that a scene element can keep.
+    ///
+    /// # Safety
+    /// The array must be parsed into the result buffer
+    /// (`UFBXI_ARRAY_FLAG_RESULT` in `ufbxi_is_array_node`), so that its payload
+    /// lives as long as the scene, and must not be written through another
+    /// path while the list is read as a slice.
+    #[inline]
+    pub(crate) unsafe fn result_list<T: ArrayElem>(&self) -> List<T> {
+        let run = self.run::<T>();
+        // SAFETY: `run` covers initialized elements, live with the scene (fn
+        // contract). Rebuilt from the stored pointer, which is write-capable.
+        unsafe { List::from_raw_parts(self.data() as *const T, run.len()) }
+    }
+}
+
+// Write surface over the array descriptor the node parsers fill in.
 impl View<ValueArray> {
+    /// # Safety
+    /// `data` must address `size` elements of `type_` (as [`ArrayElem`] and
+    /// `array_type_size` lay them out) that stay alive and unmoved with the
+    /// parse tree and are initialized before the array is read. A zero `size`
+    /// allows any `data`.
     #[inline(always)]
-    pub(crate) fn set_data(&self, value: *mut c_void) {
-        view_write!(self, data, value)
+    pub(crate) unsafe fn set_payload(&self, data: *mut c_void, size: usize) {
+        view_write!(self, data, data);
+        view_write!(self, size, size)
     }
+    /// # Safety
+    /// As for [`Self::set_payload`]: the payload set by the time the array is
+    /// next read must be of this type.
     #[inline(always)]
-    pub(crate) fn set_size(&self, value: usize) {
-        view_write!(self, size, value)
-    }
-    #[inline(always)]
-    pub(crate) fn set_type_(&self, value: u8) {
+    pub(crate) unsafe fn set_type_(&self, value: u8) {
         view_write!(self, type_, value)
     }
 }
@@ -236,6 +338,22 @@ impl NodeView {
         // SAFETY: reading the `vals` arm of the `content` union of a valid arena
         // `Node` (PORTING.md "Unions"); a raw pointer, all bit patterns valid.
         unsafe { (*self.get()).content.vals }
+    }
+    /// C: `node->vals[ix].num`
+    #[inline(always)]
+    pub(crate) fn val_num(&self, ix: usize) -> ValueNum {
+        assert!(ix < MAX_NON_ARRAY_VALUES && get_val_type(self, ix) == ValueType::Number);
+        // SAFETY: the parsers set the mask bits of `ix` only after filling
+        // `vals[ix]`, so the slot is inside the node's value array, and the
+        // `Number` tag names its `num` union arm.
+        unsafe { (*self.vals().add(ix)).num }
+    }
+    /// C: `node->vals[ix].s`
+    #[inline(always)]
+    pub(crate) fn val_str(&self, ix: usize) -> SanitizedString {
+        assert!(ix < MAX_NON_ARRAY_VALUES && get_val_type(self, ix) == ValueType::String);
+        // SAFETY: as for `val_num`; the `String` tag names the `s` union arm.
+        unsafe { (*self.vals().add(ix)).s }
     }
     #[inline(always)]
     pub(crate) fn array(&self) -> *mut ValueArray {
@@ -1335,6 +1453,14 @@ impl ObjContext {
     pub(crate) fn group_map_view(&self) -> &crate::native::hash::MapView {
         view_project_mut!(self, group_map)
     }
+    /// `group_map` with its item and key types: `ObjGroupEntry` items keyed by interned name pointer.
+    #[inline(always)]
+    pub(crate) fn group_map(&self) -> crate::native::hash::KeyedMap<'_, ObjGroupEntry, *const u8> {
+        // SAFETY: the map only ever stores `ObjGroupEntry` items, and
+        // `map_init` gives it a comparator that reads one leading `*const u8`
+        // by value.
+        unsafe { crate::native::hash::KeyedMap::new(self.group_map_view()) }
+    }
 
     #[inline(always)]
     pub(crate) fn tmp_color_valid_view(&self) -> &crate::native::buf::BufView {
@@ -1484,6 +1610,21 @@ impl ObjContext {
     #[inline(always)]
     pub(crate) fn mesh(&self) -> *mut ObjMesh {
         view_read!(self, mesh)
+    }
+    /// The current mesh; `None` until the first `obj_push_mesh`.
+    #[inline(always)]
+    pub(crate) fn mesh_view(&self) -> Option<&View<ObjMesh>> {
+        // SAFETY: the slot is null or addresses an entry of the parser's own
+        // `tmp_meshes` arena, live and unmoved for the whole parse.
+        unsafe { View::<ObjMesh>::from_ptr_opt(self.mesh()) }
+    }
+    /// C: `uc->obj.tokens[index]`, a copy of the token's span.
+    #[inline(always)]
+    pub(crate) fn token(&self, index: usize) -> String {
+        assert!(index < self.num_tokens());
+        // SAFETY: `tokens` holds `num_tokens` strings filled in by
+        // `obj_tokenize_line`, and the assertion bounds the index.
+        unsafe { *self.tokens().add(index) }
     }
 
     #[inline(always)]
@@ -2276,10 +2417,6 @@ impl SceneView {
     pub(crate) fn settings_view(&self) -> &SceneSettingsView {
         view_project_mut!(self, settings)
     }
-    #[inline(always)]
-    pub(crate) fn settings_mut_ptr(&self) -> *mut crate::generated::SceneSettings {
-        view_raw_mut!(self, settings)
-    }
 
     #[inline(always)]
     pub(crate) fn anim_curves_view(
@@ -2610,6 +2747,25 @@ impl SceneMetadataView {
     #[inline(always)]
     pub(crate) fn geometry_scale(&self) -> crate::prelude::Real {
         view_read!(self, geometry_scale)
+    }
+    #[inline(always)]
+    pub(crate) fn bone_prop_size_unit(&self) -> crate::prelude::Real {
+        view_read!(self, bone_prop_size_unit)
+    }
+    #[inline(always)]
+    pub(crate) fn bone_prop_limb_length_relative(&self) -> bool {
+        view_read!(self, bone_prop_limb_length_relative)
+    }
+    #[inline(always)]
+    pub(crate) fn set_original_application(
+        &self,
+        original_application: crate::generated::Application,
+    ) {
+        view_write!(self, original_application, original_application)
+    }
+    #[inline(always)]
+    pub(crate) fn set_latest_application(&self, latest_application: crate::generated::Application) {
+        view_write!(self, latest_application, latest_application)
     }
     #[inline(always)]
     pub(crate) fn set_bone_prop_size_unit(&self, bone_prop_size_unit: crate::prelude::Real) {
@@ -3008,33 +3164,105 @@ impl Context {
     pub(crate) fn node_prop_set_view(&self) -> &crate::native::hash::MapView {
         view_project_mut!(self, node_prop_set)
     }
+    /// `node_prop_set` with its item and key types: `*const u8` items keyed by interned name pointer.
+    #[inline(always)]
+    pub(crate) fn node_prop_set(&self) -> crate::native::hash::KeyedMap<'_, *const u8, *const u8> {
+        // SAFETY: the map only ever stores `*const u8` items, and
+        // `map_init` gives it a comparator that reads one leading `*const u8`
+        // by value.
+        unsafe { crate::native::hash::KeyedMap::new(self.node_prop_set_view()) }
+    }
     #[inline(always)]
     pub(crate) fn texture_file_map_view(&self) -> &crate::native::hash::MapView {
         view_project_mut!(self, texture_file_map)
+    }
+    /// `texture_file_map` with its item and key types: `TextureFileEntry` items keyed by interned filename pointer.
+    #[inline(always)]
+    pub(crate) fn texture_file_map(
+        &self,
+    ) -> crate::native::hash::KeyedMap<'_, TextureFileEntry, *const u8> {
+        // SAFETY: the map only ever stores `TextureFileEntry` items, and
+        // `map_init` gives it a comparator that reads one leading `*const u8`
+        // by value.
+        unsafe { crate::native::hash::KeyedMap::new(self.texture_file_map_view()) }
     }
     #[inline(always)]
     pub(crate) fn prop_type_map_view(&self) -> &crate::native::hash::MapView {
         view_project_mut!(self, prop_type_map)
     }
+    /// `prop_type_map` with its item and key types: `PropTypeName` items keyed by interned name pointer.
+    #[inline(always)]
+    pub(crate) fn prop_type_map(
+        &self,
+    ) -> crate::native::hash::KeyedMap<'_, PropTypeName, *const u8> {
+        // SAFETY: the map only ever stores `PropTypeName` items, and
+        // `map_init` gives it a comparator that reads one leading `*const u8`
+        // by value.
+        unsafe { crate::native::hash::KeyedMap::new(self.prop_type_map_view()) }
+    }
     #[inline(always)]
     pub(crate) fn anim_stack_map_view(&self) -> &crate::native::hash::MapView {
         view_project_mut!(self, anim_stack_map)
+    }
+    /// `anim_stack_map` with its item and key types: `TmpAnimStack` items keyed by interned name pointer.
+    #[inline(always)]
+    pub(crate) fn anim_stack_map(
+        &self,
+    ) -> crate::native::hash::KeyedMap<'_, TmpAnimStack, *const u8> {
+        // SAFETY: the map only ever stores `TmpAnimStack` items, and
+        // `map_init` gives it a comparator that reads one leading `*const u8`
+        // by value.
+        unsafe { crate::native::hash::KeyedMap::new(self.anim_stack_map_view()) }
     }
     #[inline(always)]
     pub(crate) fn ptr_fbx_id_map_view(&self) -> &crate::native::hash::MapView {
         view_project_mut!(self, ptr_fbx_id_map)
     }
+    /// `ptr_fbx_id_map` with its item and key types: `PtrFbxIdEntry` items keyed by pointer and ID.
+    #[inline(always)]
+    pub(crate) fn ptr_fbx_id_map(
+        &self,
+    ) -> crate::native::hash::KeyedMap<'_, PtrFbxIdEntry, crate::native::hash::PtrId> {
+        // SAFETY: the map only ever stores `PtrFbxIdEntry` items, and
+        // `map_init` gives it a comparator that reads one leading `crate::native::hash::PtrId`
+        // by value.
+        unsafe { crate::native::hash::KeyedMap::new(self.ptr_fbx_id_map_view()) }
+    }
     #[inline(always)]
     pub(crate) fn dom_node_map_view(&self) -> &crate::native::hash::MapView {
         view_project_mut!(self, dom_node_map)
+    }
+    /// `dom_node_map` with its item and key types: `DomMapping` items keyed by node address.
+    #[inline(always)]
+    pub(crate) fn dom_node_map(&self) -> crate::native::hash::KeyedMap<'_, DomMapping, DomMapping> {
+        // SAFETY: the map only ever stores `DomMapping` items, and
+        // `map_init` gives it a comparator that reads one leading `usize`
+        // by value.
+        unsafe { crate::native::hash::KeyedMap::new(self.dom_node_map_view()) }
     }
     #[inline(always)]
     pub(crate) fn fbx_id_map_view(&self) -> &crate::native::hash::MapView {
         view_project_mut!(self, fbx_id_map)
     }
+    /// `fbx_id_map` with its item and key types: `FbxIdEntry` items keyed by FBX ID.
+    #[inline(always)]
+    pub(crate) fn fbx_id_map(&self) -> crate::native::hash::KeyedMap<'_, FbxIdEntry, u64> {
+        // SAFETY: the map only ever stores `FbxIdEntry` items, and
+        // `map_init` gives it a comparator that reads one leading `u64`
+        // by value.
+        unsafe { crate::native::hash::KeyedMap::new(self.fbx_id_map_view()) }
+    }
     #[inline(always)]
     pub(crate) fn fbx_attr_map_view(&self) -> &crate::native::hash::MapView {
         view_project_mut!(self, fbx_attr_map)
+    }
+    /// `fbx_attr_map` with its item and key types: `FbxAttrEntry` items keyed by FBX ID.
+    #[inline(always)]
+    pub(crate) fn fbx_attr_map(&self) -> crate::native::hash::KeyedMap<'_, FbxAttrEntry, u64> {
+        // SAFETY: the map only ever stores `FbxAttrEntry` items, and
+        // `map_init` gives it a comparator that reads one leading `u64`
+        // by value.
+        unsafe { crate::native::hash::KeyedMap::new(self.fbx_attr_map_view()) }
     }
 
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
@@ -3317,12 +3545,6 @@ impl Context {
     #[inline(always)]
     pub(crate) fn ator_result_view(&self) -> &crate::native::allocator::AllocatorView {
         view_project_mut!(self, ator_result)
-    }
-
-    // `scene` — raw-ptr getter (address of field for out-param/mutation sites).
-    #[inline(always)]
-    pub(crate) fn scene_mut_ptr(&self) -> *mut Scene {
-        view_raw_mut!(self, scene)
     }
 
     // `thread_pool` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -4467,186 +4689,138 @@ fn value_type_from_raw(raw: u32) -> ValueType {
 // NUMBER: 'I' int32_t 'L' int64_t 'F' float 'D' double 'R' ufbxi_real 'B' bool 'Z' size_t
 // STRING: 'S' ufbx_string 'C' const char* (checked) 's' ufbx_string 'c' const char * (unchecked) 'b' ufbx_blob
 // ufbx.c:7726-7785 `ufbxi_get_val_at`
-// The untyped dispatcher: `fmt` selects the arm, `v` is the out-slot that arm
-// writes. Reached only through the typed `get_val_at` below, whose `ValOut`
-// bound pins the `fmt`/`v` pairing at compile time.
+// The dispatcher. C's `(char fmt, void *v)` pair is one typed out-slot, whose
+// variant plays the format character. Reached through `get_val_at` below.
 #[inline(always)]
 #[must_use]
-unsafe fn get_val_at_raw(node: &NodeView, ix: usize, fmt: u8, v: *mut c_void) -> bool {
+fn get_val_at_dst(node: &NodeView, ix: usize, v: ValDst<'_>) -> bool {
     ufbxi_dev_assert!(ix < MAX_NON_ARRAY_VALUES);
-    // `as i32` mirrors C's promotion of the `uint16_t` mask to `int`.
-    let type_: ValueType = value_type_from_raw(
-        (((node.value_type_mask() as i32) >> (ix.wrapping_mul(2))) & 0x3) as u32,
-    );
+    let type_: ValueType = get_val_type(node, ix);
     // `node->vals[ix]` reads the `vals` arm of the `ufbxi_node` union
     // (PORTING.md "Unions"); as in C the read happens only inside the arms that
-    // need it, never for `'_'`, the `default:` arm, or a type mismatch.
-    let vals: *mut Value = node.vals();
-    match fmt {
-        b'_' => true,
-        b'I' => {
+    // need it, never for `'_'` or a type mismatch.
+    match v {
+        ValDst::Ignore => true,
+        ValDst::I(v) => {
             if type_ == ValueType::Number {
-                // SAFETY: `type_ == Number` means the value-type mask bit for `ix`
-                // is set, which the parsers do only for `ix < num_values`, so
-                // `vals.add(ix)` is inside the node's value array and `num` is the
-                // stored union arm; `v` is the caller's `*mut i32` for fmt `'I'`.
-                unsafe { *(v as *mut i32) = (*vals.add(ix)).num.i as i32 };
+                *v = node.val_num(ix).i as i32;
                 true
             } else {
                 false
             }
         }
-        b'L' => {
+        ValDst::L(v) => {
             if type_ == ValueType::Number {
-                // SAFETY: as `'I'`, with `v` the caller's `*mut i64` for fmt `'L'`.
-                unsafe { *(v as *mut i64) = (*vals.add(ix)).num.i };
+                *v = node.val_num(ix).i;
                 true
             } else {
                 false
             }
         }
-        b'F' => {
+        ValDst::F(v) => {
             if type_ == ValueType::Number {
-                // SAFETY: as `'I'`, with `v` the caller's `*mut f32` for fmt `'F'`.
-                unsafe { *(v as *mut f32) = (*vals.add(ix)).num.f as f32 };
+                *v = node.val_num(ix).f as f32;
                 true
             } else {
                 false
             }
         }
-        b'D' => {
+        ValDst::D(v) => {
             if type_ == ValueType::Number {
-                // SAFETY: as `'I'`, with `v` the caller's `*mut f64` for fmt `'D'`.
-                unsafe { *(v as *mut f64) = (*vals.add(ix)).num.f };
+                *v = node.val_num(ix).f;
                 true
             } else {
                 false
             }
         }
-        b'R' => {
+        ValDst::R(v) => {
             if type_ == ValueType::Number {
-                // SAFETY: as `'I'`, with `v` the caller's `*mut Real` for fmt `'R'`.
-                unsafe { *(v as *mut Real) = (*vals.add(ix)).num.f as Real };
+                *v = node.val_num(ix).f as Real;
                 true
             } else {
                 false
             }
         }
-        b'B' => {
+        ValDst::B(v) => {
             if type_ == ValueType::Number {
-                // SAFETY: as `'I'`, with `v` the caller's `*mut bool` for fmt `'B'`.
-                unsafe { *(v as *mut bool) = (*vals.add(ix)).num.i != 0 };
+                *v = node.val_num(ix).i != 0;
                 true
             } else {
                 false
             }
         }
-        b'Z' => {
+        ValDst::Z(v) => {
             if type_ == ValueType::Number {
-                // SAFETY: as `'I'` — the `Number` tag at `ix` implies
-                // `ix < num_values`, bounding `vals.add(ix)`, and selects `num`.
-                if unsafe { (*vals.add(ix)).num.i } < 0 {
+                let i: i64 = node.val_num(ix).i;
+                if i < 0 {
                     return false;
                 }
                 // C: `#if SIZE_MAX < INT64_MAX`
                 #[cfg(not(target_pointer_width = "64"))]
                 {
-                    // SAFETY: as above.
-                    if unsafe { (*vals.add(ix)).num.i } > usize::MAX as i64 {
+                    if i > usize::MAX as i64 {
                         return false;
                     }
                 }
-                // SAFETY: as above, with `v` the caller's `*mut usize` for fmt `'Z'`.
-                unsafe { *(v as *mut usize) = (*vals.add(ix)).num.i as usize };
+                *v = i as usize;
                 true
             } else {
                 false
             }
         }
-        b'S' => {
+        ValDst::CheckedString(v) => {
             if type_ == ValueType::String {
-                // SAFETY: as `'I'` — the `String` tag at `ix` implies
-                // `ix < num_values`, bounding `vals.add(ix)`, and selects the `s`
-                // union arm.
-                let src: SanitizedString = unsafe { (*vals.add(ix)).s };
-                let dst: *mut String = v as *mut String;
+                let src: SanitizedString = node.val_str(ix);
                 if src.utf8_data.is_null() {
                     return false;
                 }
-                // SAFETY: `dst` is the caller's `*mut String` for fmt `'S'`.
-                unsafe {
-                    (*dst).data = src.utf8_data;
-                    (*dst).length = src.utf8_length as usize;
-                }
+                v.data = src.utf8_data;
+                v.length = src.utf8_length as usize;
                 true
             } else {
                 false
             }
         }
-        b's' => {
+        ValDst::RawString(v) => {
             if type_ == ValueType::String {
-                // SAFETY: as `'I'` — the `String` tag at `ix` implies
-                // `ix < num_values`, bounding `vals.add(ix)`, and selects `s`.
-                let src: SanitizedString = unsafe { (*vals.add(ix)).s };
-                let dst: *mut String = v as *mut String;
-                // SAFETY: `dst` is the caller's `*mut String` for fmt `'s'`.
-                unsafe {
-                    (*dst).data = src.raw_data;
-                    (*dst).length = src.raw_length as usize;
-                }
+                let src: SanitizedString = node.val_str(ix);
+                v.data = src.raw_data;
+                v.length = src.raw_length as usize;
                 true
             } else {
                 false
             }
         }
-        b'C' => {
+        ValDst::CheckedPtr(v) => {
             if type_ == ValueType::String {
-                // SAFETY: as `'I'` — the `String` tag at `ix` implies
-                // `ix < num_values`, bounding `vals.add(ix)`, and selects `s`.
-                let src: SanitizedString = unsafe { (*vals.add(ix)).s };
-                let dst: *mut *const u8 = v as *mut *const u8;
+                let src: SanitizedString = node.val_str(ix);
                 if src.utf8_data.is_null() {
                     return false;
                 }
-                // SAFETY: `dst` is the caller's `*mut *const u8` for fmt `'C'`.
-                unsafe { *dst = src.utf8_data };
+                *v = src.utf8_data;
                 true
             } else {
                 false
             }
         }
-        b'c' => {
+        ValDst::RawPtr(v) => {
             if type_ == ValueType::String {
-                // SAFETY: as `'I'` — the `String` tag at `ix` implies
-                // `ix < num_values`, bounding `vals.add(ix)`, and selects `s`.
-                let src: SanitizedString = unsafe { (*vals.add(ix)).s };
-                let dst: *mut *const u8 = v as *mut *const u8;
-                // SAFETY: `dst` is the caller's `*mut *const u8` for fmt `'c'`.
-                unsafe { *dst = src.raw_data };
+                let src: SanitizedString = node.val_str(ix);
+                *v = src.raw_data;
                 true
             } else {
                 false
             }
         }
-        b'b' => {
+        ValDst::Blob(v) => {
             if type_ == ValueType::String {
-                // SAFETY: as `'I'` — the `String` tag at `ix` implies
-                // `ix < num_values`, bounding `vals.add(ix)`, and selects `s`.
-                let src: SanitizedString = unsafe { (*vals.add(ix)).s };
-                let dst: *mut Blob = v as *mut Blob;
-                // SAFETY: `dst` is the caller's `*mut Blob` for fmt `'b'`.
-                unsafe {
-                    (*dst).data = src.raw_data;
-                    (*dst).size = src.raw_length as usize;
-                }
+                let src: SanitizedString = node.val_str(ix);
+                v.data = src.raw_data;
+                v.size = src.raw_length as usize;
                 true
             } else {
                 false
             }
-        }
-        _ => {
-            ufbxi_unreachable!("Bad format char");
-            false
         }
     }
 }
@@ -4676,17 +4850,43 @@ pub(crate) fn get_array(node: &NodeView, fmt: u8) -> Option<&View<ValueArray>> {
 // -- Typed value fetch (port-local layer over `ufbxi_get_val_at`)
 //
 // C pairs a format byte with an untyped out-pointer and the pairing is prose.
-// `ValOut` makes it a type: `T::FMT` is the format byte whose
-// `get_val_at_raw` arm writes exactly one `T`, so a typed fetch cannot be
-// handed a mismatched slot. The source-side checks — does the node hold a
-// number / string at `ix`? — stay in the arms and surface as `None`.
-//
-// # Safety
-// An impl asserts that the `get_val_at_raw` arm selected by `FMT` writes one
-// fully initialized `Self` through its out-pointer whenever it returns `true`
-// and writes nothing when it returns `false`.
-pub(crate) unsafe trait ValOut: Sized {
-    const FMT: u8;
+// `ValDst` makes it one value, and `ValOut` picks the variant from the fetched
+// type. The source-side checks (does the node hold a number / string at `ix`?)
+// stay in the dispatcher and surface as `None`.
+/// Out-slot of `ufbxi_get_val_at`, one variant per format character.
+pub(crate) enum ValDst<'a> {
+    /// `'_'`
+    Ignore,
+    /// `'I'`
+    I(&'a mut i32),
+    /// `'L'`
+    L(&'a mut i64),
+    /// `'F'`
+    F(&'a mut f32),
+    /// `'D'`
+    D(&'a mut f64),
+    /// `'R'`
+    R(&'a mut Real),
+    /// `'B'`
+    B(&'a mut bool),
+    /// `'Z'`
+    Z(&'a mut usize),
+    /// `'S'`
+    CheckedString(&'a mut String),
+    /// `'s'`
+    RawString(&'a mut String),
+    /// `'C'`
+    CheckedPtr(&'a mut *const u8),
+    /// `'c'`
+    RawPtr(&'a mut *const u8),
+    /// `'b'`
+    Blob(&'a mut Blob),
+}
+
+pub(crate) trait ValOut: Sized {
+    /// Stands in for C's uninitialized out-variable.
+    const INIT: Self;
+    fn dst(&mut self) -> ValDst<'_>;
 }
 
 // The checked (`'S'`/`'C'`: sanitized UTF-8 copy when present) and unchecked
@@ -4704,46 +4904,32 @@ pub(crate) struct AsReal(pub Real);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Ignore;
 
-// SAFETY (each impl): the named arm of `get_val_at_raw` writes exactly one
-// value of this type through `v` on `true` and nothing on `false`.
-unsafe impl ValOut for Ignore {
-    const FMT: u8 = b'_';
+macro_rules! val_out {
+    ($($ty:ty, $init:expr, $self:ident => $dst:expr;)*) => {$(
+        impl ValOut for $ty {
+            const INIT: Self = $init;
+            #[inline(always)]
+            fn dst(&mut $self) -> ValDst<'_> {
+                $dst
+            }
+        }
+    )*};
 }
-unsafe impl ValOut for i32 {
-    const FMT: u8 = b'I';
-}
-unsafe impl ValOut for i64 {
-    const FMT: u8 = b'L';
-}
-unsafe impl ValOut for f32 {
-    const FMT: u8 = b'F';
-}
-unsafe impl ValOut for f64 {
-    const FMT: u8 = b'D';
-}
-unsafe impl ValOut for AsReal {
-    const FMT: u8 = b'R';
-}
-unsafe impl ValOut for bool {
-    const FMT: u8 = b'B';
-}
-unsafe impl ValOut for usize {
-    const FMT: u8 = b'Z';
-}
-unsafe impl ValOut for Checked<String> {
-    const FMT: u8 = b'S';
-}
-unsafe impl ValOut for Unchecked<String> {
-    const FMT: u8 = b's';
-}
-unsafe impl ValOut for Checked<*const u8> {
-    const FMT: u8 = b'C';
-}
-unsafe impl ValOut for Unchecked<*const u8> {
-    const FMT: u8 = b'c';
-}
-unsafe impl ValOut for Blob {
-    const FMT: u8 = b'b';
+
+val_out! {
+    Ignore, Ignore, self => ValDst::Ignore;
+    i32, 0, self => ValDst::I(self);
+    i64, 0, self => ValDst::L(self);
+    f32, 0.0, self => ValDst::F(self);
+    f64, 0.0, self => ValDst::D(self);
+    AsReal, AsReal(0.0), self => ValDst::R(&mut self.0);
+    bool, false, self => ValDst::B(self);
+    usize, 0, self => ValDst::Z(self);
+    Checked<String>, Checked(crate::native::zeroed::zeroed()), self => ValDst::CheckedString(&mut self.0);
+    Unchecked<String>, Unchecked(crate::native::zeroed::zeroed()), self => ValDst::RawString(&mut self.0);
+    Checked<*const u8>, Checked(core::ptr::null()), self => ValDst::CheckedPtr(&mut self.0);
+    Unchecked<*const u8>, Unchecked(core::ptr::null()), self => ValDst::RawPtr(&mut self.0);
+    Blob, crate::native::zeroed::zeroed(), self => ValDst::Blob(self);
 }
 
 // ufbx.c:7726-7785 `ufbxi_get_val_at` — the typed entry point. `None` is C's
@@ -4752,15 +4938,8 @@ unsafe impl ValOut for Blob {
 #[inline(always)]
 #[must_use]
 pub(crate) fn get_val_at<T: ValOut>(node: &NodeView, ix: usize) -> Option<T> {
-    let mut out = core::mem::MaybeUninit::<T>::uninit();
-    // SAFETY: `ValOut` pins `T::FMT` to the arm that writes exactly one `T`
-    // through `v` (the impl contract); `out` is an unaliased local of that
-    // type, so the write is in bounds, and it is initialized exactly when the
-    // arm reports `true`.
-    unsafe {
-        get_val_at_raw(node, ix, T::FMT, out.as_mut_ptr().cast::<c_void>())
-            .then(|| out.assume_init())
-    }
+    let mut out = T::INIT;
+    get_val_at_dst(node, ix, out.dst()).then_some(out)
 }
 
 // ufbx.c:7798-7802 `ufbxi_get_val1`
@@ -6062,16 +6241,11 @@ pub(crate) fn get_dom_node_imp(uc: &Context, node: Option<&NodeView>) -> *mut Do
         dom_node: core::ptr::null_mut(),
     };
     let hash = hash_uptr(mapping.node_ptr);
-    // SAFETY: looking up in `uc`'s own `dom_node_map` through its raw-ptr
-    // getter, with a key that is a live local of the map's item type; a
-    // non-null result points at an entry owned by that map.
-    unsafe {
-        let result: *mut DomMapping = uc.dom_node_map_view().find(hash, &mapping);
-        if !result.is_null() {
-            (*result).dom_node
-        } else {
-            core::ptr::null_mut()
-        }
+    let result = uc.dom_node_map().find(hash, &mapping);
+    if let Some(result) = result {
+        result.get().dom_node
+    } else {
+        core::ptr::null_mut()
     }
 }
 
@@ -6183,18 +6357,18 @@ fn retain_dom_node_rec(
             dom_node: core::ptr::null_mut(),
         };
         let hash = hash_uptr(mapping.node_ptr);
-        // SAFETY: `dom_node_map` stores `DomMapping` items compared by the
-        // `node_ptr` value only; `mapping` is a complete local key.
-        let mut result: *mut DomMapping = unsafe { uc.dom_node_map_view().find(hash, &mapping) };
-        if result.is_null() {
-            // SAFETY: as for the `find` above — same map, same key.
-            result = unsafe { uc.dom_node_map_view().insert(hash, &mapping) };
-            ufbxi_check!(uc, !result.is_null(), "result");
-        }
-        // SAFETY: `result` is a non-null entry owned by `uc`'s `dom_node_map`.
-        unsafe {
-            (*result).node_ptr = node_view.as_ptr() as usize;
-            (*result).dom_node = dst;
+        // C: `result->node_ptr = node; result->dom_node = dst;` on the entry
+        // found or inserted.
+        let value = DomMapping {
+            node_ptr: node_view.as_ptr() as usize,
+            dom_node: dst,
+        };
+        if let Some(result) = uc.dom_node_map().find(hash, &mapping) {
+            result.set(value);
+        } else {
+            let result = uc.dom_node_map().insert(hash, &mapping);
+            ufbxi_check!(uc, result.is_some(), "result");
+            result.unwrap().set(value);
         }
     }
 
@@ -6294,17 +6468,9 @@ fn retain_dom_node_rec(
             } else {
                 ufbx_assert!(mask == ValueType::Number as u32);
                 val.set_type_(DomValueType::Number);
-                // `node->vals[ix]` reads the `vals` arm of the `ufbxi_node`
-                // union (PORTING.md "Unions"); both `i` and `f` of the
-                // `ufbxi_value` overlay are read, as in C.
-                // SAFETY: `mask == Number` means the value-type mask bit for `ix`
-                // is set, which the parsers do only for `ix < num_values`, so
-                // `vals.add(ix)` is inside `node`'s value array and `vals`/`num`
-                // are the stored union arms.
-                unsafe {
-                    val.set_value_int((*node_view.vals().add(ix)).num.i);
-                    val.set_value_float((*node_view.vals().add(ix)).num.f);
-                }
+                // Both `i` and `f` of the `ufbxi_value` number are read, as in C.
+                val.set_value_int(node_view.val_num(ix).i);
+                val.set_value_float(node_view.val_num(ix).f);
             }
 
             ix += 1;
@@ -7447,13 +7613,8 @@ pub(crate) fn get_prop_type(uc: &Context, name: *const u8) -> PropType {
     // C takes the address of the parameter itself (`&name`) as the map key.
     let name: *const u8 = name;
     let hash = crate::native::hash::hash_ptr!(name);
-    // SAFETY: `prop_type_map` stores `PropTypeName` items keyed by interned
-    // name pointer, compared as a pointer value only.
-    let entry: *mut PropTypeName = unsafe { uc.prop_type_map_view().find(hash, &name) };
-    if !entry.is_null() {
-        // SAFETY: `entry` is a non-null entry owned by `uc`'s `prop_type_map`;
-        // read its `type_` field.
-        return unsafe { (*entry).type_ };
+    if let Some(entry) = uc.prop_type_map().find(hash, &name) {
+        return entry.get().type_;
     }
     PropType::Unknown
 }
@@ -7881,18 +8042,9 @@ pub(crate) fn init_node_prop_names(uc: &Context) -> Result<(), Fail> {
         };
         ufbxi_check!(uc, !pooled.is_null(), "pooled");
         let hash: u32 = crate::native::hash::hash_ptr!(pooled);
-        // SAFETY: `node_prop_set` stores interned `*const u8` items compared
-        // by pointer identity; `pooled` is such a pointer.
-        let entry: *mut *const u8 = unsafe {
-            uc.node_prop_set_view()
-                .insert::<*const u8, _>(hash, &pooled)
-        };
-        ufbxi_check!(uc, !entry.is_null(), "entry");
-        // SAFETY: a non-null insert result is a fresh writable entry owned by
-        // the map.
-        unsafe {
-            *entry = pooled;
-        }
+        let entry = uc.node_prop_set().insert(hash, &pooled);
+        ufbxi_check!(uc, entry.is_some(), "entry");
+        entry.unwrap().set(pooled);
         i += 1;
     }
 
@@ -7910,11 +8062,7 @@ pub(crate) fn is_node_property_name(uc: &Context, name: *const u8) -> bool {
     // C takes the address of the parameter itself (`&name`) as the map key.
     let name: *const u8 = name;
     let hash = crate::native::hash::hash_ptr!(name);
-    // SAFETY: `node_prop_set` stores interned `*const u8` items compared by
-    // pointer identity; `name` is compared as a pointer value only.
-    let entry: *mut *const u8 =
-        unsafe { uc.node_prop_set_view().find::<*const u8, _>(hash, &name) };
-    !entry.is_null()
+    uc.node_prop_set().find(hash, &name).is_some()
 }
 
 // ufbx.c:11750-11764 `ufbxi_load_maps`
@@ -7922,11 +8070,7 @@ pub(crate) fn is_node_property_name(uc: &Context, name: *const u8) -> bool {
 pub(crate) fn load_maps(uc: &Context) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: `prop_type_map` stores `PropTypeName` items.
-        unsafe {
-            uc.prop_type_map_view()
-                .grow::<PropTypeName>(PROP_TYPE_NAMES.0.len())
-        },
+        uc.prop_type_map().grow(PROP_TYPE_NAMES.0.len()),
         "ufbxi_map_grow_size((&uc->prop_type_map), sizeof(ufbxi_prop_type_name), ((sizeof(ufbxi_prop_type_names) / sizeof(*(ufbxi_prop_type_names)))))"
     );
     // C: `ufbxi_for(const ufbxi_prop_type_name, name, ufbxi_prop_type_names, ...)`
@@ -7948,19 +8092,12 @@ pub(crate) fn load_maps(uc: &Context) -> Result<(), Fail> {
         };
         ufbxi_check!(uc, !pooled.is_null(), "pooled");
         let hash: u32 = crate::native::hash::hash_ptr!(pooled);
-        // SAFETY: `prop_type_map` stores `PropTypeName` items keyed by interned
-        // name pointer; `pooled` is such a pointer.
-        let entry: *mut PropTypeName = unsafe {
-            uc.prop_type_map_view()
-                .insert::<PropTypeName, _>(hash, &pooled)
-        };
-        ufbxi_check!(uc, !entry.is_null(), "entry");
-        // SAFETY: a non-null insert result is a fresh writable entry owned by
-        // the map.
-        unsafe {
-            (*entry).type_ = name.type_;
-            (*entry).name = pooled;
-        }
+        let entry = uc.prop_type_map().insert(hash, &pooled);
+        ufbxi_check!(uc, entry.is_some(), "entry");
+        entry.unwrap().set(PropTypeName {
+            name: pooled,
+            type_: name.type_,
+        });
     }
 
     Ok(())

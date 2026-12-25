@@ -1788,7 +1788,8 @@ fn ascii_parse_node_rec(
         // SAFETY: `arr` is the freshly pushed, non-null `ValueArray` slot in
         // `tmp_buf`, which only appends, so it stays alive, unmoved and
         // write-capable for the rest of this call.
-        unsafe { View::<ValueArray>::from_ptr(arr) }.set_type_(arr_type);
+        // `arr_type` elements are what is parsed into its payload below.
+        unsafe { View::<ValueArray>::from_ptr(arr).set_type_(arr_type) };
 
         // Parse array values using strtof() if the array destination is 32-bit float
         // since KeyAttrDataFloat packs integer data (!) into floating point values so we
@@ -2303,8 +2304,8 @@ fn ascii_parse_node_rec(
         // alive, unmoved and write-capable for the rest of this call.
         let arr: &View<ValueArray> = unsafe { View::<ValueArray>::from_ptr(node.array()) };
         if arr_type == b'-' {
-            arr.set_data(core::ptr::null_mut());
-            arr.set_size(0);
+            // SAFETY: an empty payload.
+            unsafe { arr.set_payload(core::ptr::null_mut(), 0) };
         } else {
             let mut arr_data: *mut c_void = core::ptr::null_mut();
 
@@ -2339,8 +2340,8 @@ fn ascii_parse_node_rec(
                     }
                 }
             } else if arr_error {
-                // SAFETY: `uc`'s temp stack holds `num_values` pushed elements,
-                // discarded here (null destination run).
+                // The element size is only known at run time.
+                // SAFETY: a null destination discards the elements.
                 unsafe {
                     pop_size(
                         uc.tmp_stack_view(),
@@ -2369,16 +2370,23 @@ fn ascii_parse_node_rec(
             }
             ufbxi_check!(uc, !arr_data.is_null(), "arr_data");
             if (arr_info.flags & ARRAY_FLAG_PAD_BEGIN) != 0 {
-                // SAFETY: `arr_data` has the 4-element pad prefix, so skipping
+                // SAFETY: `arr_data` holds the parsed and deferred elements of
+                // `arr_type`, the deferred ones written before the node is
+                // read. It starts with the 4-element pad prefix, so skipping
                 // `4 * arr_elem_size` bytes stays inside the run and yields the
                 // real data start; the size drops those 4 pad elements.
-                arr.set_data(unsafe {
-                    (arr_data as *mut u8).add(4usize.wrapping_mul(arr_elem_size)) as *mut c_void
-                });
-                arr.set_size(num_values.wrapping_add(deferred_size).wrapping_sub(4) as usize);
+                unsafe {
+                    arr.set_payload(
+                        (arr_data as *mut u8).add(4usize.wrapping_mul(arr_elem_size))
+                            as *mut c_void,
+                        num_values.wrapping_add(deferred_size).wrapping_sub(4) as usize,
+                    )
+                };
             } else {
-                arr.set_data(arr_data);
-                arr.set_size(num_values.wrapping_add(deferred_size) as usize);
+                // SAFETY: as above, without a pad prefix.
+                unsafe {
+                    arr.set_payload(arr_data, num_values.wrapping_add(deferred_size) as usize)
+                };
             }
 
             // Pop alignment helper

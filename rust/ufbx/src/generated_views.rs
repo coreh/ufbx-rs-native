@@ -344,6 +344,10 @@ impl<M: Mode> View<Prop, M> {
         view_read_shared!(self, value_vec4)
     }
     #[inline(always)]
+    pub(crate) fn value_vec4_view(&self) -> &View<Vec4, M> {
+        view_project!(self, value_vec4)
+    }
+    #[inline(always)]
     pub(crate) fn value_vec4_ptr(&self) -> *const Vec4 {
         view_raw_shared!(self, value_vec4)
     }
@@ -2803,6 +2807,10 @@ impl<M: Mode> View<MaterialMap, M> {
         view_read_shared!(self, value_vec4)
     }
     #[inline(always)]
+    pub(crate) fn value_vec4_view(&self) -> &View<Vec4, M> {
+        view_project!(self, value_vec4)
+    }
+    #[inline(always)]
     pub(crate) fn value_vec4_ptr(&self) -> *const Vec4 {
         view_raw_shared!(self, value_vec4)
     }
@@ -3111,6 +3119,10 @@ impl<M: Mode> View<PropOverride, M> {
         view_read_shared!(self, value)
     }
     #[inline(always)]
+    pub(crate) fn value_view(&self) -> &View<Vec4, M> {
+        view_project!(self, value)
+    }
+    #[inline(always)]
     pub(crate) fn value_ptr(&self) -> *const Vec4 {
         view_raw_shared!(self, value)
     }
@@ -3409,6 +3421,10 @@ impl<M: Mode> View<AnimValue, M> {
     #[inline(always)]
     pub(crate) fn default_value(&self) -> Vec3 {
         view_read_shared!(self, default_value)
+    }
+    #[inline(always)]
+    pub(crate) fn default_value_view(&self) -> &View<Vec3, M> {
+        view_project!(self, default_value)
     }
     #[inline(always)]
     pub(crate) fn default_value_ptr(&self) -> *const Vec3 {
@@ -4231,6 +4247,10 @@ impl<M: Mode> View<ShaderTextureInput, M> {
         view_read_shared!(self, value_vec4)
     }
     #[inline(always)]
+    pub(crate) fn value_vec4_view(&self) -> &View<Vec4, M> {
+        view_project!(self, value_vec4)
+    }
+    #[inline(always)]
     pub(crate) fn value_vec4_ptr(&self) -> *const Vec4 {
         view_raw_shared!(self, value_vec4)
     }
@@ -4679,6 +4699,10 @@ impl<M: Mode> View<Node, M> {
         view_read_shared!(self, inherit_scale)
     }
     #[inline(always)]
+    pub(crate) fn inherit_scale_view(&self) -> &View<Vec3, M> {
+        view_project!(self, inherit_scale)
+    }
+    #[inline(always)]
     pub(crate) fn inherit_scale_ptr(&self) -> *const Vec3 {
         view_raw_shared!(self, inherit_scale)
     }
@@ -4705,6 +4729,10 @@ impl<M: Mode> View<Node, M> {
     #[inline(always)]
     pub(crate) fn euler_rotation(&self) -> Vec3 {
         view_read_shared!(self, euler_rotation)
+    }
+    #[inline(always)]
+    pub(crate) fn euler_rotation_view(&self) -> &View<Vec3, M> {
+        view_project!(self, euler_rotation)
     }
     #[inline(always)]
     pub(crate) fn euler_rotation_ptr(&self) -> *const Vec3 {
@@ -4755,12 +4783,20 @@ impl<M: Mode> View<Node, M> {
         view_read_shared!(self, adjust_pre_translation)
     }
     #[inline(always)]
+    pub(crate) fn adjust_pre_translation_view(&self) -> &View<Vec3, M> {
+        view_project!(self, adjust_pre_translation)
+    }
+    #[inline(always)]
     pub(crate) fn adjust_pre_translation_ptr(&self) -> *const Vec3 {
         view_raw_shared!(self, adjust_pre_translation)
     }
     #[inline(always)]
     pub(crate) fn adjust_pre_rotation(&self) -> Quat {
         view_read_shared!(self, adjust_pre_rotation)
+    }
+    #[inline(always)]
+    pub(crate) fn adjust_pre_rotation_view(&self) -> &View<Quat, M> {
+        view_project!(self, adjust_pre_rotation)
     }
     #[inline(always)]
     pub(crate) fn adjust_pre_rotation_ptr(&self) -> *const Quat {
@@ -4777,6 +4813,10 @@ impl<M: Mode> View<Node, M> {
     #[inline(always)]
     pub(crate) fn adjust_post_rotation(&self) -> Quat {
         view_read_shared!(self, adjust_post_rotation)
+    }
+    #[inline(always)]
+    pub(crate) fn adjust_post_rotation_view(&self) -> &View<Quat, M> {
+        view_project!(self, adjust_post_rotation)
     }
     #[inline(always)]
     pub(crate) fn adjust_post_rotation_ptr(&self) -> *const Quat {
@@ -6875,6 +6915,10 @@ impl<M: Mode> View<Light, M> {
         view_read_shared!(self, color)
     }
     #[inline(always)]
+    pub(crate) fn color_view(&self) -> &View<Vec3, M> {
+        view_project!(self, color)
+    }
+    #[inline(always)]
     pub(crate) fn color_ptr(&self) -> *const Vec3 {
         view_raw_shared!(self, color)
     }
@@ -6889,6 +6933,10 @@ impl<M: Mode> View<Light, M> {
     #[inline(always)]
     pub(crate) fn local_direction(&self) -> Vec3 {
         view_read_shared!(self, local_direction)
+    }
+    #[inline(always)]
+    pub(crate) fn local_direction_view(&self) -> &View<Vec3, M> {
+        view_project!(self, local_direction)
     }
     #[inline(always)]
     pub(crate) fn local_direction_ptr(&self) -> *const Vec3 {
@@ -7075,6 +7123,10 @@ impl<M: Mode> View<Camera, M> {
         view_read_shared!(self, resolution)
     }
     #[inline(always)]
+    pub(crate) fn resolution_view(&self) -> &View<Vec2, M> {
+        view_project!(self, resolution)
+    }
+    #[inline(always)]
     pub(crate) fn resolution_ptr(&self) -> *const Vec2 {
         view_raw_shared!(self, resolution)
     }
@@ -7083,12 +7135,20 @@ impl<M: Mode> View<Camera, M> {
         view_read_shared!(self, field_of_view_deg)
     }
     #[inline(always)]
+    pub(crate) fn field_of_view_deg_view(&self) -> &View<Vec2, M> {
+        view_project!(self, field_of_view_deg)
+    }
+    #[inline(always)]
     pub(crate) fn field_of_view_deg_ptr(&self) -> *const Vec2 {
         view_raw_shared!(self, field_of_view_deg)
     }
     #[inline(always)]
     pub(crate) fn field_of_view_tan(&self) -> Vec2 {
         view_read_shared!(self, field_of_view_tan)
+    }
+    #[inline(always)]
+    pub(crate) fn field_of_view_tan_view(&self) -> &View<Vec2, M> {
+        view_project!(self, field_of_view_tan)
     }
     #[inline(always)]
     pub(crate) fn field_of_view_tan_ptr(&self) -> *const Vec2 {
@@ -7107,12 +7167,20 @@ impl<M: Mode> View<Camera, M> {
         view_read_shared!(self, orthographic_size)
     }
     #[inline(always)]
+    pub(crate) fn orthographic_size_view(&self) -> &View<Vec2, M> {
+        view_project!(self, orthographic_size)
+    }
+    #[inline(always)]
     pub(crate) fn orthographic_size_ptr(&self) -> *const Vec2 {
         view_raw_shared!(self, orthographic_size)
     }
     #[inline(always)]
     pub(crate) fn projection_plane(&self) -> Vec2 {
         view_read_shared!(self, projection_plane)
+    }
+    #[inline(always)]
+    pub(crate) fn projection_plane_view(&self) -> &View<Vec2, M> {
+        view_project!(self, projection_plane)
     }
     #[inline(always)]
     pub(crate) fn projection_plane_ptr(&self) -> *const Vec2 {
@@ -7195,12 +7263,20 @@ impl<M: Mode> View<Camera, M> {
         view_read_shared!(self, film_size_inch)
     }
     #[inline(always)]
+    pub(crate) fn film_size_inch_view(&self) -> &View<Vec2, M> {
+        view_project!(self, film_size_inch)
+    }
+    #[inline(always)]
     pub(crate) fn film_size_inch_ptr(&self) -> *const Vec2 {
         view_raw_shared!(self, film_size_inch)
     }
     #[inline(always)]
     pub(crate) fn aperture_size_inch(&self) -> Vec2 {
         view_read_shared!(self, aperture_size_inch)
+    }
+    #[inline(always)]
+    pub(crate) fn aperture_size_inch_view(&self) -> &View<Vec2, M> {
+        view_project!(self, aperture_size_inch)
     }
     #[inline(always)]
     pub(crate) fn aperture_size_inch_ptr(&self) -> *const Vec2 {
@@ -7971,6 +8047,10 @@ impl<M: Mode> View<Constraint, M> {
         view_read_shared!(self, aim_vector)
     }
     #[inline(always)]
+    pub(crate) fn aim_vector_view(&self) -> &View<Vec3, M> {
+        view_project!(self, aim_vector)
+    }
+    #[inline(always)]
     pub(crate) fn aim_vector_ptr(&self) -> *const Vec3 {
         view_raw_shared!(self, aim_vector)
     }
@@ -7997,6 +8077,10 @@ impl<M: Mode> View<Constraint, M> {
     #[inline(always)]
     pub(crate) fn aim_up_vector(&self) -> Vec3 {
         view_read_shared!(self, aim_up_vector)
+    }
+    #[inline(always)]
+    pub(crate) fn aim_up_vector_view(&self) -> &View<Vec3, M> {
+        view_project!(self, aim_up_vector)
     }
     #[inline(always)]
     pub(crate) fn aim_up_vector_ptr(&self) -> *const Vec3 {
@@ -8029,6 +8113,10 @@ impl<M: Mode> View<Constraint, M> {
     #[inline(always)]
     pub(crate) fn ik_pole_vector(&self) -> Vec3 {
         view_read_shared!(self, ik_pole_vector)
+    }
+    #[inline(always)]
+    pub(crate) fn ik_pole_vector_view(&self) -> &View<Vec3, M> {
+        view_project!(self, ik_pole_vector)
     }
     #[inline(always)]
     pub(crate) fn ik_pole_vector_ptr(&self) -> *const Vec3 {
@@ -8655,6 +8743,10 @@ impl<M: Mode> View<LineCurve, M> {
         view_read_shared!(self, color)
     }
     #[inline(always)]
+    pub(crate) fn color_view(&self) -> &View<Vec3, M> {
+        view_project!(self, color)
+    }
+    #[inline(always)]
     pub(crate) fn color_ptr(&self) -> *const Vec3 {
         view_raw_shared!(self, color)
     }
@@ -9252,6 +9344,10 @@ impl<M: Mode> View<DisplayLayer, M> {
     #[inline(always)]
     pub(crate) fn ui_color(&self) -> Vec3 {
         view_read_shared!(self, ui_color)
+    }
+    #[inline(always)]
+    pub(crate) fn ui_color_view(&self) -> &View<Vec3, M> {
+        view_project!(self, ui_color)
     }
     #[inline(always)]
     pub(crate) fn ui_color_ptr(&self) -> *const Vec3 {

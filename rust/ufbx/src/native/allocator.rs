@@ -150,6 +150,15 @@ impl AllocatorView {
     pub(crate) fn error(&self) -> *mut Error {
         view_read!(self, error)
     }
+    /// C: `ator->error`, for reporting a failure through it. Asserts the slot is
+    /// there: the retained free-only allocators store NULL and never report.
+    #[inline(always)]
+    pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
+        assert!(!self.error().is_null());
+        // SAFETY: `ufbxi_init_ator` only stores a live `ufbx_error` that outlives
+        // the allocator, and the only other store is the NULL excluded above.
+        unsafe { crate::native::error::ErrorView::from_ptr(self.error()) }
+    }
     #[inline(always)]
     pub(crate) fn current_size(&self) -> usize {
         view_read!(self, current_size)
@@ -242,25 +251,21 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
 
     let total = size.wrapping_mul(n);
     ufbxi_check_return_err!(
-        // SAFETY: `error` is the allocator's own error slot — a live
-        // `ufbx_error` wired at `init_ator` and outliving the allocator.
-        unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+        ator.error_view(),
         !does_overflow(total, size, n),
         core::ptr::null_mut(),
         "!ufbxi_does_overflow(total, size, n)"
     );
     // Make sure it's always safe to double allocations
     ufbxi_check_return_err!(
-        // SAFETY: the allocator's own error slot, as above.
-        unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+        ator.error_view(),
         total <= usize::MAX / 2,
         core::ptr::null_mut(),
         "total <= SIZE_MAX / 2"
     );
     if !(total < ator.max_size() - ator.current_size()) {
         ufbxi_report_err_msg!(
-            // SAFETY: the allocator's own error slot, as above.
-            unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+            ator.error_view(),
             "total <= ator->max_size - ator->current_size",
             "Memory limit exceeded"
         );
@@ -275,7 +280,7 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
         // allocator name, the `PrintArg::c_str` contract.
         unsafe {
             ufbxi_fmt_err_info!(
-                Some(crate::native::error::ErrorView::from_ptr(ator.error())),
+                Some(ator.error_view()),
                 "%s",
                 crate::native::printf::PrintArg::c_str(ator.name())
             )
@@ -284,8 +289,7 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
     }
     if !(ator.num_allocs() < ator.max_allocs()) {
         ufbxi_report_err_msg!(
-            // SAFETY: the allocator's own error slot, as above.
-            unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+            ator.error_view(),
             "ator->num_allocs < ator->max_allocs",
             "Allocation limit exceeded"
         );
@@ -300,7 +304,7 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
         // allocator name, the `PrintArg::c_str` contract.
         unsafe {
             ufbxi_fmt_err_info!(
-                Some(crate::native::error::ErrorView::from_ptr(ator.error())),
+                Some(ator.error_view()),
                 "%s",
                 crate::native::printf::PrintArg::c_str(ator.name())
             )
@@ -334,12 +338,7 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
     }
 
     if ptr.is_null() {
-        ufbxi_report_err_msg!(
-            // SAFETY: the allocator's own error slot, as above.
-            unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
-            "ptr",
-            "Out of memory"
-        );
+        ufbxi_report_err_msg!(ator.error_view(), "ptr", "Out of memory");
         // SAFETY: `ator.error()` is the allocator's own error slot, non-null on
         // any failing-allocation path, so this is a write-capable mint of it.
         // C requires that too: the `ufbxi_report_err_msg!` just above bottoms
@@ -351,7 +350,7 @@ pub(crate) fn alloc_size(ator: &AllocatorView, size: usize, n: usize) -> *mut c_
         // allocator name, the `PrintArg::c_str` contract.
         unsafe {
             ufbxi_fmt_err_info!(
-                Some(crate::native::error::ErrorView::from_ptr(ator.error())),
+                Some(ator.error_view()),
                 "%s",
                 crate::native::printf::PrintArg::c_str(ator.name())
             )
@@ -419,32 +418,27 @@ pub(crate) unsafe fn realloc_size(
     ufbx_assert!(old_total <= ator.current_size());
 
     ufbxi_check_return_err!(
-        // SAFETY: `error` is the allocator's own error slot — a live
-        // `ufbx_error` wired at `init_ator` and outliving the allocator.
-        unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+        ator.error_view(),
         !does_overflow(total, size, n),
         core::ptr::null_mut(),
         "!ufbxi_does_overflow(total, size, n)"
     );
     // Make sure it's always safe to double allocations
     ufbxi_check_return_err!(
-        // SAFETY: the allocator's own error slot, as above.
-        unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+        ator.error_view(),
         total <= usize::MAX / 2,
         core::ptr::null_mut(),
         "total <= SIZE_MAX / 2"
     );
     ufbxi_check_return_err_msg!(
-        // SAFETY: the allocator's own error slot, as above.
-        unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+        ator.error_view(),
         total <= ator.max_size() - ator.current_size(),
         core::ptr::null_mut(),
         "Memory limit exceeded",
         "total <= ator->max_size - ator->current_size"
     );
     ufbxi_check_return_err_msg!(
-        // SAFETY: the allocator's own error slot, as above.
-        unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+        ator.error_view(),
         ator.num_allocs() < ator.max_allocs(),
         core::ptr::null_mut(),
         "Allocation limit exceeded",
@@ -490,8 +484,7 @@ pub(crate) unsafe fn realloc_size(
     }
 
     ufbxi_check_return_err_msg!(
-        // SAFETY: the allocator's own error slot, as above.
-        unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+        ator.error_view(),
         !ptr.is_null(),
         core::ptr::null_mut(),
         "Out of memory",
@@ -595,9 +588,7 @@ pub(crate) unsafe fn grow_array_size(
     #[cfg(feature = "regression")]
     {
         ufbxi_check_return_err_msg!(
-            // SAFETY: the allocator's own error slot, read as a raw field place
-            // through the view's mint invariant (a live, unmoved `Allocator`).
-            unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+            ator.error_view(),
             ator.num_allocs() < ator.max_allocs(),
             false,
             "Allocation limit exceeded",

@@ -427,6 +427,22 @@ impl BufView {
         (!data.is_null()).then(|| unsafe { Run::from_raw_parts(data, n) })
     }
 
+    /// C: `ufbxi_pop(buf, T, n, NULL)`. The stack depth is asserted by
+    /// [`pop_size`].
+    #[inline(always)]
+    pub(crate) fn pop_discard<T>(&self, n: usize) {
+        // SAFETY: a null destination discards the items.
+        unsafe { pop::<T>(self, n, core::ptr::null_mut()) }
+    }
+
+    /// C: `ufbxi_pop(buf, T, n, dst)` with `n == dst.len()`. The stack depth is
+    /// asserted by [`pop_size`].
+    #[inline(always)]
+    pub(crate) fn pop_run<T>(&self, dst: Run<'_, T>) {
+        // SAFETY: the run is `dst.len()` contiguous writable slots.
+        unsafe { pop::<T>(self, dst.len(), dst.as_mut_ptr()) }
+    }
+
     /// C: `ufbxi_push(buf, T, 1)`; `None` if the allocation failed. The value is
     /// uninitialized until its fields are written.
     #[inline(always)]
@@ -806,9 +822,7 @@ pub(crate) fn push_size(view: &BufView, size: usize, n: usize) -> *mut c_void {
     {
         let ator = b.ator_view();
         ufbxi_check_return_err_msg!(
-            // SAFETY: the allocator's stored error slot is live for as long as
-            // the allocator (`init_ator`'s contract).
-            unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+            ator.error_view(),
             ator.num_allocs() < ator.max_allocs(),
             core::ptr::null_mut(),
             "Allocation limit exceeded",
@@ -921,9 +935,7 @@ pub(crate) fn push_size_fast(view: &BufView, size: usize, n: usize) -> *mut c_vo
     {
         let ator = b.ator_view();
         ufbxi_check_return_err_msg!(
-            // SAFETY: the allocator's stored error slot is live for as long as
-            // the allocator (`init_ator`'s contract).
-            unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+            ator.error_view(),
             ator.num_allocs() < ator.max_allocs(),
             core::ptr::null_mut(),
             "Allocation limit exceeded",

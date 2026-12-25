@@ -3191,32 +3191,28 @@ pub(crate) fn quat_to_euler(q: Quat, order: RotationOrder) -> Vec3 {
 // (ufbx.c:23038, `native::scene_process`) calls it.
 #[inline(never)]
 pub(crate) fn matrix_mul<MA: Mode, MB: Mode>(a: &View<Matrix, MA>, b: &View<Matrix, MB>) -> Matrix {
-    let a = a.as_ptr();
-    let b = b.as_ptr();
+    let a: Matrix = a.copied();
+    let b: Matrix = b.copied();
 
     // C: `ufbx_matrix dst;` — every field is written below before the return,
     // so the zero-fill is inert (upstream carries no `// ufbxi_uninit` marker).
     let mut dst: Matrix = crate::native::zeroed::zeroed();
 
-    // SAFETY: both views root live initialized matrices; every field read below
-    // is one of their own `mNN` fields.
-    unsafe {
-        dst.m03 = (*a).m00 * (*b).m03 + (*a).m01 * (*b).m13 + (*a).m02 * (*b).m23 + (*a).m03;
-        dst.m13 = (*a).m10 * (*b).m03 + (*a).m11 * (*b).m13 + (*a).m12 * (*b).m23 + (*a).m13;
-        dst.m23 = (*a).m20 * (*b).m03 + (*a).m21 * (*b).m13 + (*a).m22 * (*b).m23 + (*a).m23;
+    dst.m03 = a.m00 * b.m03 + a.m01 * b.m13 + a.m02 * b.m23 + a.m03;
+    dst.m13 = a.m10 * b.m03 + a.m11 * b.m13 + a.m12 * b.m23 + a.m13;
+    dst.m23 = a.m20 * b.m03 + a.m21 * b.m13 + a.m22 * b.m23 + a.m23;
 
-        dst.m00 = (*a).m00 * (*b).m00 + (*a).m01 * (*b).m10 + (*a).m02 * (*b).m20;
-        dst.m10 = (*a).m10 * (*b).m00 + (*a).m11 * (*b).m10 + (*a).m12 * (*b).m20;
-        dst.m20 = (*a).m20 * (*b).m00 + (*a).m21 * (*b).m10 + (*a).m22 * (*b).m20;
+    dst.m00 = a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20;
+    dst.m10 = a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20;
+    dst.m20 = a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20;
 
-        dst.m01 = (*a).m00 * (*b).m01 + (*a).m01 * (*b).m11 + (*a).m02 * (*b).m21;
-        dst.m11 = (*a).m10 * (*b).m01 + (*a).m11 * (*b).m11 + (*a).m12 * (*b).m21;
-        dst.m21 = (*a).m20 * (*b).m01 + (*a).m21 * (*b).m11 + (*a).m22 * (*b).m21;
+    dst.m01 = a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21;
+    dst.m11 = a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21;
+    dst.m21 = a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21;
 
-        dst.m02 = (*a).m00 * (*b).m02 + (*a).m01 * (*b).m12 + (*a).m02 * (*b).m22;
-        dst.m12 = (*a).m10 * (*b).m02 + (*a).m11 * (*b).m12 + (*a).m12 * (*b).m22;
-        dst.m22 = (*a).m20 * (*b).m02 + (*a).m21 * (*b).m12 + (*a).m22 * (*b).m22;
-    }
+    dst.m02 = a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22;
+    dst.m12 = a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22;
+    dst.m22 = a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22;
 
     dst
 }
@@ -3225,17 +3221,11 @@ pub(crate) fn matrix_mul<MA: Mode, MB: Mode>(a: &View<Matrix, MA>, b: &View<Matr
 // Kept here because `ufbx_matrix_for_normals` below
 // needs it.
 pub(crate) fn matrix_determinant<M: Mode>(m: &View<Matrix, M>) -> Real {
-    let m = m.as_ptr();
-    // SAFETY: the view roots a live initialized matrix; every field read is one
-    // of its own `mNN` fields.
-    unsafe {
-        -(*m).m02 * (*m).m11 * (*m).m20
-            + (*m).m01 * (*m).m12 * (*m).m20
-            + (*m).m02 * (*m).m10 * (*m).m21
-            - (*m).m00 * (*m).m12 * (*m).m21
-            - (*m).m01 * (*m).m10 * (*m).m22
-            + (*m).m00 * (*m).m11 * (*m).m22
-    }
+    let m: Matrix = m.copied();
+    -m.m02 * m.m11 * m.m20 + m.m01 * m.m12 * m.m20 + m.m02 * m.m10 * m.m21
+        - m.m00 * m.m12 * m.m21
+        - m.m01 * m.m10 * m.m22
+        + m.m00 * m.m11 * m.m22
 }
 
 // ufbx.c:31865-31891 `ufbx_matrix_invert`
@@ -3243,7 +3233,7 @@ pub(crate) fn matrix_determinant<M: Mode>(m: &View<Matrix, M>) -> Real {
 // (ufbx.c:23354, `native::scene_process`) calls it.
 pub(crate) fn matrix_invert<M: Mode>(m: &View<Matrix, M>) -> Matrix {
     let det: Real = matrix_determinant(m);
-    let m = m.as_ptr();
+    let m: Matrix = m.copied();
 
     // C: `ufbx_matrix r;` — the early-out arm `memset`s it and the fall-through
     // arm writes every field, so the zero-fill is inert (upstream carries no
@@ -3259,39 +3249,30 @@ pub(crate) fn matrix_invert<M: Mode>(m: &View<Matrix, M>) -> Matrix {
 
     let rcp_det: Real = 1.0 / det;
 
-    // SAFETY: `m` points at a live `Matrix` per this fn's contract; every field
-    // read below is one of its own `mNN` fields.
-    unsafe {
-        r.m00 = (-(*m).m12 * (*m).m21 + (*m).m11 * (*m).m22) * rcp_det;
-        r.m10 = ((*m).m12 * (*m).m20 - (*m).m10 * (*m).m22) * rcp_det;
-        r.m20 = (-(*m).m11 * (*m).m20 + (*m).m10 * (*m).m21) * rcp_det;
-        r.m01 = ((*m).m02 * (*m).m21 - (*m).m01 * (*m).m22) * rcp_det;
-        r.m11 = (-(*m).m02 * (*m).m20 + (*m).m00 * (*m).m22) * rcp_det;
-        r.m21 = ((*m).m01 * (*m).m20 - (*m).m00 * (*m).m21) * rcp_det;
-        r.m02 = (-(*m).m02 * (*m).m11 + (*m).m01 * (*m).m12) * rcp_det;
-        r.m12 = ((*m).m02 * (*m).m10 - (*m).m00 * (*m).m12) * rcp_det;
-        r.m22 = (-(*m).m01 * (*m).m10 + (*m).m00 * (*m).m11) * rcp_det;
-        r.m03 = ((*m).m03 * (*m).m12 * (*m).m21
-            - (*m).m02 * (*m).m13 * (*m).m21
-            - (*m).m03 * (*m).m11 * (*m).m22
-            + (*m).m01 * (*m).m13 * (*m).m22
-            + (*m).m02 * (*m).m11 * (*m).m23
-            - (*m).m01 * (*m).m12 * (*m).m23)
-            * rcp_det;
-        r.m13 = ((*m).m02 * (*m).m13 * (*m).m20 - (*m).m03 * (*m).m12 * (*m).m20
-            + (*m).m03 * (*m).m10 * (*m).m22
-            - (*m).m00 * (*m).m13 * (*m).m22
-            - (*m).m02 * (*m).m10 * (*m).m23
-            + (*m).m00 * (*m).m12 * (*m).m23)
-            * rcp_det;
-        r.m23 = ((*m).m03 * (*m).m11 * (*m).m20
-            - (*m).m01 * (*m).m13 * (*m).m20
-            - (*m).m03 * (*m).m10 * (*m).m21
-            + (*m).m00 * (*m).m13 * (*m).m21
-            + (*m).m01 * (*m).m10 * (*m).m23
-            - (*m).m00 * (*m).m11 * (*m).m23)
-            * rcp_det;
-    }
+    r.m00 = (-m.m12 * m.m21 + m.m11 * m.m22) * rcp_det;
+    r.m10 = (m.m12 * m.m20 - m.m10 * m.m22) * rcp_det;
+    r.m20 = (-m.m11 * m.m20 + m.m10 * m.m21) * rcp_det;
+    r.m01 = (m.m02 * m.m21 - m.m01 * m.m22) * rcp_det;
+    r.m11 = (-m.m02 * m.m20 + m.m00 * m.m22) * rcp_det;
+    r.m21 = (m.m01 * m.m20 - m.m00 * m.m21) * rcp_det;
+    r.m02 = (-m.m02 * m.m11 + m.m01 * m.m12) * rcp_det;
+    r.m12 = (m.m02 * m.m10 - m.m00 * m.m12) * rcp_det;
+    r.m22 = (-m.m01 * m.m10 + m.m00 * m.m11) * rcp_det;
+    r.m03 = (m.m03 * m.m12 * m.m21 - m.m02 * m.m13 * m.m21 - m.m03 * m.m11 * m.m22
+        + m.m01 * m.m13 * m.m22
+        + m.m02 * m.m11 * m.m23
+        - m.m01 * m.m12 * m.m23)
+        * rcp_det;
+    r.m13 = (m.m02 * m.m13 * m.m20 - m.m03 * m.m12 * m.m20 + m.m03 * m.m10 * m.m22
+        - m.m00 * m.m13 * m.m22
+        - m.m02 * m.m10 * m.m23
+        + m.m00 * m.m12 * m.m23)
+        * rcp_det;
+    r.m23 = (m.m03 * m.m11 * m.m20 - m.m01 * m.m13 * m.m20 - m.m03 * m.m10 * m.m21
+        + m.m00 * m.m13 * m.m21
+        + m.m01 * m.m10 * m.m23
+        - m.m00 * m.m11 * m.m23)
+        * rcp_det;
 
     r
 }
@@ -3302,24 +3283,20 @@ pub(crate) fn matrix_invert<M: Mode>(m: &View<Matrix, M>) -> Matrix {
 #[inline(never)]
 pub(crate) fn matrix_for_normals<M: Mode>(m: &View<Matrix, M>) -> Matrix {
     let det: Real = matrix_determinant(m);
-    let m = m.as_ptr();
+    let m: Matrix = m.copied();
     let det_sign: Real = if det >= 0.0 { 1.0 } else { -1.0 };
 
     // C: `ufbx_matrix r;` — every field is written below before the return.
     let mut r: Matrix = crate::native::zeroed::zeroed();
-    // SAFETY: `m` points at a live `Matrix` per this fn's contract; every field
-    // read below is one of its own `mNN` fields.
-    unsafe {
-        r.m00 = (-(*m).m12 * (*m).m21 + (*m).m11 * (*m).m22) * det_sign;
-        r.m01 = ((*m).m12 * (*m).m20 - (*m).m10 * (*m).m22) * det_sign;
-        r.m02 = (-(*m).m11 * (*m).m20 + (*m).m10 * (*m).m21) * det_sign;
-        r.m10 = ((*m).m02 * (*m).m21 - (*m).m01 * (*m).m22) * det_sign;
-        r.m11 = (-(*m).m02 * (*m).m20 + (*m).m00 * (*m).m22) * det_sign;
-        r.m12 = ((*m).m01 * (*m).m20 - (*m).m00 * (*m).m21) * det_sign;
-        r.m20 = (-(*m).m02 * (*m).m11 + (*m).m01 * (*m).m12) * det_sign;
-        r.m21 = ((*m).m02 * (*m).m10 - (*m).m00 * (*m).m12) * det_sign;
-        r.m22 = (-(*m).m01 * (*m).m10 + (*m).m00 * (*m).m11) * det_sign;
-    }
+    r.m00 = (-m.m12 * m.m21 + m.m11 * m.m22) * det_sign;
+    r.m01 = (m.m12 * m.m20 - m.m10 * m.m22) * det_sign;
+    r.m02 = (-m.m11 * m.m20 + m.m10 * m.m21) * det_sign;
+    r.m10 = (m.m02 * m.m21 - m.m01 * m.m22) * det_sign;
+    r.m11 = (-m.m02 * m.m20 + m.m00 * m.m22) * det_sign;
+    r.m12 = (m.m01 * m.m20 - m.m00 * m.m21) * det_sign;
+    r.m20 = (-m.m02 * m.m11 + m.m01 * m.m12) * det_sign;
+    r.m21 = (m.m02 * m.m10 - m.m00 * m.m12) * det_sign;
+    r.m22 = (-m.m01 * m.m10 + m.m00 * m.m11) * det_sign;
     // C: `r.m03 = r.m13 = r.m23 = 0.0f;`
     r.m23 = 0.0;
     r.m13 = r.m23;
@@ -3333,17 +3310,13 @@ pub(crate) fn matrix_for_normals<M: Mode>(m: &View<Matrix, M>) -> Matrix {
 // (ufbx.c:21131, `native::scene_process`) calls it.
 #[inline(never)]
 pub(crate) fn transform_position<M: Mode>(m: &View<Matrix, M>, v: Vec3) -> Vec3 {
-    let m = m.as_ptr();
+    let m: Matrix = m.copied();
     // C: `ufbx_vec3 r;` — every field is written below before the return,
     // so the zero-fill is inert (upstream carries no `// ufbxi_uninit` marker).
     let mut r: Vec3 = crate::native::zeroed::zeroed();
-    // SAFETY: the view roots a live initialized matrix; every field read is one
-    // of its own `mNN` fields.
-    unsafe {
-        r.x = (*m).m00 * v.x + (*m).m01 * v.y + (*m).m02 * v.z + (*m).m03;
-        r.y = (*m).m10 * v.x + (*m).m11 * v.y + (*m).m12 * v.z + (*m).m13;
-        r.z = (*m).m20 * v.x + (*m).m21 * v.y + (*m).m22 * v.z + (*m).m23;
-    }
+    r.x = m.m00 * v.x + m.m01 * v.y + m.m02 * v.z + m.m03;
+    r.y = m.m10 * v.x + m.m11 * v.y + m.m12 * v.z + m.m13;
+    r.z = m.m20 * v.x + m.m21 * v.y + m.m22 * v.z + m.m23;
     r
 }
 
@@ -3352,35 +3325,27 @@ pub(crate) fn transform_position<M: Mode>(m: &View<Matrix, M>, v: Vec3) -> Vec3 
 // (ufbx.c:23788, `native::scene_process`) calls it.
 #[inline(never)]
 pub(crate) fn transform_direction<M: Mode>(m: &View<Matrix, M>, v: Vec3) -> Vec3 {
-    let m = m.as_ptr();
+    let m: Matrix = m.copied();
     // C: `ufbx_vec3 r;` — every field is written below before the return,
     // so the zero-fill is inert (upstream carries no `// ufbxi_uninit` marker).
     let mut r: Vec3 = crate::native::zeroed::zeroed();
-    // SAFETY: the view roots a live initialized matrix; every field read is one
-    // of its own `mNN` fields.
-    unsafe {
-        r.x = (*m).m00 * v.x + (*m).m01 * v.y + (*m).m02 * v.z;
-        r.y = (*m).m10 * v.x + (*m).m11 * v.y + (*m).m12 * v.z;
-        r.z = (*m).m20 * v.x + (*m).m21 * v.y + (*m).m22 * v.z;
-    }
+    r.x = m.m00 * v.x + m.m01 * v.y + m.m02 * v.z;
+    r.y = m.m10 * v.x + m.m11 * v.y + m.m12 * v.z;
+    r.z = m.m20 * v.x + m.m21 * v.y + m.m22 * v.z;
     r
 }
 
 // ufbx.c:31937-31961 `ufbx_transform_to_matrix`
 #[inline(never)]
 pub(crate) fn transform_to_matrix<M: Mode>(t: &View<Transform, M>) -> Matrix {
-    let t = t.as_ptr();
+    let t: Transform = t.copied();
 
-    // SAFETY: the view roots a live initialized transform; read only its own
-    // `rotation` and `scale` fields.
-    let (q, sx, sy, sz) = unsafe {
-        (
-            (*t).rotation,
-            2.0 * (*t).scale.x,
-            2.0 * (*t).scale.y,
-            2.0 * (*t).scale.z,
-        )
-    };
+    let (q, sx, sy, sz) = (
+        t.rotation,
+        2.0 * t.scale.x,
+        2.0 * t.scale.y,
+        2.0 * t.scale.z,
+    );
     let xx: Real = q.x * q.x;
     let xy: Real = q.x * q.y;
     let xz: Real = q.x * q.z;
@@ -3402,13 +3367,9 @@ pub(crate) fn transform_to_matrix<M: Mode>(t: &View<Transform, M>) -> Matrix {
     m.m02 = sz * (xz + yw);
     m.m12 = sz * (-xw + yz);
     m.m22 = sz * (-xx - yy + 0.5);
-    // SAFETY: the view roots a live initialized transform; read only its own
-    // `translation` field.
-    unsafe {
-        m.m03 = (*t).translation.x;
-        m.m13 = (*t).translation.y;
-        m.m23 = (*t).translation.z;
-    }
+    m.m03 = t.translation.x;
+    m.m13 = t.translation.y;
+    m.m23 = t.translation.z;
     m
 }
 
@@ -3418,25 +3379,14 @@ pub(crate) fn transform_to_matrix<M: Mode>(t: &View<Transform, M>) -> Matrix {
 #[inline(never)]
 pub(crate) fn matrix_to_transform<M: Mode>(m: &View<Matrix, M>) -> Transform {
     let det: Real = matrix_determinant(m);
-    let m = m.as_ptr();
-
-    // C indexes the `ufbx_matrix` value union's `ufbx_vec3 cols[4]` view; the
-    // generated struct keeps only the `m00`..`m23` scalars, so the index is
-    // pointer arithmetic from the struct base (same device as
-    // `native::scene_process::add_weighted_matrix`).
-    let m_cols: *const Vec3 = m as *const Vec3;
 
     // C: `ufbx_transform t;` — every member is written below before the return,
     // so the zero-fill is inert (upstream carries no `// ufbxi_uninit` marker).
     let mut t: Transform = crate::native::zeroed::zeroed();
-    // SAFETY: the live `Matrix` behind `m` holds four contiguous `Vec3` columns
-    // (its `m00`..`m23` scalars), so `m_cols.add(0..=3)` each address a column.
-    unsafe {
-        t.translation = *m_cols.add(3);
-        t.scale.x = length3(*m_cols.add(0));
-        t.scale.y = length3(*m_cols.add(1));
-        t.scale.z = length3(*m_cols.add(2));
-    }
+    t.translation = m.col(3).vec3();
+    t.scale.x = length3(m.col(0).vec3());
+    t.scale.y = length3(m.col(1).vec3());
+    t.scale.z = length3(m.col(2).vec3());
 
     // Flip a single non-zero axis if negative determinant
     let mut sign_x: Real = 1.0;
@@ -3455,28 +3405,24 @@ pub(crate) fn matrix_to_transform<M: Mode>(m: &View<Matrix, M>) -> Transform {
     // The three column reads stay one-per-`let`: a tuple destructure would make
     // `x`/`y`/`z` non-`LetStmt` bindings, which defeats clippy's type-alias
     // escape hatch for the `Real`-to-`f64` casts on their fields below.
-    // SAFETY: the live `Matrix` behind `m` holds four contiguous `Vec3` columns,
-    // so `m_cols.add(0)` addresses its first column.
     let x: Vec3 = mul3(
-        unsafe { *m_cols.add(0) },
+        m.col(0).vec3(),
         if t.scale.x > 0.0 {
             sign_x / t.scale.x
         } else {
             0.0
         },
     );
-    // SAFETY: as above, `m_cols.add(1)` addresses the second column.
     let y: Vec3 = mul3(
-        unsafe { *m_cols.add(1) },
+        m.col(1).vec3(),
         if t.scale.y > 0.0 {
             sign_y / t.scale.y
         } else {
             0.0
         },
     );
-    // SAFETY: as above, `m_cols.add(2)` addresses the third column.
     let z: Vec3 = mul3(
-        unsafe { *m_cols.add(2) },
+        m.col(2).vec3(),
         if t.scale.z > 0.0 {
             sign_z / t.scale.z
         } else {
@@ -3580,7 +3526,6 @@ pub(crate) fn catch_get_skin_vertex_matrix<M: Mode>(
     // The four zero-fills stay one-per-`let`: a tuple destructure would make
     // `q0` a non-`LetStmt` binding, which defeats clippy's type-alias escape
     // hatch for the `Real`-to-`f64` cast on its fields below.
-    // SAFETY (this group): an all-zero bit pattern is a valid `Matrix`/`Quat` (all `Real`).
     let mut mat: Matrix = crate::native::zeroed::zeroed();
     let mut q0: Quat = crate::native::zeroed::zeroed();
     let mut qe: Quat = crate::native::zeroed::zeroed();
@@ -3630,9 +3575,7 @@ pub(crate) fn catch_get_skin_vertex_matrix<M: Mode>(
             let vqe: Quat = mul_quat(vqt, vq0);
             add_weighted_quat(&mut q0, vq0, weight.weight);
             add_weighted_quat(&mut qe, vqe, weight.weight);
-            // SAFETY: `qs` is a live, initialized stack `ufbx_vec3`; C takes
-            // its address the same way.
-            unsafe { add_weighted_vec3(&raw mut qs, t.scale, weight.weight) };
+            add_weighted_vec3(View::<Vec3>::from_mut(&mut qs), t.scale, weight.weight);
         }
 
         if skin_vertex.dq_weight < 1.0 {
@@ -3821,10 +3764,11 @@ pub(crate) fn get_blend_vertex_offset_view<M: Mode>(
 
             let key_offset: Vec3 =
                 get_blend_shape_vertex_offset_view(Some(key.shape_view()), vertex);
-            // SAFETY: `offset` is a live initialized stack `Vec3`; the helper
-            // updates only that value, using the key weight read at the same
-            // point as C after the shape lookup.
-            unsafe { add_weighted_vec3(&raw mut offset, key_offset, key.effective_weight()) };
+            add_weighted_vec3(
+                View::<Vec3>::from_mut(&mut offset),
+                key_offset,
+                key.effective_weight(),
+            );
         }
     }
 
@@ -4704,7 +4648,7 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
         // invariant (indices sanitized at load).
         let (v0, v1, v2, v3): (Vec3, Vec3, Vec3, Vec3) = unsafe {
             let values = mesh.vertex_position().values_data();
-            let indices_data = mesh.vertex_position().indices_data();
+            let indices_data = mesh.vertex_position().indices_view().data();
             (
                 *values.add(*indices_data.add(i0 as usize) as usize),
                 *values.add(*indices_data.add(i1 as usize) as usize),
@@ -4780,17 +4724,10 @@ pub(crate) unsafe fn catch_triangulate_face<M: Mode>(
                 // triangulator's exact 12-word scratch capacity.
                 unsafe { crate::native::topology::triangulate_ngon(&nc, local_write) }
             };
-            // SAFETY: `triangulate_ngon` wrote `num_tris * 3` indices into
-            // `local_indices`; the checked destination subrun has the required
-            // output capacity, and the stack source is distinct.
             let output_count = num_tris.wrapping_mul(3) as usize;
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    local_indices.as_ptr(),
-                    indices_write.subrun(0, output_count).as_mut_ptr(),
-                    output_count,
-                );
-            }
+            indices_write
+                .subrun(0, output_count)
+                .copy_from_slice(&local_indices[..output_count]);
             num_tris
         } else {
             // SAFETY: `nc` carries the checked face and mesh attribute relation;
@@ -4956,11 +4893,6 @@ macro_rules! vertex_attrib_views {
                 indices.count()
             }
             #[inline(always)]
-            pub(crate) fn indices_data(&self) -> *const u32 {
-                let indices: &View<List<u32>, M> = view_project!(self, indices);
-                indices.data()
-            }
-            #[inline(always)]
             pub(crate) fn values_count(&self) -> usize {
                 let values: &View<List<$elem>, M> = view_project!(self, values);
                 values.count()
@@ -5022,7 +4954,7 @@ pub(crate) fn get_vertex_real<M: Mode>(
     // attribs are not constructible from safe code).
     unsafe {
         *v.values_data()
-            .offset(*v.indices_data().add(index) as i32 as isize)
+            .offset(*v.indices_view().data().add(index) as i32 as isize)
     }
 }
 
@@ -5036,7 +4968,7 @@ pub(crate) fn get_vertex_vec3<M: Mode>(v: &View<VertexVec3, M>, index: usize) ->
     // NO_INDEX read lands on the guaranteed zero element before `values.data`.
     unsafe {
         *v.values_data()
-            .offset(*v.indices_data().add(index) as i32 as isize)
+            .offset(*v.indices_view().data().add(index) as i32 as isize)
     }
 }
 
@@ -6250,9 +6182,7 @@ pub(crate) fn catch_get_vertex_real<M: Mode>(
     ) {
         return 0.0;
     }
-    // SAFETY: `index < indices.count` just checked; `indices.data` is the
-    // attrib's stored arena run.
-    let ix: u32 = unsafe { *v.indices_data().add(index) };
+    let ix: u32 = v.indices_view().copy_at(index);
     if ufbxi_panicf!(
         panic,
         (ix as usize) < v.values_count() || ix == NO_INDEX,
@@ -6285,9 +6215,7 @@ pub(crate) fn catch_get_vertex_vec2<M: Mode>(
     ) {
         return ZERO_VEC2;
     }
-    // SAFETY: `index < indices.count` just checked; `indices.data` is the
-    // attrib's stored arena run.
-    let ix: u32 = unsafe { *v.indices_data().add(index) };
+    let ix: u32 = v.indices_view().copy_at(index);
     if ufbxi_panicf!(
         panic,
         (ix as usize) < v.values_count() || ix == NO_INDEX,
@@ -6320,9 +6248,7 @@ pub(crate) fn catch_get_vertex_vec3<M: Mode>(
     ) {
         return ZERO_VEC3;
     }
-    // SAFETY: `index < indices.count` just checked; `indices.data` is the
-    // attrib's stored arena run.
-    let ix: u32 = unsafe { *v.indices_data().add(index) };
+    let ix: u32 = v.indices_view().copy_at(index);
     if ufbxi_panicf!(
         panic,
         (ix as usize) < v.values_count() || ix == NO_INDEX,
@@ -6355,9 +6281,7 @@ pub(crate) fn catch_get_vertex_vec4<M: Mode>(
     ) {
         return ZERO_VEC4;
     }
-    // SAFETY: `index < indices.count` just checked; `indices.data` is the
-    // attrib's stored arena run.
-    let ix: u32 = unsafe { *v.indices_data().add(index) };
+    let ix: u32 = v.indices_view().copy_at(index);
     if ufbxi_panicf!(
         panic,
         (ix as usize) < v.values_count() || ix == NO_INDEX,
@@ -6392,8 +6316,7 @@ pub(crate) fn catch_get_vertex_w_vec3<M: Mode>(
     if v.values_w_count() == 0 {
         return 0.0;
     }
-    // SAFETY: `index < indices.count` just checked; stored arena run.
-    let ix: u32 = unsafe { *v.indices_data().add(index) };
+    let ix: u32 = v.indices_view().copy_at(index);
     if ufbxi_panicf!(
         panic,
         (ix as usize) < v.values_count() || ix == NO_INDEX,

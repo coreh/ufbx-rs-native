@@ -334,6 +334,12 @@ impl MapView {
     pub(crate) fn mask(&self) -> u32 {
         view_read!(self, mask)
     }
+    /// The allocator the map was initialized with.
+    #[inline(always)]
+    pub(crate) fn ator_view(&self) -> &AllocatorView {
+        // SAFETY: `ufbxi_map_init` stores a live allocator that outlives the map.
+        unsafe { AllocatorView::from_ptr(self.ator()) }
+    }
     #[inline(always)]
     pub(crate) fn ator(&self) -> *mut Allocator {
         view_read!(self, ator)
@@ -475,6 +481,128 @@ impl MapView {
     pub(crate) unsafe fn insert<T, K>(&self, hash: u32, key: &K) -> *mut T {
         // SAFETY: forwarded from this fn's own contract.
         unsafe { map_insert::<T>(self, hash, key as *const K as *const c_void) }
+    }
+}
+
+/// A [`MapView`] with its item type and key type attached: C's
+/// `ufbxi_map_find(&uc->some_map, type, hash, &key)` names both at every call.
+/// The owner states the pairing once, next to the field.
+pub(crate) struct KeyedMap<'a, T, K> {
+    map: &'a MapView,
+    _marker: core::marker::PhantomData<fn(&K) -> T>,
+}
+
+impl<T, K> Copy for KeyedMap<'_, T, K> {}
+
+impl<T, K> Clone for KeyedMap<'_, T, K> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, T: Copy, K> KeyedMap<'a, T, K> {
+    /// # Safety
+    /// `map` must hold only `T` items and be initialized with a comparator that
+    /// accepts any `K` value, reading nothing beyond the `K` itself. An item
+    /// that has been written must be a valid `T`.
+    #[inline(always)]
+    pub(crate) unsafe fn new(map: &'a MapView) -> Self {
+        Self {
+            map,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// C: `ufbxi_map_grow(map, T, min_size)`
+    #[inline(always)]
+    pub(crate) fn grow(self, min_size: usize) -> bool {
+        // SAFETY: `T` is the map's item type (`new`).
+        unsafe { self.map.grow::<T>(min_size) }
+    }
+
+    /// C: `ufbxi_map_find(map, T, hash, key)`; `None` is C's `NULL`.
+    #[inline(always)]
+    pub(crate) fn find(self, hash: u32, key: &K) -> Option<MapSlot<'a, T, K>> {
+        // SAFETY: `T` is the map's item type and `key` is what its comparator
+        // expects (`new`).
+        let item: *mut T = unsafe { self.map.find::<T, K>(hash, key) };
+        self.slot_of(item)
+    }
+
+    /// C: `ufbxi_map_insert(map, T, hash, key)`; `None` if the allocation
+    /// failed. The item is uninitialized until [`NewMapSlot::set`].
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn insert(self, hash: u32, key: &K) -> Option<NewMapSlot<'a, T, K>> {
+        // SAFETY: as for `find`.
+        let item: *mut T = unsafe { self.map.insert::<T, K>(hash, key) };
+        self.slot_of(item).map(NewMapSlot)
+    }
+
+    #[inline(always)]
+    fn slot_of(self, item: *mut T) -> Option<MapSlot<'a, T, K>> {
+        const { assert!(size_of::<T>() > 0) };
+        if item.is_null() {
+            return None;
+        }
+        let index = (item as usize - self.map.items() as usize) / size_of::<T>();
+        Some(MapSlot { map: self, index })
+    }
+}
+
+/// An item of a [`KeyedMap`], as its index: growing the map moves the items, so
+/// the address C keeps in `entry` is recomputed on every access.
+pub(crate) struct MapSlot<'a, T, K> {
+    map: KeyedMap<'a, T, K>,
+    index: usize,
+}
+
+impl<T, K> Copy for MapSlot<'_, T, K> {}
+
+impl<T, K> Clone for MapSlot<'_, T, K> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Copy, K> MapSlot<'_, T, K> {
+    #[inline(always)]
+    fn as_ptr(self) -> *mut T {
+        let map = self.map.map;
+        assert!(self.index < map.size() as usize);
+        // SAFETY: the map's `items` hold `size` contiguous `T`s, and the
+        // assertion bounds the index.
+        unsafe { (map.items() as *mut T).add(self.index) }
+    }
+
+    /// C: reading `entry->field`, as `entry.get().field`.
+    #[inline(always)]
+    pub(crate) fn get(self) -> T {
+        // SAFETY: `as_ptr` is a live item. It is initialized: slots come from
+        // `find`, or from `NewMapSlot::set`.
+        unsafe { self.as_ptr().read() }
+    }
+
+    /// C: assigning the fields of `*entry`.
+    #[inline(always)]
+    pub(crate) fn set(self, value: T) {
+        // SAFETY: `as_ptr` is a live, writable item.
+        unsafe { self.as_ptr().write(value) }
+    }
+}
+
+/// A freshly inserted, still uninitialized [`MapSlot`].
+#[must_use]
+pub(crate) struct NewMapSlot<'a, T, K>(MapSlot<'a, T, K>);
+
+impl<'a, T: Copy, K> NewMapSlot<'a, T, K> {
+    /// C: assigning the fields of the new `*entry`.
+    #[inline(always)]
+    pub(crate) fn set(self, value: T) -> MapSlot<'a, T, K> {
+        self.0.set(value);
+        self.0
     }
 }
 
@@ -812,7 +940,7 @@ pub(crate) unsafe fn map_grow_size_imp(map: &MapView, item_size: usize, min_size
 
     // Check for overflow
     ufbxi_check_return_err!(
-        unsafe { crate::native::error::ErrorView::from_ptr((*map.ator()).error) },
+        map.ator_view().error_view(),
         usize::MAX / num_entries > size_of::<u64>(),
         false,
         "SIZE_MAX / num_entries > sizeof(uint64_t)"
@@ -821,7 +949,7 @@ pub(crate) unsafe fn map_grow_size_imp(map: &MapView, item_size: usize, min_size
 
     // Allocate a combined entry/item memory block
     ufbxi_check_return_err!(
-        unsafe { crate::native::error::ErrorView::from_ptr((*map.ator()).error) },
+        map.ator_view().error_view(),
         (usize::MAX - alloc_size) / new_size > item_size,
         false,
         "(SIZE_MAX - alloc_size) / new_size > item_size"
@@ -832,12 +960,7 @@ pub(crate) unsafe fn map_grow_size_imp(map: &MapView, item_size: usize, min_size
     // map's lifetime (live `map` per the view's mint invariant) — as
     // `View::from_ptr` requires.
     let data = alloc::<u8>(unsafe { AllocatorView::from_ptr(map.ator()) }, data_size);
-    ufbxi_check_return_err!(
-        unsafe { crate::native::error::ErrorView::from_ptr((*map.ator()).error) },
-        !data.is_null(),
-        false,
-        "data"
-    );
+    ufbxi_check_return_err!(map.ator_view().error_view(), !data.is_null(), false, "data");
 
     // Copy the previous user items over
     let old_entries = map.entries();
