@@ -29,11 +29,11 @@
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
 #[cfg(feature = "obj")]
 use crate::generated::{
-    ElementType, Face, FaceGroup, Material, Mesh, MeshPart, Node as UfbxNode, OpenFileType, Prop,
-    PropFlags, RawStream, ShaderType, Texture, Vec4, VertexAttrib, VoidList, WarningType,
+    Face, FaceGroup, Material, Mesh, MeshPart, Node as UfbxNode, OpenFileType, Prop, PropFlags,
+    RawStream, ShaderType, Texture, Vec4, VertexAttrib, VoidList, WarningType,
 };
 #[cfg(feature = "obj")]
-use crate::native::allocator::{free, grow_array};
+use crate::native::allocator::free;
 #[cfg(feature = "obj")]
 use crate::native::api::EMPTY_STRING;
 #[cfg(feature = "obj")]
@@ -197,9 +197,7 @@ impl ObjMeshView {
 #[inline(never)]
 pub(crate) fn obj_pop_props(uc: &Context, dst: &ListView<Prop>, count: usize) -> Result<(), Fail> {
     // C: `ufbx_prop_list props; // ufbxi_uninit`
-    // SAFETY: `List<Prop>` is plain C data whose all-zero bit pattern is the
-    // valid `{ 0 }` initializer.
-    let mut props: List<Prop> = unsafe { core::mem::zeroed() }; // ufbxi_uninit
+    let mut props: List<Prop> = crate::native::zeroed::zeroed(); // ufbxi_uninit
     props.count = count;
     props.data = uc
         .result_view()
@@ -281,15 +279,15 @@ pub(crate) fn obj_push_mesh(uc: &Context) -> Result<(), Fail> {
             &*(&raw mut (*mesh).fbx_node_id as *const ScalarView<u64>),
             None,
             name,
-            ElementType::Node,
-        );
+        )
+        .map_or(core::ptr::null_mut(), |elem| elem.get());
         (*mesh).fbx_mesh = push_synthetic_element::<Mesh>(
             uc,
             &*(&raw mut (*mesh).fbx_mesh_id as *const ScalarView<u64>),
             None,
             name,
-            ElementType::Mesh,
-        );
+        )
+        .map_or(core::ptr::null_mut(), |elem| elem.get());
     }
     ufbxi_check!(
         uc,
@@ -427,27 +425,14 @@ pub(crate) fn obj_init(uc: &Context) -> Result<(), Fail> {
     // Add a nameless root node with the root ID
     {
         // C: `ufbxi_element_info root_info = { uc->root_id };`
-        // SAFETY: `ElementInfo` is plain C data whose all-zero bit pattern is
-        // the valid `{ 0 }` initializer.
-        let mut root_info: ElementInfo = unsafe { core::mem::zeroed() };
+        let mut root_info: ElementInfo = crate::native::zeroed::zeroed();
         root_info.fbx_id = uc.root_id();
         root_info.name = EMPTY_STRING.0;
-        // SAFETY: the push targets uc's own element arenas; `root_info`'s
-        // `name` is the static NUL-terminated empty string and its
-        // `props`/`dom_node` are zeroed, so the pointers the element stores
-        // outlive the scene; `UfbxNode` is the element struct for
-        // `ElementType::Node`.
-        let root: *mut UfbxNode = unsafe {
-            push_element::<UfbxNode>(
-                uc,
-                View::<ElementInfo>::from_mut(&mut root_info),
-                ElementType::Node,
-            )
-        };
-        ufbxi_check!(uc, !root.is_null(), "root");
-        // SAFETY: `root` is the fresh non-null element push result, living in
-        // uc's own write-capable element arena.
-        setup_root_node(uc, unsafe { View::<UfbxNode>::from_ptr(root) });
+        let root: Option<&View<UfbxNode>> =
+            push_element::<UfbxNode>(uc, View::<ElementInfo>::from_mut(&mut root_info));
+        ufbxi_check!(uc, root.is_some(), "root");
+        let root: &View<UfbxNode> = root.unwrap();
+        setup_root_node(uc, root);
         ufbxi_check!(
             uc,
             // Copies `root`'s own `element_id` field onto uc's `tmp_node_ids`
@@ -455,7 +440,7 @@ pub(crate) fn obj_init(uc: &Context) -> Result<(), Fail> {
             // SAFETY: `root` is the fresh non-null element push result, so
             // borrowing its `element_id` field is valid.
             !uc.tmp_node_ids_view()
-                .push_copy_ref(unsafe { &(*root).element.element_id })
+                .push_copy_ref(&root.element().element_id())
                 .is_null(),
             "((uint32_t*)ufbxi_push_size_copy((&uc->tmp_node_ids), sizeof(uint32_t), (1), (&root->element.element_id)))"
         );
@@ -686,16 +671,7 @@ pub(crate) fn obj_tokenize(uc: &Context) -> Result<(), Fail> {
         uc.obj().set_num_tokens(uc.obj().num_tokens() + 1);
         ufbxi_check!(
             uc,
-            // SAFETY: grows the obj context's own paired `tokens` / `tokens_cap`
-            // growth state through uc's temp allocator.
-            unsafe {
-                grow_array::<String>(
-                    uc.ator_tmp_view(),
-                    uc.obj().tokens_mut_ptr(),
-                    uc.obj().tokens_cap_mut_ptr(),
-                    index + 1
-                )
-            },
+            uc.grow_obj_tokens(index + 1),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->obj.tokens)), (&uc->obj.tokens), (&uc->obj.tokens_cap), (index + 1))"
         );
 
@@ -1287,49 +1263,28 @@ pub(crate) fn obj_parse_material(uc: &Context) -> Result<(), Fail> {
 
     if entry.is_null() {
         // C: `ufbxi_element_info info = { 0 };`
-        // SAFETY: `ElementInfo` is plain C data whose all-zero bit pattern is
-        // the valid `{ 0 }` initializer.
-        let mut info: ElementInfo = unsafe { core::mem::zeroed() };
+        let mut info: ElementInfo = crate::native::zeroed::zeroed();
         info.fbx_id = fbx_id;
         info.name = name;
 
-        // SAFETY: the element push targets uc's own element arenas; `info`'s
-        // `name` is the pooled NUL-terminated material name and its
-        // `props`/`dom_node` are zeroed, so the pointers the element stores
-        // outlive the scene; `Material` is the element struct for
-        // `ElementType::Material`.
-        let material: *mut Material = unsafe {
-            push_element::<Material>(
-                uc,
-                View::<ElementInfo>::from_mut(&mut info),
-                ElementType::Material,
-            )
-        };
-        ufbxi_check!(uc, !material.is_null(), "material");
+        let material: Option<&View<Material>> =
+            push_element::<Material>(uc, View::<ElementInfo>::from_mut(&mut info));
+        ufbxi_check!(uc, material.is_some(), "material");
+        let material: &View<Material> = material.unwrap();
 
-        // SAFETY: `material` is the fresh non-null element push result.
-        let id: usize = unsafe {
-            (*material).shader_type = ShaderType::WavefrontMtl;
-            (*material).shading_model_name.data = EMPTY_CHAR.as_ptr();
-            (*material).shader_prop_prefix.data = EMPTY_CHAR.as_ptr();
-            (*material).element.element_id as usize
+        let id: usize = {
+            material.set_shader_type(ShaderType::WavefrontMtl);
+            material.set_shading_model_name(EMPTY_STRING.0);
+            material.set_shader_prop_prefix(EMPTY_STRING.0);
+            material.element().element_id() as usize
         };
         ufbxi_check!(
             uc,
-            // SAFETY: grows the obj context's own paired `tmp_materials` /
-            // `tmp_materials_cap` growth state through uc's temp allocator.
-            unsafe {
-                grow_array::<*mut Material>(
-                    uc.ator_tmp_view(),
-                    uc.obj().tmp_materials_mut_ptr(),
-                    uc.obj().tmp_materials_cap_mut_ptr(),
-                    id + 1
-                )
-            },
+            uc.grow_obj_tmp_materials(id + 1),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->obj.tmp_materials)), (&uc->obj.tmp_materials), (&uc->obj.tmp_materials_cap), (id + 1))"
         );
         // SAFETY: the grow above ensured slot `id` exists in `tmp_materials`.
-        unsafe { *uc.obj().tmp_materials().add(id) = material };
+        unsafe { *uc.obj().tmp_materials().add(id) = material.get() };
     }
 
     Ok(())
@@ -1571,9 +1526,7 @@ pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
     let mut non_disjoint: [bool; OBJ_NUM_ATTRIBS] = [false; OBJ_NUM_ATTRIBS];
     let mut next_min: [u64; OBJ_NUM_ATTRIBS] = [0; OBJ_NUM_ATTRIBS];
     // C: `ufbx_real_list vertices[UFBXI_OBJ_NUM_ATTRIBS_EXT] = { 0 };`
-    // SAFETY: `List<Real>` is plain C data whose all-zero bit pattern is the
-    // valid `{ 0 }` initializer.
-    let mut vertices: [List<Real>; OBJ_NUM_ATTRIBS_EXT] = unsafe { core::mem::zeroed() };
+    let mut vertices: [List<Real>; OBJ_NUM_ATTRIBS_EXT] = crate::native::zeroed::zeroed();
     let mut color_valid: *mut bool = core::ptr::null_mut();
 
     let mut max_indices: usize = 0;
@@ -2311,37 +2264,25 @@ pub(crate) fn obj_parse_mtl_map(uc: &Context, prefix_len: usize) -> Result<(), F
     let mut fbx_id: u64 = 0;
     // SAFETY: `fbx_id` is an unaliased local out-param and the name is a
     // NUL-terminated literal; the push targets uc's own element arenas.
-    let texture: *mut Texture = unsafe {
+    let texture: Option<&View<Texture>> = unsafe {
         push_synthetic_element::<Texture>(
             uc,
             ScalarView::from_mut(&mut fbx_id),
             None,
             b"\0".as_ptr(),
-            ElementType::Texture,
         )
     };
-    ufbxi_check!(uc, !texture.is_null(), "texture");
+    ufbxi_check!(uc, texture.is_some(), "texture");
+    let texture: &View<Texture> = texture.unwrap();
 
-    // SAFETY: `texture` is the fresh non-null element push result, so this run
-    // initializes its own fields and pops the props collected above into its
-    // own prop list.
-    unsafe {
-        (*texture).filename.data = EMPTY_CHAR.as_ptr();
-        (*texture).absolute_filename.data = EMPTY_CHAR.as_ptr();
-        (*texture).uv_set.data = EMPTY_CHAR.as_ptr();
+    texture.set_filename(EMPTY_STRING.0);
+    texture.set_absolute_filename(EMPTY_STRING.0);
+    texture.set_uv_set(EMPTY_STRING.0);
 
-        (*texture).relative_filename = tex_str;
-        (*texture).raw_relative_filename = tex_raw;
+    texture.set_relative_filename(tex_str);
+    texture.set_raw_relative_filename(tex_raw);
 
-        obj_pop_props(
-            uc,
-            View::<Texture>::from_ptr(texture)
-                .element()
-                .props()
-                .props_view(),
-            num_props,
-        )?;
-    }
+    obj_pop_props(uc, texture.element().props().props_view(), num_props)?;
 
     // C: `ufbx_string prop = uc->obj.tokens[0];` — `num_tokens >= 2` past the
     // guard above, so token 0 is in the token run, and
@@ -2458,13 +2399,11 @@ pub(crate) fn obj_load_mtl(uc: &Context) -> Result<(), Fail> {
     }
 
     // C: `ufbx_stream stream = { 0 };`
-    // SAFETY: `RawStream` and `Blob` are plain C data whose all-zero bit
-    // patterns are their valid `{ 0 }` initializers.
-    let mut stream: RawStream = unsafe { core::mem::zeroed() };
+    let mut stream: RawStream = crate::native::zeroed::zeroed();
     let mut has_stream: bool = false;
     let mut needs_stream: bool = false;
     // C: `ufbx_blob stream_path = { 0 };`
-    let mut stream_path: Blob = unsafe { core::mem::zeroed() };
+    let mut stream_path: Blob = crate::native::zeroed::zeroed();
 
     if uc.opts_view().open_file_cb_view().fn_().is_some() {
         if uc.opts_view().obj_mtl_path_view().length() > 0 {

@@ -24,7 +24,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 
 use crate::generated::{InflateInput, InflateRetain};
-use crate::native::allocator::{does_overflow, grow_array, ZERO_SIZE_BUFFER};
+use crate::native::allocator::{does_overflow, ZERO_SIZE_BUFFER};
 use crate::native::buf::{push_size, Buf, BufView};
 use crate::native::deflate::{inflate, inflate_init_retain};
 use crate::native::error::{
@@ -122,18 +122,7 @@ pub(crate) fn swap_endian(uc: &Context, src: &[u8], count: usize, elem_size: usi
     if uc.swap_arr_size() < total_size {
         ufbxi_check_return!(
             uc,
-            // SAFETY: the three `*_mut_ptr` addresses point to live `uc` fields
-            // (the tmp allocator, the `swap_arr` pointer slot and its size slot);
-            // `grow_array` reallocates that owned buffer to hold `total_size`
-            // elements of one byte each.
-            unsafe {
-                grow_array(
-                    uc.ator_tmp_view(),
-                    uc.swap_arr_mut_ptr(),
-                    uc.swap_arr_size_mut_ptr(),
-                    total_size
-                )
-            },
+            uc.grow_swap_arr(total_size),
             core::ptr::null_mut(),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->swap_arr)), (&uc->swap_arr), (&uc->swap_arr_size), (total_size))"
         );
@@ -1183,18 +1172,7 @@ fn binary_parse_node_rec(
             {
                 ufbxi_check!(
                     uc,
-                    // SAFETY: the three `*_mut_ptr` addresses point to live `uc`
-                    // fields (the tmp allocator, the `tmp_arr` pointer slot and
-                    // its size slot); `grow_array` reallocates that owned buffer
-                    // to hold `decoded_data_size` bytes.
-                    unsafe {
-                        grow_array(
-                            uc.ator_tmp_view(),
-                            uc.tmp_arr_mut_ptr(),
-                            uc.tmp_arr_size_mut_ptr(),
-                            decoded_data_size
-                        )
-                    },
+                    uc.grow_tmp_arr(decoded_data_size),
                     "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (decoded_data_size))"
                 );
                 decoded_data = uc.tmp_arr() as *mut c_void;

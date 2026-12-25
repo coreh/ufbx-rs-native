@@ -25,6 +25,7 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+use crate::native::view::view_project_mut;
 use core::ffi::c_void;
 use core::mem::size_of;
 
@@ -856,11 +857,11 @@ pub(crate) type AsciiView = crate::native::view::View<Ascii>;
 impl AsciiView {
     #[inline(always)]
     pub(crate) fn token_view(&self) -> &AsciiTokenView {
-        unsafe { &*(&raw mut (*self.get()).token as *mut AsciiTokenView) }
+        view_project_mut!(self, token)
     }
     #[inline(always)]
     pub(crate) fn prev_token_view(&self) -> &AsciiTokenView {
-        unsafe { &*(&raw mut (*self.get()).prev_token as *mut AsciiTokenView) }
+        view_project_mut!(self, prev_token)
     }
     #[inline(always)]
     pub(crate) fn src_buf(&self) -> *mut Buf {
@@ -1041,7 +1042,7 @@ pub(crate) struct ElementInfo {
     pub fbx_id: u64,
     pub name: String,
     pub props: Props,
-    pub dom_node: *mut DomNode,
+    pub dom_node: Option<Ref<DomNode>>,
 }
 
 // ufbx.c:6316-6319 `ufbxi_tmp_bone_pose`
@@ -1311,69 +1312,67 @@ impl ObjContext {
 
     #[inline(always)]
     pub(crate) fn group_view(&self) -> &crate::prelude::StringView {
-        unsafe { &*(&raw mut (*self.get()).group as *mut crate::prelude::StringView) }
+        view_project_mut!(self, group)
     }
 
     #[inline(always)]
     pub(crate) fn object_view(&self) -> &crate::prelude::StringView {
-        unsafe { &*(&raw mut (*self.get()).object as *mut crate::prelude::StringView) }
+        view_project_mut!(self, object)
     }
 
     #[inline(always)]
     pub(crate) fn line_view(&self) -> &crate::prelude::StringView {
-        unsafe { &*(&raw mut (*self.get()).line as *mut crate::prelude::StringView) }
+        view_project_mut!(self, line)
     }
 
     #[inline(always)]
     pub(crate) fn mtllib_relative_path_view(&self) -> &crate::prelude::BlobView {
-        unsafe { &*(&raw mut (*self.get()).mtllib_relative_path as *mut crate::prelude::BlobView) }
+        view_project_mut!(self, mtllib_relative_path)
     }
 
     #[inline(always)]
     pub(crate) fn group_map_view(&self) -> &crate::native::hash::MapView {
-        unsafe { &*(&raw mut (*self.get()).group_map as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, group_map)
     }
 
     #[inline(always)]
     pub(crate) fn tmp_color_valid_view(&self) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).tmp_color_valid as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_color_valid)
     }
 
     #[inline(always)]
     pub(crate) fn tmp_faces_view(&self) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).tmp_faces as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_faces)
     }
 
     #[inline(always)]
     pub(crate) fn tmp_props_view(&self) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).tmp_props as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_props)
     }
 
     #[inline(always)]
     pub(crate) fn tmp_meshes_view(&self) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).tmp_meshes as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_meshes)
     }
 
     #[inline(always)]
     pub(crate) fn tmp_face_smoothing_view(&self) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).tmp_face_smoothing as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_face_smoothing)
     }
 
     #[inline(always)]
     pub(crate) fn tmp_face_group_view(&self) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).tmp_face_group as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_face_group)
     }
 
     #[inline(always)]
     pub(crate) fn tmp_face_group_infos_view(&self) -> &crate::native::buf::BufView {
-        unsafe {
-            &*(&raw mut (*self.get()).tmp_face_group_infos as *mut crate::native::buf::BufView)
-        }
+        view_project_mut!(self, tmp_face_group_infos)
     }
 
     #[inline(always)]
     pub(crate) fn tmp_face_material_view(&self) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).tmp_face_material as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_face_material)
     }
 
     #[inline(always)]
@@ -1840,7 +1839,7 @@ impl LoadOptsView {
 
     #[inline(always)]
     pub(crate) fn open_file_cb_view(&self) -> &crate::prelude::RawOpenFileCbView {
-        unsafe { &*(&raw mut (*self.get()).open_file_cb as *mut crate::prelude::RawOpenFileCbView) }
+        view_project_mut!(self, open_file_cb)
     }
 
     #[inline(always)]
@@ -1909,7 +1908,7 @@ impl LoadOptsView {
 
     #[inline(always)]
     pub(crate) fn filename_view(&self) -> &crate::prelude::RawStringView {
-        unsafe { &*(&raw mut (*self.get()).filename as *mut crate::prelude::RawStringView) }
+        view_project_mut!(self, filename)
     }
 
     #[inline(always)]
@@ -1936,10 +1935,7 @@ impl LoadOptsView {
 
     #[inline(always)]
     pub(crate) fn geometry_transform_helper_name_view(&self) -> &crate::prelude::RawStringView {
-        unsafe {
-            &*(&raw mut (*self.get()).geometry_transform_helper_name
-                as *mut crate::prelude::RawStringView)
-        }
+        view_project_mut!(self, geometry_transform_helper_name)
     }
 
     #[inline(always)]
@@ -2055,12 +2051,12 @@ impl LoadOptsView {
 
     #[inline(always)]
     pub(crate) fn obj_mtl_data_view(&self) -> &crate::prelude::RawBlobView {
-        unsafe { &*(&raw mut (*self.get()).obj_mtl_data as *mut crate::prelude::RawBlobView) }
+        view_project_mut!(self, obj_mtl_data)
     }
 
     #[inline(always)]
     pub(crate) fn obj_mtl_path_view(&self) -> &crate::prelude::RawStringView {
-        unsafe { &*(&raw mut (*self.get()).obj_mtl_path as *mut crate::prelude::RawStringView) }
+        view_project_mut!(self, obj_mtl_path)
     }
 
     #[inline(always)]
@@ -2124,7 +2120,7 @@ impl LoadOptsView {
 
     #[inline(always)]
     pub(crate) fn raw_filename_view(&self) -> &crate::prelude::RawBlobView {
-        unsafe { &*(&raw mut (*self.get()).raw_filename as *mut crate::prelude::RawBlobView) }
+        view_project_mut!(self, raw_filename)
     }
 
     #[inline(always)]
@@ -2158,9 +2154,7 @@ impl LoadOptsView {
 
     #[inline(always)]
     pub(crate) fn scale_helper_name_view(&self) -> &crate::prelude::RawStringView {
-        unsafe {
-            &*(&raw mut (*self.get()).scale_helper_name as *mut crate::prelude::RawStringView)
-        }
+        view_project_mut!(self, scale_helper_name)
     }
 
     #[inline(always)]
@@ -2205,7 +2199,7 @@ impl LoadOptsView {
 
     #[inline(always)]
     pub(crate) fn thread_opts_view(&self) -> &crate::prelude::RawThreadOptsView {
-        unsafe { &*(&raw mut (*self.get()).thread_opts as *mut crate::prelude::RawThreadOptsView) }
+        view_project_mut!(self, thread_opts)
     }
 
     #[inline(always)]
@@ -2278,15 +2272,13 @@ impl SceneView {
     // `metadata` (Metadata) — typed VIEW handle (reinterpret-in-place).
     #[inline(always)]
     pub(crate) fn metadata_view(&self) -> &SceneMetadataView {
-        // SAFETY: reinterpret the Metadata field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).metadata as *mut SceneMetadataView) }
+        view_project_mut!(self, metadata)
     }
 
     // `settings` (SceneSettings) — typed VIEW handle (reinterpret-in-place).
     #[inline(always)]
     pub(crate) fn settings_view(&self) -> &SceneSettingsView {
-        // SAFETY: reinterpret the SceneSettings field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).settings as *mut SceneSettingsView) }
+        view_project_mut!(self, settings)
     }
     #[inline(always)]
     pub(crate) fn settings_mut_ptr(&self) -> *mut crate::generated::SceneSettings {
@@ -2297,44 +2289,28 @@ impl SceneView {
     pub(crate) fn anim_curves_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::AnimCurve> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).anim_curves
-                as *mut crate::prelude::RefListView<crate::generated::AnimCurve>)
-        }
+        view_project_mut!(self, anim_curves)
     }
 
     #[inline(always)]
     pub(crate) fn anim_layers_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::AnimLayer> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).anim_layers
-                as *mut crate::prelude::RefListView<crate::generated::AnimLayer>)
-        }
+        view_project_mut!(self, anim_layers)
     }
 
     #[inline(always)]
     pub(crate) fn anim_stacks_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::AnimStack> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).anim_stacks
-                as *mut crate::prelude::RefListView<crate::generated::AnimStack>)
-        }
+        view_project_mut!(self, anim_stacks)
     }
 
     #[inline(always)]
     pub(crate) fn anim_values_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::AnimValue> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).anim_values
-                as *mut crate::prelude::RefListView<crate::generated::AnimValue>)
-        }
+        view_project_mut!(self, anim_values)
     }
 
     /// Publish the scene's default animation (`scene->anim`).
@@ -2347,305 +2323,189 @@ impl SceneView {
     pub(crate) fn audio_clips_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::AudioClip> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).audio_clips
-                as *mut crate::prelude::RefListView<crate::generated::AudioClip>)
-        }
+        view_project_mut!(self, audio_clips)
     }
 
     #[inline(always)]
     pub(crate) fn audio_layers_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::AudioLayer> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).audio_layers
-                as *mut crate::prelude::RefListView<crate::generated::AudioLayer>)
-        }
+        view_project_mut!(self, audio_layers)
     }
 
     #[inline(always)]
     pub(crate) fn blend_channels_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::BlendChannel> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).blend_channels
-                as *mut crate::prelude::RefListView<crate::generated::BlendChannel>)
-        }
+        view_project_mut!(self, blend_channels)
     }
 
     #[inline(always)]
     pub(crate) fn blend_deformers_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::BlendDeformer> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).blend_deformers
-                as *mut crate::prelude::RefListView<crate::generated::BlendDeformer>)
-        }
+        view_project_mut!(self, blend_deformers)
     }
 
     #[inline(always)]
     pub(crate) fn blend_shapes_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::BlendShape> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).blend_shapes
-                as *mut crate::prelude::RefListView<crate::generated::BlendShape>)
-        }
+        view_project_mut!(self, blend_shapes)
     }
 
     #[inline(always)]
     pub(crate) fn cache_deformers_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::CacheDeformer> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).cache_deformers
-                as *mut crate::prelude::RefListView<crate::generated::CacheDeformer>)
-        }
+        view_project_mut!(self, cache_deformers)
     }
 
     #[inline(always)]
     pub(crate) fn cache_files_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::CacheFile> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).cache_files
-                as *mut crate::prelude::RefListView<crate::generated::CacheFile>)
-        }
+        view_project_mut!(self, cache_files)
     }
 
     #[inline(always)]
     pub(crate) fn connections_dst_view(
         &self,
     ) -> &crate::prelude::ListView<crate::generated::Connection> {
-        // SAFETY: reinterpret the List field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).connections_dst
-                as *mut crate::prelude::ListView<crate::generated::Connection>)
-        }
+        view_project_mut!(self, connections_dst)
     }
 
     #[inline(always)]
     pub(crate) fn connections_src_view(
         &self,
     ) -> &crate::prelude::ListView<crate::generated::Connection> {
-        // SAFETY: reinterpret the List field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).connections_src
-                as *mut crate::prelude::ListView<crate::generated::Connection>)
-        }
+        view_project_mut!(self, connections_src)
     }
 
     #[inline(always)]
     pub(crate) fn constraints_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::Constraint> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).constraints
-                as *mut crate::prelude::RefListView<crate::generated::Constraint>)
-        }
+        view_project_mut!(self, constraints)
     }
 
     #[inline(always)]
     pub(crate) fn display_layers_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::DisplayLayer> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).display_layers
-                as *mut crate::prelude::RefListView<crate::generated::DisplayLayer>)
-        }
+        view_project_mut!(self, display_layers)
     }
 
     #[inline(always)]
     pub(crate) fn elements_view(&self) -> &crate::prelude::RefListView<crate::generated::Element> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).elements
-                as *mut crate::prelude::RefListView<crate::generated::Element>)
-        }
+        view_project_mut!(self, elements)
     }
 
     #[inline(always)]
     pub(crate) fn line_curves_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::LineCurve> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).line_curves
-                as *mut crate::prelude::RefListView<crate::generated::LineCurve>)
-        }
+        view_project_mut!(self, line_curves)
     }
 
     #[inline(always)]
     pub(crate) fn lod_groups_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::LodGroup> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).lod_groups
-                as *mut crate::prelude::RefListView<crate::generated::LodGroup>)
-        }
+        view_project_mut!(self, lod_groups)
     }
 
     #[inline(always)]
     pub(crate) fn materials_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::Material> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).materials
-                as *mut crate::prelude::RefListView<crate::generated::Material>)
-        }
+        view_project_mut!(self, materials)
     }
 
     #[inline(always)]
     pub(crate) fn meshes_view(&self) -> &crate::prelude::RefListView<crate::generated::Mesh> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).meshes
-                as *mut crate::prelude::RefListView<crate::generated::Mesh>)
-        }
+        view_project_mut!(self, meshes)
     }
 
     #[inline(always)]
     pub(crate) fn nodes_view(&self) -> &crate::prelude::RefListView<crate::generated::Node> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).nodes
-                as *mut crate::prelude::RefListView<crate::generated::Node>)
-        }
+        view_project_mut!(self, nodes)
     }
 
     #[inline(always)]
     pub(crate) fn nurbs_curves_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::NurbsCurve> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).nurbs_curves
-                as *mut crate::prelude::RefListView<crate::generated::NurbsCurve>)
-        }
+        view_project_mut!(self, nurbs_curves)
     }
 
     #[inline(always)]
     pub(crate) fn nurbs_surfaces_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::NurbsSurface> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).nurbs_surfaces
-                as *mut crate::prelude::RefListView<crate::generated::NurbsSurface>)
-        }
+        view_project_mut!(self, nurbs_surfaces)
     }
 
     #[inline(always)]
     pub(crate) fn poses_view(&self) -> &crate::prelude::RefListView<crate::generated::Pose> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).poses
-                as *mut crate::prelude::RefListView<crate::generated::Pose>)
-        }
+        view_project_mut!(self, poses)
     }
 
     #[inline(always)]
     pub(crate) fn selection_nodes_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::SelectionNode> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).selection_nodes
-                as *mut crate::prelude::RefListView<crate::generated::SelectionNode>)
-        }
+        view_project_mut!(self, selection_nodes)
     }
 
     #[inline(always)]
     pub(crate) fn selection_sets_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::SelectionSet> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).selection_sets
-                as *mut crate::prelude::RefListView<crate::generated::SelectionSet>)
-        }
+        view_project_mut!(self, selection_sets)
     }
 
     #[inline(always)]
     pub(crate) fn shaders_view(&self) -> &crate::prelude::RefListView<crate::generated::Shader> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).shaders
-                as *mut crate::prelude::RefListView<crate::generated::Shader>)
-        }
+        view_project_mut!(self, shaders)
     }
 
     #[inline(always)]
     pub(crate) fn skin_clusters_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::SkinCluster> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).skin_clusters
-                as *mut crate::prelude::RefListView<crate::generated::SkinCluster>)
-        }
+        view_project_mut!(self, skin_clusters)
     }
 
     #[inline(always)]
     pub(crate) fn skin_deformers_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::SkinDeformer> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).skin_deformers
-                as *mut crate::prelude::RefListView<crate::generated::SkinDeformer>)
-        }
+        view_project_mut!(self, skin_deformers)
     }
 
     #[inline(always)]
     pub(crate) fn stereo_cameras_view(
         &self,
     ) -> &crate::prelude::RefListView<crate::generated::StereoCamera> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).stereo_cameras
-                as *mut crate::prelude::RefListView<crate::generated::StereoCamera>)
-        }
+        view_project_mut!(self, stereo_cameras)
     }
 
     #[inline(always)]
     pub(crate) fn texture_files_view(
         &self,
     ) -> &crate::prelude::ListView<crate::generated::TextureFile> {
-        // SAFETY: reinterpret the List field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).texture_files
-                as *mut crate::prelude::ListView<crate::generated::TextureFile>)
-        }
+        view_project_mut!(self, texture_files)
     }
 
     #[inline(always)]
     pub(crate) fn textures_view(&self) -> &crate::prelude::RefListView<crate::generated::Texture> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).textures
-                as *mut crate::prelude::RefListView<crate::generated::Texture>)
-        }
+        view_project_mut!(self, textures)
     }
 
     #[inline(always)]
     pub(crate) fn videos_view(&self) -> &crate::prelude::RefListView<crate::generated::Video> {
-        // SAFETY: reinterpret the RefList field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).videos
-                as *mut crate::prelude::RefListView<crate::generated::Video>)
-        }
+        view_project_mut!(self, videos)
     }
 
     #[inline(always)]
@@ -2662,10 +2522,6 @@ impl SceneView {
     #[inline(always)]
     pub(crate) fn set_root_node(&self, root_node: crate::prelude::Ref<crate::generated::Node>) {
         view_write!(self, root_node, root_node)
-    }
-    #[inline(always)]
-    pub(crate) fn root_node_mut_ptr(&self) -> *mut crate::prelude::Ref<crate::generated::Node> {
-        view_raw_mut!(self, root_node)
     }
     #[inline(always)]
     pub(crate) fn anim_ptr(&self) -> *const crate::prelude::Ref<crate::generated::Anim> {
@@ -2699,9 +2555,7 @@ impl SceneMetadataView {
     // so tables found here never outlive the metadata borrow.
     #[inline(always)]
     pub(crate) fn props_view(&self) -> &PropsView {
-        // SAFETY: reinterpret the `scene_props` field in place; never a `&mut`,
-        // interior-mutable, asserts no validity.
-        unsafe { PropsView::from_ptr(&raw mut (*self.get()).scene_props) }
+        view_project_mut!(self, scene_props)
     }
     // --- scalar value getters / setters ---
     #[inline(always)]
@@ -2880,11 +2734,11 @@ impl SceneMetadataView {
     }
     #[inline(always)]
     pub(crate) fn filename_view(&self) -> &crate::prelude::StringView {
-        unsafe { &*(&raw mut (*self.get()).filename as *mut crate::prelude::StringView) }
+        view_project_mut!(self, filename)
     }
     #[inline(always)]
     pub(crate) fn creator_view(&self) -> &crate::prelude::StringView {
-        unsafe { &*(&raw mut (*self.get()).creator as *mut crate::prelude::StringView) }
+        view_project_mut!(self, creator)
     }
     #[inline(always)]
     pub(crate) fn creator_mut_ptr(&self) -> *mut crate::prelude::String {
@@ -2892,7 +2746,7 @@ impl SceneMetadataView {
     }
     #[inline(always)]
     pub(crate) fn relative_root_view(&self) -> &crate::prelude::StringView {
-        unsafe { &*(&raw mut (*self.get()).relative_root as *mut crate::prelude::StringView) }
+        view_project_mut!(self, relative_root)
     }
     #[inline(always)]
     pub(crate) fn set_original_file_path(&self, original_file_path: crate::prelude::String) {
@@ -2900,7 +2754,7 @@ impl SceneMetadataView {
     }
     #[inline(always)]
     pub(crate) fn original_file_path_view(&self) -> &crate::prelude::StringView {
-        unsafe { &*(&raw mut (*self.get()).original_file_path as *mut crate::prelude::StringView) }
+        view_project_mut!(self, original_file_path)
     }
 
     // --- Blob leaves: whole setter + BlobView sub-view + _mut_ptr / _ptr ---
@@ -2910,11 +2764,11 @@ impl SceneMetadataView {
     }
     #[inline(always)]
     pub(crate) fn raw_filename_view(&self) -> &crate::prelude::BlobView {
-        unsafe { &*(&raw mut (*self.get()).raw_filename as *mut crate::prelude::BlobView) }
+        view_project_mut!(self, raw_filename)
     }
     #[inline(always)]
     pub(crate) fn raw_relative_root_view(&self) -> &crate::prelude::BlobView {
-        unsafe { &*(&raw mut (*self.get()).raw_relative_root as *mut crate::prelude::BlobView) }
+        view_project_mut!(self, raw_relative_root)
     }
     #[inline(always)]
     pub(crate) fn set_raw_original_file_path(&self, raw_original_file_path: crate::prelude::Blob) {
@@ -2922,18 +2776,13 @@ impl SceneMetadataView {
     }
     #[inline(always)]
     pub(crate) fn raw_original_file_path_view(&self) -> &crate::prelude::BlobView {
-        unsafe {
-            &*(&raw mut (*self.get()).raw_original_file_path as *mut crate::prelude::BlobView)
-        }
+        view_project_mut!(self, raw_original_file_path)
     }
 
     // --- warnings (List<Warning>): ListView sub-view + whole-addr _mut_ptr ---
     #[inline(always)]
     pub(crate) fn warnings_view(&self) -> &crate::prelude::ListView<crate::generated::Warning> {
-        unsafe {
-            &*(&raw mut (*self.get()).warnings
-                as *mut crate::prelude::ListView<crate::generated::Warning>)
-        }
+        view_project_mut!(self, warnings)
     }
     #[inline(always)]
     pub(crate) fn warnings_mut_ptr(&self) -> *mut crate::prelude::List<crate::generated::Warning> {
@@ -2965,9 +2814,7 @@ impl SceneSettingsView {
     // tables found here never outlive the settings borrow.
     #[inline(always)]
     pub(crate) fn props_view(&self) -> &PropsView {
-        // SAFETY: reinterpret the `props` field in place; never a `&mut`,
-        // interior-mutable, asserts no validity.
-        unsafe { PropsView::from_ptr(&raw mut (*self.get()).props) }
+        view_project_mut!(self, props)
     }
     #[inline(always)]
     pub(crate) fn axes(&self) -> crate::generated::CoordinateAxes {
@@ -3028,6 +2875,40 @@ impl SceneSettingsView {
 }
 
 impl Context {
+    /// C: `ufbxi_grow_array(&uc->ator_tmp, &uc->obj.tokens, &uc->obj.tokens_cap, n)`
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_obj_tokens(&self, n: usize) -> bool {
+        // SAFETY: the paired buffer/capacity slots of the embedded obj context,
+        // only ever grown here (and freed) through `ator_tmp`, starting from
+        // `(null, 0)`.
+        unsafe {
+            grow_array::<crate::prelude::String>(
+                self.ator_tmp_view(),
+                self.obj().tokens_mut_ptr(),
+                self.obj().tokens_cap_mut_ptr(),
+                n,
+            )
+        }
+    }
+
+    /// C: `ufbxi_grow_array(&uc->ator_tmp, &uc->obj.tmp_materials, &uc->obj.tmp_materials_cap, n)`
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_obj_tmp_materials(&self, n: usize) -> bool {
+        // SAFETY: the paired buffer/capacity slots of the embedded obj context,
+        // only ever grown here (and freed) through `ator_tmp`, starting from
+        // `(null, 0)`.
+        unsafe {
+            grow_array::<*mut crate::generated::Material>(
+                self.ator_tmp_view(),
+                self.obj().tmp_materials_mut_ptr(),
+                self.obj().tmp_materials_cap_mut_ptr(),
+                n,
+            )
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn get(&self) -> *mut InnerContext {
         self.0.get().cast()
@@ -3040,10 +2921,7 @@ impl Context {
 
     #[inline(always)]
     pub(crate) fn axis_matrix_view(&self) -> &View<Matrix> {
-        // SAFETY: `axis_matrix` is context-owned storage inside `UnsafeCell`;
-        // the field projection remains tied to the context borrow and preserves
-        // write-capable provenance.
-        unsafe { View::<Matrix>::from_ptr(&raw mut (*self.get()).axis_matrix) }
+        view_project_mut!(self, axis_matrix)
     }
 
     #[inline(always)]
@@ -3051,7 +2929,7 @@ impl Context {
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_result(&self) -> crate::native::buf::Buf {
-        unsafe { core::ptr::read(&raw const (*self.get()).result) }
+        view_read!(self, result)
     }
 
     #[inline(always)]
@@ -3075,23 +2953,19 @@ impl Context {
     // `opts` — typed VIEW handle (reinterpret-in-place); accessors on LoadOptsView.
     #[inline(always)]
     pub(crate) fn opts_view(&self) -> &LoadOptsView {
-        // SAFETY: repr(transparent) over the `opts` field inside the outer UnsafeCell;
-        // shared interior-mutable view, asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).opts as *mut LoadOptsView) }
+        view_project_mut!(self, opts)
     }
 
     // `scene` (Scene) — typed VIEW handle (reinterpret-in-place); accessors on SceneView.
     #[inline(always)]
     pub(crate) fn scene_view(&self) -> &SceneView {
-        // SAFETY: repr(transparent) over the `scene` field inside the outer UnsafeCell;
-        // shared interior-mutable view, asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).scene as *mut SceneView) }
+        view_project_mut!(self, scene)
     }
 
     // `ascii` (Ascii) — typed VIEW handle (reinterpret-in-place); accessors on AsciiView.
     #[inline(always)]
     pub(crate) fn ascii_view(&self) -> &AsciiView {
-        unsafe { &*(&raw mut (*self.get()).ascii as *mut AsciiView) }
+        view_project_mut!(self, ascii)
     }
     // `tmp_typed_element_offsets`/`tmp_thread_parse` ([Buf; N]) — per-element accessors:
     // `_at(i)` → `&BufView` (subfields), `_mut_ptr(i)` → whole-element `*mut Buf` (buf-op out-param).
@@ -3128,144 +3002,125 @@ impl Context {
     // `node_prop_set`/`texture_file_map` (Map) — typed VIEW handles (reinterpret-in-place).
     #[inline(always)]
     pub(crate) fn node_prop_set_view(&self) -> &crate::native::hash::MapView {
-        unsafe { &*(&raw mut (*self.get()).node_prop_set as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, node_prop_set)
     }
     #[inline(always)]
     pub(crate) fn texture_file_map_view(&self) -> &crate::native::hash::MapView {
-        unsafe { &*(&raw mut (*self.get()).texture_file_map as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, texture_file_map)
     }
     #[inline(always)]
     pub(crate) fn prop_type_map_view(&self) -> &crate::native::hash::MapView {
-        unsafe { &*(&raw mut (*self.get()).prop_type_map as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, prop_type_map)
     }
     #[inline(always)]
     pub(crate) fn anim_stack_map_view(&self) -> &crate::native::hash::MapView {
-        unsafe { &*(&raw mut (*self.get()).anim_stack_map as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, anim_stack_map)
     }
     #[inline(always)]
     pub(crate) fn ptr_fbx_id_map_view(&self) -> &crate::native::hash::MapView {
-        unsafe { &*(&raw mut (*self.get()).ptr_fbx_id_map as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, ptr_fbx_id_map)
     }
     #[inline(always)]
     pub(crate) fn dom_node_map_view(&self) -> &crate::native::hash::MapView {
-        unsafe { &*(&raw mut (*self.get()).dom_node_map as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, dom_node_map)
     }
     #[inline(always)]
     pub(crate) fn fbx_id_map_view(&self) -> &crate::native::hash::MapView {
-        unsafe { &*(&raw mut (*self.get()).fbx_id_map as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, fbx_id_map)
     }
     #[inline(always)]
     pub(crate) fn fbx_attr_map_view(&self) -> &crate::native::hash::MapView {
-        unsafe { &*(&raw mut (*self.get()).fbx_attr_map as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, fbx_attr_map)
     }
 
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn result_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).result as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, result)
     }
 
     // `tmp` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp)
     }
 
     // `tmp_ascii_spans` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_ascii_spans_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_ascii_spans as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_ascii_spans)
     }
 
     // `tmp_connections` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_connections_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_connections as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_connections)
     }
 
     // `tmp_dom_nodes` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_dom_nodes_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_dom_nodes as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_dom_nodes)
     }
 
     // `tmp_element_fbx_ids` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_element_fbx_ids_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).tmp_element_fbx_ids as *mut crate::native::buf::BufView)
-        }
+        view_project_mut!(self, tmp_element_fbx_ids)
     }
 
     // `tmp_element_id` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_element_id_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_element_id as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_element_id)
     }
 
     // `tmp_element_offsets` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_element_offsets_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).tmp_element_offsets as *mut crate::native::buf::BufView)
-        }
+        view_project_mut!(self, tmp_element_offsets)
     }
 
     // `tmp_element_ptrs` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_element_ptrs_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_element_ptrs as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_element_ptrs)
     }
 
     // `tmp_elements` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_elements_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_elements as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_elements)
     }
 
     // `tmp_full_weights` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_full_weights_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_full_weights as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_full_weights)
     }
 
     // `tmp_mesh_textures` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_mesh_textures_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_mesh_textures as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_mesh_textures)
     }
 
     // `tmp_node_ids` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_node_ids_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_node_ids as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_node_ids)
     }
 
     // `tmp_parse` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_parse_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_parse as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_parse)
     }
 
     // `tmp_stack` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_stack_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_stack as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_stack)
     }
 
     // `error` — const raw-ptr getter (read-only sites); see `error_mut_ptr` for mutation.
@@ -3291,6 +3146,23 @@ impl Context {
         view_raw_mut!(self, swap_arr)
     }
 
+    /// C: `ufbxi_grow_array(ator, &swap_arr, &swap_arr_size, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_swap_arr(&self, n: usize) -> bool {
+        // SAFETY: `swap_arr`/`swap_arr_size` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<u8>(
+                self.ator_tmp_view(),
+                self.swap_arr_mut_ptr(),
+                self.swap_arr_size_mut_ptr(),
+                n,
+            )
+        }
+    }
+
     // `top_child` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn top_child_mut_ptr(&self) -> *mut Node {
@@ -3309,6 +3181,23 @@ impl Context {
         view_raw_mut!(self, top_nodes)
     }
 
+    /// C: `ufbxi_grow_array(ator, &top_nodes, &top_nodes_cap, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_top_nodes(&self, n: usize) -> bool {
+        // SAFETY: `top_nodes`/`top_nodes_cap` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<Node>(
+                self.ator_tmp_view(),
+                self.top_nodes_mut_ptr(),
+                self.top_nodes_cap_mut_ptr(),
+                n,
+            )
+        }
+    }
+
     // `dom_parse_toplevel` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn dom_parse_toplevel_mut_ptr(&self) -> *mut *mut DomNode {
@@ -3325,6 +3214,23 @@ impl Context {
     #[inline(always)]
     pub(crate) fn element_extra_arr_mut_ptr(&self) -> *mut *mut *mut c_void {
         view_raw_mut!(self, element_extra_arr)
+    }
+
+    /// C: `ufbxi_grow_array(ator, &element_extra_arr, &element_extra_cap, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_element_extra_arr(&self, n: usize) -> bool {
+        // SAFETY: `element_extra_arr`/`element_extra_cap` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<*mut c_void>(
+                self.ator_tmp_view(),
+                self.element_extra_arr_mut_ptr(),
+                self.element_extra_cap_mut_ptr(),
+                n,
+            )
+        }
     }
 
     // `max_consecutive_indices` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3347,7 +3253,7 @@ impl Context {
     // `warnings` (Warnings) — typed VIEW handle (reinterpret-in-place); accessors on WarningsView.
     #[inline(always)]
     pub(crate) fn warnings_view(&self) -> &crate::native::warnings::WarningsView {
-        unsafe { &*(&raw mut (*self.get()).warnings as *mut crate::native::warnings::WarningsView) }
+        view_project_mut!(self, warnings)
     }
 
     // `read_buffer_size` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3360,6 +3266,23 @@ impl Context {
     #[inline(always)]
     pub(crate) fn read_buffer_mut_ptr(&self) -> *mut *mut u8 {
         view_raw_mut!(self, read_buffer)
+    }
+
+    /// C: `ufbxi_grow_array(ator, &read_buffer, &read_buffer_size, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_read_buffer(&self, n: usize) -> bool {
+        // SAFETY: `read_buffer`/`read_buffer_size` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<u8>(
+                self.ator_tmp_view(),
+                self.read_buffer_mut_ptr(),
+                self.read_buffer_size_mut_ptr(),
+                n,
+            )
+        }
     }
 
     // `root_id` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3377,9 +3300,7 @@ impl Context {
     // `legacy_node` (Node) — typed VIEW handle (reinterpret-in-place); accessors on NodeView.
     #[inline(always)]
     pub(crate) fn legacy_node_view(&self) -> &NodeView {
-        // SAFETY: repr(transparent) over the `legacy_node` field inside the outer UnsafeCell;
-        // shared interior-mutable view, asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).legacy_node as *mut NodeView) }
+        view_project_mut!(self, legacy_node)
     }
 
     // `ator_result` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3391,10 +3312,7 @@ impl Context {
     // `ator_result` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_result_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_result as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_result)
     }
 
     // `scene` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3433,6 +3351,23 @@ impl Context {
         view_raw_mut!(self, tmp_arr)
     }
 
+    /// C: `ufbxi_grow_array(ator, &tmp_arr, &tmp_arr_size, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_tmp_arr(&self, n: usize) -> bool {
+        // SAFETY: `tmp_arr`/`tmp_arr_size` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<u8>(
+                self.ator_tmp_view(),
+                self.tmp_arr_mut_ptr(),
+                self.tmp_arr_size_mut_ptr(),
+                n,
+            )
+        }
+    }
+
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn error_mut_ptr(&self) -> *mut Error {
@@ -3443,9 +3378,7 @@ impl Context {
     // error-form check macros through the SAFE `fail_err`/`fail_err_no_stack`.
     #[inline(always)]
     pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
-        // SAFETY: the context-owned `error` field is interior-mutable arena memory;
-        // `&raw mut` keeps write provenance (never `&T`); borrow of `self` anchors `'a <= self`.
-        unsafe { crate::native::error::ErrorView::from_ptr(&raw mut (*self.get()).error) }
+        view_project_mut!(self, error)
     }
 
     // `tmp` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3458,17 +3391,14 @@ impl Context {
     // access; whole value getter/setter for the faithful C struct-copy sites.
     #[inline(always)]
     pub(crate) fn string_pool_view(&self) -> &crate::native::string_pool::StringPoolView {
-        unsafe {
-            &*(&raw mut (*self.get()).string_pool
-                as *mut crate::native::string_pool::StringPoolView)
-        }
+        view_project_mut!(self, string_pool)
     }
     #[inline(always)]
     /// Moves the field out by bitwise read (`ptr::read`). C does this as plain
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_string_pool(&self) -> StringPool {
-        unsafe { core::ptr::read(&raw const (*self.get()).string_pool) }
+        view_read!(self, string_pool)
     }
     #[inline(always)]
     pub(crate) fn set_string_pool(&self, string_pool: StringPool) {
@@ -4157,10 +4087,7 @@ impl Context {
     // `ator_tmp` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_tmp_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_tmp as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_tmp)
     }
 
     // Input read cursor. Scalar raw pointer: value getter + setter. Copying a
@@ -4939,17 +4866,7 @@ pub(crate) fn push_element_extra_size(uc: &Context, id: u32, size: usize) -> *mu
         // C: `id + 1` is `uint32_t` arithmetic before the `size_t` conversion.
         ufbxi_check_return!(
             uc,
-            // SAFETY: growing `uc`'s own paired `element_extra_arr`/
-            // `element_extra_cap` growth state through its temp allocator (uc
-            // construction invariant).
-            unsafe {
-                grow_array(
-                    uc.ator_tmp_view(),
-                    uc.element_extra_arr_mut_ptr(),
-                    uc.element_extra_cap_mut_ptr(),
-                    id.wrapping_add(1) as usize
-                )
-            },
+            uc.grow_element_extra_arr(id.wrapping_add(1) as usize),
             core::ptr::null_mut(),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->element_extra_arr)), (&uc->element_extra_arr), (&uc->element_extra_cap), (id + 1))"
         );
@@ -6173,11 +6090,13 @@ pub(crate) fn get_dom_node_imp(uc: &Context, node: Option<&NodeView>) -> *mut Do
 // ufbx.c:10710-10714 `ufbxi_get_dom_node`
 #[inline(always)]
 #[must_use]
-pub(crate) fn get_dom_node(uc: &Context, node: Option<&NodeView>) -> *mut DomNode {
+pub(crate) fn get_dom_node(uc: &Context, node: Option<&NodeView>) -> Option<Ref<DomNode>> {
     if !uc.opts_view().retain_dom() {
-        return core::ptr::null_mut();
+        return None;
     }
-    get_dom_node_imp(uc, node)
+    // SAFETY: the map holds null or `ufbx_dom_node`s pushed on `uc`'s result
+    // buffer, which live and stay put as long as the scene.
+    unsafe { crate::native::read::opt_ref(get_dom_node_imp(uc, node)) }
 }
 
 // Recursion limited by check in ufbxi_[binary/ascii]_parse_node()
@@ -7286,16 +7205,7 @@ pub(crate) unsafe fn parse_toplevel(uc: &Context, name: *const u8) -> Result<(),
         uc.set_top_nodes_len(uc.top_nodes_len() + 1);
         ufbxi_check!(
             uc,
-            // SAFETY: grows `uc`'s own paired `top_nodes`/`top_nodes_cap` growth
-            // state through its temp allocator (uc construction invariant).
-            unsafe {
-                grow_array(
-                    uc.ator_tmp_view(),
-                    uc.top_nodes_mut_ptr(),
-                    uc.top_nodes_cap_mut_ptr(),
-                    uc.top_nodes_len()
-                )
-            },
+            uc.grow_top_nodes(uc.top_nodes_len()),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->top_nodes)), (&uc->top_nodes), (&uc->top_nodes_cap), (uc->top_nodes_len))"
         );
         // SAFETY: after the grow above, `top_nodes` addresses `top_nodes_len`
@@ -8650,17 +8560,19 @@ mod tests {
 
             // `ufbxi_get_dom_node` is gated on `opts.retain_dom`; the mapping
             // itself is populated regardless.
-            assert!(get_dom_node(uc_ptr, Some(NodeView::from_ptr(&mut root))).is_null());
+            assert!(get_dom_node(uc_ptr, Some(NodeView::from_ptr(&mut root))).is_none());
             uc.opts.retain_dom = true;
             assert_eq!(
-                get_dom_node(uc_ptr, Some(NodeView::from_ptr(&mut root))),
+                get_dom_node(uc_ptr, Some(NodeView::from_ptr(&mut root)))
+                    .map_or(core::ptr::null_mut(), |r| r.ptr()),
                 dom
             );
             assert_eq!(
-                get_dom_node(uc_ptr, Some(NodeView::from_ptr(&mut leaf))),
+                get_dom_node(uc_ptr, Some(NodeView::from_ptr(&mut leaf)))
+                    .map_or(core::ptr::null_mut(), |r| r.ptr()),
                 child
             );
-            assert!(get_dom_node(uc_ptr, None).is_null());
+            assert!(get_dom_node(uc_ptr, None).is_none());
 
             // SAFETY: each is a live `Buf` this test owns; minting the
             // `BufView`s `buf_free` takes over those fields.

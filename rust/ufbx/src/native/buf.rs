@@ -418,6 +418,56 @@ impl BufView {
     pub(crate) unsafe fn set_ator(&self, ator: *mut Allocator) {
         view_write!(self, ator, ator)
     }
+    /// The stored allocator back-pointer as a view.
+    ///
+    /// `set_ator`'s contract keeps a non-null `ator` live, unmoved and
+    /// write-capable; null, allowed for a buffer that never allocates, is a
+    /// panic here where C would dereference it.
+    #[inline(always)]
+    pub(crate) fn ator_view(&self) -> &AllocatorView {
+        let ator: *mut Allocator = view_read!(self, ator);
+        ufbx_assert!(!ator.is_null());
+        // SAFETY: non-null (checked), so `set_ator`'s contract vouches for it.
+        unsafe { AllocatorView::from_ptr(ator) }
+    }
+    #[inline(always)]
+    fn chunks(&self, list_ix: usize) -> *mut BufChunk {
+        view_read!(self, chunks)[list_ix]
+    }
+    #[inline(always)]
+    fn set_chunks(&self, list_ix: usize, chunk: *mut BufChunk) {
+        let mut chunks = view_read!(self, chunks);
+        chunks[list_ix] = chunk;
+        view_write!(self, chunks, chunks)
+    }
+    #[inline(always)]
+    fn set_pos(&self, pos: usize) {
+        view_write!(self, pos, pos)
+    }
+    #[inline(always)]
+    fn size(&self) -> usize {
+        view_read!(self, size)
+    }
+    #[inline(always)]
+    fn set_size(&self, size: usize) {
+        view_write!(self, size, size)
+    }
+    #[inline(always)]
+    fn set_num_items(&self, num_items: usize) {
+        view_write!(self, num_items, num_items)
+    }
+    #[inline(always)]
+    fn set_pushed_size(&self, pushed_size: usize) {
+        view_write!(self, pushed_size, pushed_size)
+    }
+    #[inline(always)]
+    fn unordered(&self) -> bool {
+        view_read!(self, unordered)
+    }
+    #[inline(always)]
+    fn clearable(&self) -> bool {
+        view_read!(self, clearable)
+    }
     #[inline(always)]
     pub(crate) fn num_items(&self) -> usize {
         view_read!(self, num_items)
@@ -463,19 +513,14 @@ pub(crate) struct BufState {
 // own per-leaf vouches.
 #[inline(never)]
 pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
-    let b: *mut Buf = view.get();
-    // SAFETY: `b` is the view's write-provenance pointer to a live `Buf` (the
-    // mint) and `(*b).ator` is its live stored allocator back-pointer; reading
-    // `huge_size` off that allocator.
-    let huge = size >= unsafe { (*(*b).ator).huge_size };
+    let b: &BufView = view;
+    let huge = size >= b.ator_view().huge_size();
 
     // Use the second chunk "list" for huge unordered chunks.
     // The state of these chunks is not tracked by `ufbxi_buf.pos/size`.
-    // SAFETY: `b` is the live `Buf`; reading its `unordered` flag.
-    let list_ix: u32 = (unsafe { (*b).unordered } as u32) & (huge as u32);
+    let list_ix: u32 = (b.unordered() as u32) & (huge as u32);
 
-    // SAFETY: `b` is the live `Buf`; reading the head of the selected chunk list.
-    let mut chunk = unsafe { (*b).chunks[list_ix as usize] };
+    let mut chunk = b.chunks(list_ix as usize);
     if !chunk.is_null() {
         // SAFETY (every `(*b)`/`(*chunk)`/`(*next)`/`(*best_chunk)` access in
         // this reuse-scan block, incl. the `chunk_data(...).add(pos)` early
@@ -490,26 +535,24 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
             // Store the final position for the retired chunk and scan free
             // chunks in case we find one the allocation fits in.
             unsafe {
-                (*b).pushed_size += (*b).pos;
-                (*chunk).pushed_pos = (*b).pos;
+                b.set_pushed_size(b.pushed_size() + b.pos());
+                (*chunk).pushed_pos = b.pos();
             }
             // SAFETY: `chunk->next` heads the live `->next` chain of this list.
             for c in unsafe { ChunkIter::forward((*chunk).next) } {
                 ufbx_assert!(c.magic() == BUF_CHUNK_IMP_MAGIC as usize);
                 chunk = c.ptr();
-                ufbx_assert!(unsafe { (*b).unordered } || c.pushed_pos() == 0);
+                ufbx_assert!(b.unordered() || c.pushed_pos() == 0);
                 c.set_pushed_pos(0);
                 if size <= c.size() {
-                    unsafe {
-                        (*b).chunks[0] = chunk;
-                        // C-parity: C truncates through `(uint32_t)size` here (ufbx.c:3906).
-                        (*b).pos = size as u32 as usize;
-                        (*b).size = c.size();
-                    }
+                    b.set_chunks(0, chunk);
+                    // C-parity: C truncates through `(uint32_t)size` here (ufbx.c:3906).
+                    b.set_pos(size as u32 as usize);
+                    b.set_size(c.size());
                     return c.data() as *mut c_void;
                 }
             }
-        } else if unsafe { (*b).clearable } {
+        } else if b.clearable() {
             // Keep track of the `UFBXI_HUGE_MAX_SCAN` largest chunks and
             // retain them. Overflowing chunks are freed in `ufbxi_buf_clear()`
             let align_mask = size_align_mask(size);
@@ -561,7 +604,7 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
                 let pos = align_to_mask(unsafe { (*best_chunk).pushed_pos }, align_mask);
                 unsafe {
                     (*best_chunk).pushed_pos = pos + size;
-                    (*b).pushed_size += size;
+                    b.set_pushed_size(b.pushed_size() + size);
                 }
                 return unsafe { chunk_data(best_chunk).add(pos) } as *mut c_void;
             }
@@ -576,7 +619,7 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
     // If `size` is larger than `huge_size` don't grow `next_size` geometrically,
     // but use a dedicated allocation.
     // SAFETY (this if/else): `chunk` is either null or a live `BufChunk` of
-    // `b`'s list; `(*b).ator` is the buf's live allocator. Reads of
+    // `b`'s list; `b.ator()` is the buf's live allocator. Reads of
     // `(*chunk).next_size` are guarded by `!chunk.is_null()`.
     if huge {
         next_size = if !chunk.is_null() {
@@ -584,8 +627,8 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
         } else {
             4096
         };
-        if next_size > unsafe { (*(*b).ator).chunk_max } {
-            next_size = unsafe { (*(*b).ator).chunk_max };
+        if next_size > b.ator_view().chunk_max() {
+            next_size = b.ator_view().chunk_max();
         }
         chunk_size = size;
     } else {
@@ -594,8 +637,8 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
         } else {
             4096
         };
-        if next_size > unsafe { (*(*b).ator).chunk_max } {
-            next_size = unsafe { (*(*b).ator).chunk_max };
+        if next_size > b.ator_view().chunk_max() {
+            next_size = b.ator_view().chunk_max();
         }
         // C-parity: unsigned wrap if `next_size < sizeof(ufbxi_buf_chunk)`
         // (tiny user-provided `max_chunk_size`); the `< size` fix-up below and
@@ -609,9 +652,7 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
     // Align chunk sizes to 16 bytes
     chunk_size = align_to_mask(chunk_size, 0xf);
 
-    // SAFETY: `(*b).ator` is the buf's live, unmoved allocator; the mint hands
-    // that vouch to `alloc_size`.
-    let ator = unsafe { AllocatorView::from_ptr((*b).ator) };
+    let ator = b.ator_view();
     let new_chunk =
         alloc_size(ator, 1, size_of::<BufChunk>().wrapping_add(chunk_size)) as *mut BufChunk;
     if new_chunk.is_null() {
@@ -653,16 +694,14 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
     }
 
     if list_ix == 0 {
-        unsafe {
-            (*b).chunks[0] = new_chunk;
-            (*b).pos = size;
-            (*b).size = chunk_size;
-        }
+        b.set_chunks(0, new_chunk);
+        b.set_pos(size);
+        b.set_size(chunk_size);
     } else {
-        let root = unsafe { (*b).chunks[1] };
-        unsafe { (*b).pushed_size += size };
+        let root = b.chunks(1);
+        b.set_pushed_size(b.pushed_size() + size);
         if root.is_null() {
-            unsafe { (*b).chunks[1] = new_chunk };
+            b.set_chunks(1, new_chunk);
         } else if unsafe { (*root).size } < chunk_size {
             // Swap root and self if necessary, we should have bailed out
             // in the search loop in the first iteration so `new_chunk` should
@@ -680,7 +719,7 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
                 (*new_chunk).next = root;
                 (*new_chunk).prev = core::ptr::null_mut();
                 (*new_chunk).root = new_chunk;
-                (*b).chunks[1] = new_chunk;
+                b.set_chunks(1, new_chunk);
             }
         }
         unsafe { (*new_chunk).pushed_pos = size };
@@ -700,7 +739,7 @@ pub(crate) fn push_size_new_block(view: &BufView, size: usize) -> *mut c_void {
 // per-leaf vouches.
 #[inline(never)]
 pub(crate) fn push_size(view: &BufView, size: usize, n: usize) -> *mut c_void {
-    let b: *mut Buf = view.get();
+    let b: &BufView = view;
     // Always succeed with an empty non-NULL buffer for empty allocations
     ufbx_assert!(size > 0);
     if n == 0 {
@@ -719,52 +758,41 @@ pub(crate) fn push_size(view: &BufView, size: usize, n: usize) -> *mut c_void {
 
     #[cfg(feature = "regression")]
     {
-        // SAFETY: `b` is the view's write-provenance pointer to a live `Buf`
-        // (the mint); reading its live stored allocator back-pointer.
-        let ator = unsafe { (*b).ator };
+        let ator = b.ator_view();
         ufbxi_check_return_err_msg!(
-            unsafe { crate::native::error::ErrorView::from_ptr((*ator).error) },
-            // SAFETY: `ator` is the buf's live allocator; reading its alloc
-            // counters.
-            unsafe { (*ator).num_allocs < (*ator).max_allocs },
+            // SAFETY: the allocator's stored error slot is live for as long as
+            // the allocator (`init_ator`'s contract).
+            unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+            ator.num_allocs() < ator.max_allocs(),
             core::ptr::null_mut(),
             "Allocation limit exceeded",
             "ator->num_allocs < ator->max_allocs"
         );
-        // SAFETY: `ator` is the buf's live allocator; bumping its alloc count.
-        unsafe { (*ator).num_allocs += 1 };
+        ator.set_num_allocs(ator.num_allocs() + 1);
     }
 
     // C-parity: size_t add wraps in C; keep wrapping semantics (checklist #2).
-    // SAFETY: `b` is the live `Buf`; updating its item count.
-    unsafe { (*b).num_items = (*b).num_items.wrapping_add(n) };
+    b.set_num_items(b.num_items().wrapping_add(n));
 
     // Align to the natural alignment based on the size
     let align_mask = size_align_mask(size);
-    // SAFETY: `b` is the live `Buf`; reading its current push position.
-    let pos = align_to_mask(unsafe { (*b).pos }, align_mask);
+    let pos = align_to_mask(b.pos(), align_mask);
 
-    // SAFETY: `b` is the live `Buf`; reading its `unordered` flag and position.
-    if !unsafe { (*b).unordered } && pos != unsafe { (*b).pos } {
+    if !b.unordered() && pos != b.pos() {
         // Alignment mismatch in an unordered block. Align to 16 bytes to guarantee
         // sufficient alignment for anything afterwards and mark the padding.
         // If we overflow the current block we don't need to care as the block
         // boundaries are not contiguous.
         // NOTE(ufbx-rs-native): the C comment says "unordered"; the guarded path
         // is the `!b->unordered` (ordered) one.
-        // SAFETY: `b` is the live `Buf`; reading its current position.
-        let pos = align_to_mask(unsafe { (*b).pos }, 0xf);
+        let pos = align_to_mask(b.pos(), 0xf);
         // C-parity: `b->size - pos` (ufbx.c:4059) wraps if the 16-aligned
         // position passed the chunk end, yielding a huge value that would make
         // the `<=` check PASS — identical to C. Unreachable in practice: chunk
         // sizes are 16-aligned, so `pos <= b->size` always. Do not replace this
         // with a checked subtraction: that would diverge from C.
-        // SAFETY: `b` is the live `Buf`; reading its current chunk size.
-        if total < usize::MAX - 16 && total + 16 <= unsafe { (*b).size }.wrapping_sub(pos) {
-            // SAFETY: `b` is the live `Buf`; `chunks[0]` is its live active
-            // chunk (`pos != b.pos` means `b.pos` is unaligned hence nonzero,
-            // so a prior push installed `chunks[0]`).
-            let chunk = unsafe { (*b).chunks[0] };
+        if total < usize::MAX - 16 && total + 16 <= b.size().wrapping_sub(pos) {
+            let chunk = b.chunks(0);
             // C reserves `16 + total` bytes at `pos`: the `ufbxi_buf_padding`
             // record first, then the block it returns. Carrying that span as
             // one run makes both the record placement and C's `+ 16` skip
@@ -784,10 +812,10 @@ pub(crate) fn push_size(view: &BufView, size: usize, n: usize) -> *mut c_void {
             // and `pos` is 16-aligned); `b`/`chunk` are the live `Buf` and its
             // active chunk.
             unsafe {
-                (*padding).original_pos = (*b).pos;
+                (*padding).original_pos = b.pos();
                 (*padding).prev_padding = (*chunk).padding_pos;
                 (*chunk).padding_pos = pos + 16 + 1;
-                (*b).pos = pos + 16 + total;
+                b.set_pos(pos + 16 + total);
             }
             region.subrun(16, total).as_mut_ptr() as *mut c_void
         } else {
@@ -802,15 +830,9 @@ pub(crate) fn push_size(view: &BufView, size: usize, n: usize) -> *mut c_void {
         // sizes are 16-aligned and `align_mask <= 15`, so `pos <= b->size`
         // always. Do not replace this with a checked subtraction: that would
         // diverge from C.
-        // SAFETY: `b` is the live `Buf`; reading its current chunk size.
-        if total <= unsafe { (*b).size }.wrapping_sub(pos) {
-            // SAFETY: `b` is the live `Buf`; `total >= 1` (size > 0, n > 0) and
-            // the check above force `b.size >= 1`, so `chunks[0]` is the live
-            // active chunk (`b.size == chunks[0]->size`, 0 only when null), and
-            // `pos + total <= b.size` keeps the returned pointer in-bounds of
-            // its `data` array.
-            unsafe { (*b).pos = pos + total };
-            (unsafe { chunk_data((*b).chunks[0]).add(pos) }) as *mut c_void
+        if total <= b.size().wrapping_sub(pos) {
+            b.set_pos(pos + total);
+            (unsafe { chunk_data(b.chunks(0)).add(pos) }) as *mut c_void
         } else {
             push_size_new_block(view, total)
         }
@@ -841,7 +863,7 @@ pub(crate) fn push_size(view: &BufView, size: usize, n: usize) -> *mut c_void {
 // dereferenced there — a zero-item push has no items to write.
 #[inline(always)]
 pub(crate) fn push_size_fast(view: &BufView, size: usize, n: usize) -> *mut c_void {
-    let b: *mut Buf = view.get();
+    let b: &BufView = view;
     // Always succeed with an empty non-NULL buffer for empty allocations
     ufbxi_regression_assert!(size > 0);
     ufbxi_regression_assert!(n > 0);
@@ -851,29 +873,24 @@ pub(crate) fn push_size_fast(view: &BufView, size: usize, n: usize) -> *mut c_vo
 
     #[cfg(feature = "regression")]
     {
-        // SAFETY: `b` is the view's write-provenance pointer to a live `Buf`
-        // (the mint); reading its live stored allocator back-pointer.
-        let ator = unsafe { (*b).ator };
+        let ator = b.ator_view();
         ufbxi_check_return_err_msg!(
-            unsafe { crate::native::error::ErrorView::from_ptr((*ator).error) },
-            // SAFETY: `ator` is the buf's live allocator; reading its alloc
-            // counters.
-            unsafe { (*ator).num_allocs < (*ator).max_allocs },
+            // SAFETY: the allocator's stored error slot is live for as long as
+            // the allocator (`init_ator`'s contract).
+            unsafe { crate::native::error::ErrorView::from_ptr(ator.error()) },
+            ator.num_allocs() < ator.max_allocs(),
             core::ptr::null_mut(),
             "Allocation limit exceeded",
             "ator->num_allocs < ator->max_allocs"
         );
-        // SAFETY: `ator` is the buf's live allocator; bumping its alloc count.
-        unsafe { (*ator).num_allocs += 1 };
+        ator.set_num_allocs(ator.num_allocs() + 1);
     }
 
     // C-parity: size_t add wraps in C; keep wrapping semantics (checklist #2).
-    // SAFETY: `b` is the live `Buf`; updating its item count.
-    unsafe { (*b).num_items = (*b).num_items.wrapping_add(n) };
+    b.set_num_items(b.num_items().wrapping_add(n));
 
     // Homogeneous arrays should always be aligned
-    // SAFETY: `b` is the live `Buf`; reading its current push position.
-    let pos = unsafe { (*b).pos };
+    let pos = b.pos();
     ufbxi_regression_assert!((pos & size_align_mask(size)) == 0);
 
     // Try to push to the current block. Allocate a new block
@@ -881,18 +898,9 @@ pub(crate) fn push_size_fast(view: &BufView, size: usize, n: usize) -> *mut c_vo
     // C-parity: `b->size - pos` unsigned arithmetic as in `ufbxi_push_size`
     // (see the comment there: a wrap would make the `<=` check PASS, as in C;
     // unreachable since `pos <= b->size` always holds).
-    // SAFETY: `b` is the live `Buf`; reading its current chunk size.
-    if total <= unsafe { (*b).size }.wrapping_sub(pos) {
-        // SAFETY: `b` is the live `Buf`; updating its push position and reading
-        // its active chunk pointer. In the documented domain (size > 0, n > 0)
-        // `total >= 1`, so the check above forces `b.size >= 1` and `chunks[0]`
-        // is the live active chunk (`b.size == chunks[0]->size`, 0 only when
-        // null), `pos + total <= b.size` keeps the address in-bounds of its
-        // `data` array, and the offsets below are `chunk_data(..).add(pos)`.
-        // Outside the domain the wrapping form keeps this defined (see the
-        // header comment) — no chunk is dereferenced either way.
-        unsafe { (*b).pos = pos + total };
-        (unsafe { (*b).chunks[0] } as *mut u8)
+    if total <= b.size().wrapping_sub(pos) {
+        b.set_pos(pos + total);
+        (b.chunks(0) as *mut u8)
             .wrapping_add(size_of::<BufChunk>())
             .wrapping_add(pos) as *mut c_void
     } else {
@@ -1006,25 +1014,15 @@ pub(crate) unsafe fn push_size_copy_fast(
 // own per-leaf vouches.
 #[inline(never)]
 pub(crate) fn buf_free_unused(view: &BufView) {
-    let b: *mut Buf = view.get();
-    // SAFETY: `b` is the view's write-provenance pointer to a live `Buf` (the
-    // mint); its `unordered` flag and `chunks[0]` head are initialized, every
-    // `Buf` reaching this fn being one the port constructed (context init /
-    // zeroed construction), which is the same per-field assertion each
-    // generated read accessor makes.
-    ufbx_assert!(!unsafe { (*b).unordered });
+    let b: &BufView = view;
+    ufbx_assert!(!b.unordered());
 
-    // SAFETY: `b` is the live `Buf`; reading its active chunk.
-    let chunk = unsafe { (*b).chunks[0] };
+    let chunk = b.chunks(0);
     if chunk.is_null() {
         return;
     }
 
-    // SAFETY: `(*b).ator` is `b`'s live stored allocator back-pointer (the
-    // `Buf` construction invariant, the same standing the `BufView` push family
-    // relies on), owned by the enclosing context — write-capable provenance
-    // alive for the rest of this call.
-    let ator = unsafe { AllocatorView::from_ptr((*b).ator) };
+    let ator = b.ator_view();
 
     // SAFETY: `chunk` is `b`'s non-null active chunk (checked above); its
     // `->next` chain holds live chunks allocated from `ator` — the
@@ -1040,24 +1038,22 @@ pub(crate) fn buf_free_unused(view: &BufView) {
     // own fields the loop rewinds.
     // C: `while (b->pos == 0 && chunk)` — the link is read before the free.
     let mut chunks = unsafe { ChunkIter::backward(chunk) };
-    while unsafe { (*b).pos } == 0 {
+    while b.pos() == 0 {
         let Some(c) = chunks.next() else {
             break;
         };
         let prev = c.prev();
         unsafe { free_chunk(ator, c) };
-        unsafe { (*b).chunks[0] = prev };
+        b.set_chunks(0, prev);
         if !prev.is_null() {
             unsafe {
                 (*prev).next = core::ptr::null_mut();
-                (*b).pos = (*prev).pushed_pos;
-                (*b).size = (*prev).size;
+                b.set_pos((*prev).pushed_pos);
+                b.set_size((*prev).size);
             }
         } else {
-            unsafe {
-                (*b).pos = 0;
-                (*b).size = 0;
-            }
+            b.set_pos(0);
+            b.set_size(0);
         }
     }
 }
@@ -1079,16 +1075,13 @@ pub(crate) fn buf_free_unused(view: &BufView) {
 // here the same condition is a panic.
 #[inline(never)]
 pub(crate) unsafe fn pop_size(view: &BufView, size: usize, n: usize, dst: *mut c_void, peek: bool) {
-    let b: *mut Buf = view.get();
-    // SAFETY: `b` is the view's write-provenance pointer to a live `Buf` (the
-    // mint); reading its `unordered` flag and `num_items`.
-    ufbx_assert!(!unsafe { (*b).unordered });
+    let b: &BufView = view;
+    ufbx_assert!(!b.unordered());
     ufbx_assert!(size > 0);
-    ufbx_assert!(unsafe { (*b).num_items } >= n);
+    ufbx_assert!(b.num_items() >= n);
     if !peek {
         // C-parity: size_t sub wraps in C; keep wrapping semantics (checklist #2).
-        // SAFETY: `b` is the live `Buf`; decrementing its item count.
-        unsafe { (*b).num_items = (*b).num_items.wrapping_sub(n) };
+        b.set_num_items(b.num_items().wrapping_sub(n));
     }
 
     let ptr = dst as *mut u8;
@@ -1109,21 +1102,14 @@ pub(crate) unsafe fn pop_size(view: &BufView, size: usize, n: usize, dst: *mut c
         // allocates from or frees it — so it stays live and unmoved for the
         // whole walk below.
         let out = unsafe { Run::<u8>::from_raw_parts(ptr, bytes_left) };
-        // SAFETY (every access in this copying pop loop): `b` is the live `Buf`;
-        // `chunk` starts at its active `chunks[0]` and walks the `->prev` chain,
-        // each a live `BufChunk` whose `data` array holds `pushed_pos`/`pos`
-        // valid bytes; `chunk_data(chunk).add(pos)` reads inside that array, and
-        // the destination of each `copy_nonoverlapping` is a checked sub-run of
-        // `out`, so every copy stays in bounds of two distinct objects. The
-        // asserts in the whole-chunk arm keep the walk off a null chunk.
-        let mut pos = unsafe { (*b).pos };
-        let mut chunk = unsafe { (*b).chunks[0] };
+        let mut pos = b.pos();
+        let mut chunk = b.chunks(0);
         loop {
             if bytes_left <= pos {
                 // Rest of the data is in this single chunk
                 pos -= bytes_left;
                 if !peek {
-                    unsafe { (*b).pos = pos };
+                    b.set_pos(pos);
                 }
                 // C: `ptr -= bytes_left` — the remaining bytes are the run's
                 // leading `bytes_left`.
@@ -1153,8 +1139,8 @@ pub(crate) unsafe fn pop_size(view: &BufView, size: usize, n: usize, dst: *mut c
                     unsafe {
                         (*chunk).pushed_pos = 0;
                         chunk = (*chunk).prev;
-                        (*b).chunks[0] = chunk;
-                        (*b).size = (*chunk).size;
+                        b.set_chunks(0, chunk);
+                        b.set_size((*chunk).size);
                     }
                 } else {
                     chunk = unsafe { (*chunk).prev };
@@ -1163,18 +1149,14 @@ pub(crate) unsafe fn pop_size(view: &BufView, size: usize, n: usize, dst: *mut c
             }
         }
     } else {
-        // SAFETY (every access in this discarding pop loop): `b` is the live
-        // `Buf`; `chunk` starts at its active `chunks[0]` and walks the `->prev`
-        // chain of live `BufChunk`s. No data is copied (null `dst`). The
-        // asserts in the whole-chunk arm keep the walk off a null chunk.
-        let mut pos = unsafe { (*b).pos };
-        let mut chunk = unsafe { (*b).chunks[0] };
+        let mut pos = b.pos();
+        let mut chunk = b.chunks(0);
         loop {
             if bytes_left <= pos {
                 // Rest of the data is in this single chunk
                 pos -= bytes_left;
                 if !peek {
-                    unsafe { (*b).pos = pos };
+                    b.set_pos(pos);
                 }
                 break;
             } else {
@@ -1188,8 +1170,8 @@ pub(crate) unsafe fn pop_size(view: &BufView, size: usize, n: usize, dst: *mut c
                     unsafe {
                         (*chunk).pushed_pos = 0;
                         chunk = (*chunk).prev;
-                        (*b).chunks[0] = chunk;
-                        (*b).size = (*chunk).size;
+                        b.set_chunks(0, chunk);
+                        b.set_size((*chunk).size);
                     }
                 } else {
                     chunk = unsafe { (*chunk).prev };
@@ -1201,12 +1183,9 @@ pub(crate) unsafe fn pop_size(view: &BufView, size: usize, n: usize, dst: *mut c
 
     if !peek {
         // Check if we need to rewind past some alignment padding
-        // SAFETY: `b` is the live `Buf`; reading its active chunk.
-        let chunk = unsafe { (*b).chunks[0] };
+        let chunk = b.chunks(0);
         if !chunk.is_null() {
-            // SAFETY: `b` is the live `Buf` and `chunk` is its non-null active
-            // `BufChunk`; reading the current position and padding offset.
-            let pos = unsafe { (*b).pos };
+            let pos = b.pos();
             let padding_pos = unsafe { (*chunk).padding_pos };
             if pos < padding_pos {
                 ufbx_assert!(pos + 1 == padding_pos);
@@ -1220,7 +1199,7 @@ pub(crate) unsafe fn pop_size(view: &BufView, size: usize, n: usize, dst: *mut c
                 let padding =
                     unsafe { chunk_data(chunk).add(padding_pos - 1 - 16) } as *mut BufPadding;
                 unsafe {
-                    (*b).pos = (*padding).original_pos;
+                    b.set_pos((*padding).original_pos);
                     (*chunk).padding_pos = (*padding).prev_padding;
                 }
             }
@@ -1228,9 +1207,7 @@ pub(crate) unsafe fn pop_size(view: &BufView, size: usize, n: usize, dst: *mut c
 
         // Immediately free popped items if all the allocations are huge
         // as it means we want to have dedicated allocations for each push.
-        // SAFETY: `b` is the live `Buf` and `(*b).ator` its live allocator;
-        // reading `huge_size`.
-        if unsafe { (*(*b).ator).huge_size } <= 1 {
+        if b.ator_view().huge_size() <= 1 {
             buf_free_unused(view);
         }
     }
@@ -1285,14 +1262,13 @@ pub(crate) fn push_peek_size(dst: &BufView, src: &BufView, size: usize, n: usize
 // own per-leaf vouches.
 #[inline(never)]
 pub(crate) fn buf_free(buf: &BufView) {
-    let buf: *mut Buf = buf.get();
     // C: `ufbxi_nounroll` — optimizer pragma, no Rust analogue (platform.rs).
     // SAFETY: `buf` is the view's write-provenance pointer to a live `Buf`
     // (the mint); the fields touched here — `chunks` and `ator` — are
     // initialized, every `Buf` reaching this fn being one the port constructed
     // (context init / zeroed construction), which is the same per-field
     // assertion each generated read accessor makes. Each `chunks[i]` head and
-    // the chain from its `->root` are live chunks allocated from `(*buf).ator`
+    // the chain from its `->root` are live chunks allocated from `buf.ator()`
     // (the `Buf` construction invariant, the same standing the `BufView` push
     // family relies on) — the `free_chunk` contract for each. That stored
     // allocator back-pointer addresses an `Allocator` alive and write-capable
@@ -1303,21 +1279,18 @@ pub(crate) fn buf_free(buf: &BufView) {
     // is reached only where a chunk list is non-empty, matching C, which touches
     // `buf->ator` only through the `ufbxi_free_size` calls in the loop body.
     for i in 0..2usize {
-        let chunk = unsafe { (*buf).chunks[i] };
+        let chunk = buf.chunks(i);
         if !chunk.is_null() {
-            let ator = unsafe { AllocatorView::from_ptr((*buf).ator) };
+            let ator = buf.ator_view();
             for c in unsafe { ChunkIter::forward((*chunk).root) } {
                 unsafe { free_chunk(ator, c) };
             }
         }
-        unsafe { (*buf).chunks[i] = core::ptr::null_mut() };
+        buf.set_chunks(i, core::ptr::null_mut());
     }
-    // SAFETY: `buf` is the live `Buf`; resetting its inline state fields.
-    unsafe {
-        (*buf).pos = 0;
-        (*buf).size = 0;
-        (*buf).num_items = 0;
-    }
+    buf.set_pos(0);
+    buf.set_size(0);
+    buf.set_num_items(0);
 }
 
 // ufbx.c:4307-4352 `ufbxi_buf_clear`
@@ -1333,48 +1306,36 @@ pub(crate) fn buf_free(buf: &BufView) {
 // per-leaf vouches.
 #[inline(never)]
 pub(crate) fn buf_clear(view: &BufView) {
-    let buf: *mut Buf = view.get();
+    let buf: &BufView = view;
     // Only unordered or clearable buffers can be cleared
-    // SAFETY: `buf` is the view's write-provenance pointer to a live `Buf`
-    // (the mint); its `unordered`/`clearable` flags are initialized, every
-    // `Buf` reaching this fn being one the port constructed (context init /
-    // zeroed construction).
-    ufbx_assert!(!unsafe { (*buf).unordered } || unsafe { (*buf).clearable });
+    ufbx_assert!(!buf.unordered() || buf.clearable());
 
     // Free the memory if using ASAN
-    // SAFETY: `buf` is the live `Buf` and `(*buf).ator` its live allocator,
-    // both initialized by the port's `Buf` construction; reading `huge_size`.
-    if unsafe { (*(*buf).ator).huge_size } <= 1 {
+    if buf.ator_view().huge_size() <= 1 {
         buf_free(view);
         return;
     }
 
     // Reset the non-huge chunks as `chunk->next` is always free.
-    // SAFETY: `buf` is the live `Buf`; `chunks[0]` and its `->root` are live
-    // `BufChunk`s of the non-huge list. Resetting the buf to its root chunk.
-    let chunk = unsafe { (*buf).chunks[0] };
+    let chunk = buf.chunks(0);
     if !chunk.is_null() {
         let root = unsafe { (*chunk).root };
         unsafe {
-            (*buf).chunks[0] = root;
-            (*buf).pos = 0;
-            (*buf).size = (*root).size;
+            buf.set_chunks(0, root);
+            buf.set_pos(0);
+            buf.set_size((*root).size);
         }
     }
-    // SAFETY: `buf` is the live `Buf`; resetting its item/pushed counters.
-    unsafe {
-        (*buf).num_items = 0;
-        (*buf).pushed_size = 0;
-    }
+    buf.set_num_items(0);
+    buf.set_pushed_size(0);
 
     // Huge chunks are always sorted by descending size and
     // `chunks[1]` points to the largest one.
-    // SAFETY: `buf` is the live `Buf`; reading the huge-list head.
-    let huge = unsafe { (*buf).chunks[1] };
+    let huge = buf.chunks(1);
     if !huge.is_null() {
         // Reset the first N ones that are tracked.
         // SAFETY: `huge` heads the live `->next` chain of `buf`'s huge list,
-        // allocated from `(*buf).ator` (the `free_chunk` contract below).
+        // allocated from `buf.ator()` (the `free_chunk` contract below).
         let mut chunks = unsafe { ChunkIter::forward(huge) };
         let mut i = 0usize;
         // C: `for (size_t i = 0; huge && i < UFBXI_HUGE_MAX_SCAN; i++)`
@@ -1394,10 +1355,7 @@ pub(crate) fn buf_clear(view: &BufView) {
             // the full `HUGE_MAX_SCAN` iterations, so its `->prev` is the last
             // tracked live `BufChunk` (non-null); unlinking the tail from it.
             unsafe { (*(*huge).prev).next = core::ptr::null_mut() };
-            // SAFETY: `(*buf).ator` is the buf's live stored allocator
-            // back-pointer into the enclosing context (the `Buf` construction
-            // invariant) — write-capable provenance, alive for this call.
-            let ator = unsafe { AllocatorView::from_ptr((*buf).ator) };
+            let ator = buf.ator_view();
             // SAFETY: the unreachable tail is a live chain allocated from
             // `ator`; each chunk is freed on its own iteration only.
             for c in unsafe { ChunkIter::forward(huge) } {

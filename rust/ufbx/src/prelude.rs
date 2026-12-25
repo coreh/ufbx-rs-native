@@ -511,15 +511,12 @@ impl<T, M: crate::native::view::Mode> crate::native::view::View<List<T>, M> {
     /// Bounds-checked value read from an initialized viewed list.
     #[cfg_attr(not(feature = "triangulation"), allow(dead_code))]
     #[inline(always)]
-    pub(crate) fn copy_at(&self, index: usize) -> T
-    where
-        T: Copy,
-    {
+    pub(crate) fn copy_at(&self, index: usize) -> T {
         assert!(index < self.count());
         // SAFETY: a viewed `List<T>` holds `count` contiguous initialized
-        // elements; the assertion bounds this read to one of them, and `T:
-        // Copy` permits returning the stored value by value.
-        unsafe { *self.data().add(index) }
+        // elements and the assertion bounds this read to one of them. C struct
+        // assignment; `read_no_drop` rejects a `T` it would double-drop.
+        unsafe { crate::native::view::read_no_drop(self.data().add(index)) }
     }
 
     /// C `ufbxi_macro_lower_bound_eq` over this viewed list. The probe
@@ -581,6 +578,39 @@ impl<T> ListView<T> {
     #[inline(always)]
     pub(crate) fn set(&self, value: List<T>) {
         self.write_value(value)
+    }
+    /// C: `list.count = src.count; list.data = ufbxi_push_copy(buf, T, src.count, src.data);`
+    /// Returns C's following `list.data != NULL`; on failure the list is empty.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_copy(&self, buf: &crate::native::buf::BufView, src: &[T]) -> bool {
+        let data: *mut T = buf.push_copy_slice(src);
+        // SAFETY: a non-null `data` is the `src.len()`-long copy just pushed.
+        self.set(unsafe { List::from_raw_parts(data, if data.is_null() { 0 } else { src.len() }) });
+        !data.is_null()
+    }
+    /// C: `list->data = ufbxi_push_copy(buf, T, list->count, list->data);`
+    /// Returns C's following `list->data != NULL`; on failure the list is empty.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_dup(&self, buf: &crate::native::buf::BufView) -> bool {
+        // SAFETY: a viewed list describes `count` initialized elements, and the
+        // pushed copy is a separate allocation.
+        self.push_copy(buf, unsafe { slice_from_ptr(self.data(), self.count()) })
+    }
+    /// C: `list.count = n; list.data = ufbxi_push_zero(buf, T, n);`
+    /// Returns C's following `list.data != NULL`; on failure the list is empty.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_zero(&self, buf: &crate::native::buf::BufView, n: usize) -> bool
+    where
+        T: crate::native::zeroed::Zeroable,
+    {
+        let data: *mut T = buf.push_zero(n);
+        // SAFETY: a non-null `data` is the `n`-long run just pushed, whose zero
+        // bytes are initialized `T`s (`Zeroable`).
+        self.set(unsafe { List::from_raw_parts(data, if data.is_null() { 0 } else { n }) });
+        !data.is_null()
     }
     /// Write the `count` half of the descriptor (C: `list.count = n;`).
     ///
@@ -712,6 +742,19 @@ pub struct String {
     pub length: usize,
     _marker: PhantomData<u8>,
 }
+
+crate::native::zeroed::zeroable_struct! {
+    String { data, length, _marker }
+    Blob { data, size, _marker }
+}
+// SAFETY: a marker has no bytes.
+unsafe impl<T> crate::native::zeroed::Zeroable for PhantomData<T> {}
+// SAFETY: `data` is a raw pointer, `count` an integer and `_marker` empty; the
+// all-zero value is the empty list.
+unsafe impl<T> crate::native::zeroed::Zeroable for List<T> {}
+// SAFETY: `Ref<T>` is `repr(transparent)` over `NonNull<T>`, whose niche makes
+// all-zero bytes `None`.
+unsafe impl<T> crate::native::zeroed::Zeroable for Option<Ref<T>> {}
 
 // Typed interior-mutable view over a `String` field: descriptor leaves are
 // readable, while replacement values are published as a whole.

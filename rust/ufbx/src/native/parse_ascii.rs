@@ -114,17 +114,7 @@ pub(crate) fn ascii_refill(uc: &Context) -> u8 {
                 let new_size: usize = uc.opts_view().read_buffer_size();
                 ufbxi_check_return!(
                     uc,
-                    // SAFETY: growing `uc`'s own paired `read_buffer`/
-                    // `read_buffer_size` growth state through its temp
-                    // allocator (uc construction invariant).
-                    unsafe {
-                        crate::native::allocator::grow_array::<u8>(
-                            uc.ator_tmp_view(),
-                            uc.read_buffer_mut_ptr(),
-                            uc.read_buffer_size_mut_ptr(),
-                            new_size
-                        )
-                    },
+ uc.grow_read_buffer(new_size),
                     b'\0',
                     "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->read_buffer)), (&uc->read_buffer), (&uc->read_buffer_size), (new_size))"
                 );

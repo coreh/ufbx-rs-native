@@ -43,6 +43,7 @@ use crate::native::read::{finalize_mesh, patch_mesh_reals, ref_ptr, update_face_
 use crate::native::scene_process::finalize_mesh_material;
 #[cfg(feature = "subdivision")]
 use crate::native::string_pool::slow_normalize3;
+use crate::native::view::view_project_mut;
 #[cfg(feature = "subdivision")]
 use crate::native::view::view_raw_mut;
 #[cfg(feature = "subdivision")]
@@ -417,7 +418,7 @@ impl MeshView {
     // keeps the concrete `&VertexVec3View` type at existing call sites).
     #[inline(always)]
     pub(crate) fn vertex_position_view(&self) -> &VertexVec3View {
-        unsafe { &*(&raw mut (*self.get()).vertex_position as *mut VertexVec3View) }
+        view_project_mut!(self, vertex_position)
     }
 }
 
@@ -433,7 +434,7 @@ impl SubdivideContext {
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_result(&self) -> crate::native::buf::Buf {
-        unsafe { core::ptr::read(&raw const (*self.get()).result) }
+        view_read!(self, result)
     }
 
     #[inline(always)]
@@ -448,42 +449,36 @@ impl SubdivideContext {
 
     #[inline(always)]
     pub(crate) fn src_mesh_view(&self) -> &MeshView {
-        unsafe { &*(&raw mut (*self.get()).src_mesh as *mut MeshView) }
+        view_project_mut!(self, src_mesh)
     }
 
     #[inline(always)]
     pub(crate) fn dst_mesh_view(&self) -> &MeshView {
-        unsafe { &*(&raw mut (*self.get()).dst_mesh as *mut MeshView) }
+        view_project_mut!(self, dst_mesh)
     }
 
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn result_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).result as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, result)
     }
 
     // `source` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn source_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).source as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, source)
     }
 
     // `tmp` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp)
     }
 
     // `opts` — typed VIEW handle (reinterpret-in-place); leaf accessors on `SubdivideOptsView`.
     #[inline(always)]
     pub(crate) fn opts_view(&self) -> &SubdivideOptsView {
-        // SAFETY: `SubdivideOptsView` is repr(transparent) over the `opts` field's layout,
-        // which lives in this context's outer UnsafeCell; a shared interior-mutable
-        // `&SubdivideOptsView` is sound and asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).opts as *mut SubdivideOptsView) }
+        view_project_mut!(self, opts)
     }
 
     // `src_mesh` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -516,6 +511,23 @@ impl SubdivideContext {
         view_raw_mut!(self, inputs)
     }
 
+    /// C: `ufbxi_grow_array(ator, &inputs, &inputs_cap, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_inputs(&self, n: usize) -> bool {
+        // SAFETY: `inputs`/`inputs_cap` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<SubdivideInput>(
+                self.ator_tmp_view(),
+                self.inputs_mut_ptr(),
+                self.inputs_cap_mut_ptr(),
+                n,
+            )
+        }
+    }
+
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn error_mut_ptr(&self) -> *mut Error {
@@ -526,9 +538,7 @@ impl SubdivideContext {
     // error-form check macros through the SAFE `fail_err`/`fail_err_no_stack`.
     #[inline(always)]
     pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
-        // SAFETY: the context-owned `error` field is interior-mutable arena memory;
-        // `&raw mut` keeps write provenance (never `&T`); borrow of `self` anchors `'a <= self`.
-        unsafe { crate::native::error::ErrorView::from_ptr(&raw mut (*self.get()).error) }
+        view_project_mut!(self, error)
     }
 
     // `dst_mesh` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -546,10 +556,7 @@ impl SubdivideContext {
     // `ator_tmp` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_tmp_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_tmp as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_tmp)
     }
 
     // `ator_result` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -561,10 +568,7 @@ impl SubdivideContext {
     // `ator_result` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_result_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_result as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_result)
     }
 
     // `max_vertex_weights` — scalar value accessor.
@@ -1209,17 +1213,7 @@ pub(crate) fn subdivide_layer(
     let min_inputs: usize = max_sz(32, mesh.max_face_triangles().wrapping_add(2));
     ufbxi_check_err!(
         sc.error_view(),
-        // SAFETY: the three `*_mut_ptr` accessors return `sc`'s own live
-        // allocator/inputs/cap fields, the array-growth contract `grow_array`
-        // requires.
-        unsafe {
-            grow_array::<SubdivideInput>(
-                sc.ator_tmp_view(),
-                sc.inputs_mut_ptr(),
-                sc.inputs_cap_mut_ptr(),
-                min_inputs,
-            )
-        },
+        sc.grow_inputs(min_inputs),
         "ufbxi_grow_array_size((&sc->ator_tmp), sizeof(**(&sc->inputs)), (&sc->inputs), (&sc->inputs_cap), (min_inputs))"
     );
     let mut inputs: *mut SubdivideInput = sc.inputs();
@@ -1668,16 +1662,7 @@ pub(crate) fn subdivide_layer(
                     if cur == end_edge && !split {
                         ufbxi_check_err!(
                             sc.error_view(),
-                            // SAFETY: the `*_mut_ptr` accessors return `sc`'s own
-                            // live allocator/inputs/cap fields per the grow contract.
-                            unsafe {
-                                grow_array::<SubdivideInput>(
-                                    sc.ator_tmp_view(),
-                                    sc.inputs_mut_ptr(),
-                                    sc.inputs_cap_mut_ptr(),
-                                    num_inputs.wrapping_add(1),
-                                )
-                            },
+                            sc.grow_inputs(num_inputs.wrapping_add(1)),
                             "ufbxi_grow_array_size((&sc->ator_tmp), sizeof(**(&sc->inputs)), (&sc->inputs), (&sc->inputs_cap), (num_inputs + 1))"
                         );
                         let f0 = face_value_bytes
@@ -1715,16 +1700,7 @@ pub(crate) fn subdivide_layer(
                     {
                         ufbxi_check_err!(
                             sc.error_view(),
-                            // SAFETY: the `*_mut_ptr` accessors return `sc`'s own
-                            // live allocator/inputs/cap fields per the grow contract.
-                            unsafe {
-                                grow_array::<SubdivideInput>(
-                                    sc.ator_tmp_view(),
-                                    sc.inputs_mut_ptr(),
-                                    sc.inputs_cap_mut_ptr(),
-                                    num_inputs.wrapping_add(2),
-                                )
-                            },
+                            sc.grow_inputs(num_inputs.wrapping_add(2)),
                             "ufbxi_grow_array_size((&sc->ator_tmp), sizeof(**(&sc->inputs)), (&sc->inputs), (&sc->inputs_cap), (num_inputs + 2))"
                         );
                         inputs = sc.inputs();
@@ -3138,17 +3114,8 @@ pub(crate) unsafe fn subdivide_mesh_level(
 
     if result.material_parts().count > 0 {
         let material_parts: &ListView<MeshPart> = result.material_parts_view();
-        // SAFETY: success path only. `material_parts.count` was copied from
-        // the source mesh and `data` is a zeroed push of exactly that many
-        // `MeshPart`s (all-zero is a valid empty part) in the result arena.
-        // The check that follows is C's, on `result->materials.data`
-        // (ufbx.c:29985); this vouch does not cover a failed push here.
-        unsafe {
-            material_parts.set_data(
-                sc.result_view()
-                    .push_zero::<MeshPart>(material_parts.count()),
-            );
-        }
+        // A failed push is not checked here (see below); it leaves the list empty.
+        let _ = material_parts.push_zero(sc.result_view(), material_parts.count());
         // C-parity: upstream checks `result->materials.data` here
         // (ufbx.c:29985), not the freshly pushed `material_parts.data`.
         ufbxi_check_err!(

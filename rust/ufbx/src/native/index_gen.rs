@@ -181,11 +181,7 @@ pub(crate) unsafe fn generate_indices(
     let mut fail = false;
 
     // C: `ufbxi_allocator ator = { 0 };`
-    // SAFETY: all-zero bits are a valid `Allocator` — scalars, raw pointers
-    // (null when zeroed), and the `Option<fn>` callbacks of the nested
-    // `RawAllocatorOpts` (`None` when zeroed, via the null-fn niche), matching
-    // the C zero-initializer.
-    let mut ator: Allocator = unsafe { MaybeUninit::<Allocator>::zeroed().assume_init() };
+    let mut ator: Allocator = crate::native::zeroed::zeroed();
     // SAFETY: `error` is the caller's live working error slot and `ator` is
     // this frame's live, unmoved allocator local. Both carry write-capable
     // provenance for the duration of this function.
@@ -296,11 +292,7 @@ pub(crate) unsafe fn generate_indices(
     }
 
     // C: `ufbxi_map map = { 0 };`
-    // SAFETY: all-zero bits are a valid `Map` — scalars, raw pointers (null when
-    // zeroed), the `bool`s of the nested `Buf` (`false`), and `cmp_fn`
-    // (`Option<CmpFn>`, `None` when zeroed via the null-fn niche), matching the
-    // C zero-initializer.
-    let mut map: Map = unsafe { MaybeUninit::<Map>::zeroed().assume_init() };
+    let mut map: Map = crate::native::zeroed::zeroed();
     // SAFETY: `map` is freshly zeroed and contains no live allocations. The
     // allocator view covers the initialized local, which outlives every use of
     // the map below. The user pointer identifies

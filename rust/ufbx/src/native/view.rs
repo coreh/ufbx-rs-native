@@ -109,6 +109,20 @@ impl<T, M: Mode> View<T, M> {
 }
 
 impl<T> View<T, Mut> {
+    /// Nullable mint: C's `T *x` where NULL is meaningful, as `Option<&View<T>>`.
+    ///
+    /// # Safety
+    /// As for [`View::mint`] when `ptr` is non-null.
+    #[inline(always)]
+    pub(crate) unsafe fn from_ptr_opt<'a>(ptr: *mut T) -> Option<&'a Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: non-null, so the caller's contract applies.
+            Some(unsafe { Self::mint(ptr) })
+        }
+    }
+
     /// Raw pointer to the viewed `T` (for accessor impls).
     #[inline(always)]
     pub(crate) fn get(&self) -> *mut T {
@@ -330,6 +344,23 @@ macro_rules! view_project {
     };
 }
 pub(crate) use view_project;
+
+/// `Mut` counterpart of [`view_project`] through `$self.get()`, for context
+/// handles and views alike. The view's `T` is inferred from the field, so a
+/// projection whose declared return type names a different struct than the
+/// field does not compile (an `as *mut FooView` cast would accept it).
+macro_rules! view_project_mut {
+    ($self:expr, $field:ident) => {
+        // SAFETY: in-place single-field projection; see the macro-level
+        // argument above. `get()` supplies the write-capable provenance.
+        unsafe {
+            $crate::native::view::View::<_, $crate::native::view::Mut>::from_ptr(
+                &raw mut (*$self.get()).$field,
+            )
+        }
+    };
+}
+pub(crate) use view_project_mut;
 
 /// Single-leaf place write through `$self.get()` (write capability is carried
 /// by `get()` existing on the receiver).

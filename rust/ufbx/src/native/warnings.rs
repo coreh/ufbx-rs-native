@@ -21,6 +21,7 @@ use crate::generated::{Error, Warning, WarningType};
 use crate::native::buf::{self, Buf, BufView};
 use crate::native::error::{clean_string_utf8, ufbxi_check_err, vsnprintf, Fail, FailStr};
 use crate::native::printf::PrintArg;
+use crate::native::view::view_project_mut;
 use crate::native::view::{view_raw_mut, view_read, view_write};
 use crate::prelude::List;
 
@@ -62,7 +63,7 @@ pub(crate) type WarningsView = crate::native::view::View<Warnings>;
 impl WarningsView {
     #[inline(always)]
     pub(crate) fn tmp_stack_view(&self) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).tmp_stack as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_stack)
     }
 
     /// Publish the error sink used by warning failure paths.

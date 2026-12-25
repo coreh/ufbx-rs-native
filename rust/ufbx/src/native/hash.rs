@@ -305,6 +305,10 @@ pub(crate) struct Map {
     aa_root: Option<Ref<AaNode>>,
 }
 
+crate::native::zeroed::zeroable_struct! {
+    Map { ator, data_size, items, entries, mask, capacity, size, cmp_fn, cmp_user, aa_buf, aa_root }
+}
+
 // Typed interior-mutable VIEW over an owned `Map` field, reinterpreted in place.
 // Read-only leaf getters for the sites that inspect an owned map's size/items.
 pub(crate) type MapView = crate::native::view::View<Map>;

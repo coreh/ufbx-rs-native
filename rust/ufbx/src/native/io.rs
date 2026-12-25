@@ -18,6 +18,7 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+use crate::native::view::view_project_mut;
 use core::ffi::c_void;
 use core::mem::{size_of, MaybeUninit};
 
@@ -535,17 +536,13 @@ impl FileContext {
     // error-form check macros through the SAFE `fail_err`/`fail_err_no_stack`.
     #[inline(always)]
     pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
-        // SAFETY: the context-owned `error` field lives in `fc`'s `UnsafeCell`
-        // (interior-mutable); `&raw mut` keeps write provenance (never `&T`);
-        // borrow of `self` anchors `'a <= self`.
-        unsafe { crate::native::error::ErrorView::from_ptr(&raw mut (*self.get()).error) }
+        view_project_mut!(self, error)
     }
 
     // `ator` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).ator as *mut crate::native::allocator::AllocatorView) }
+        view_project_mut!(self, ator)
     }
 
     // `parent_ator` — scalar value accessor.

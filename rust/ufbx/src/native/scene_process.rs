@@ -185,6 +185,7 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+use crate::native::view::view_project_mut;
 use core::ffi::c_void;
 use core::mem::{size_of, MaybeUninit};
 use core::ptr;
@@ -207,7 +208,6 @@ use crate::generated::{
     TextureFile, TextureLayer, TextureType, TimeMode, TimeProtocol, TopoEdge, Transform,
     TransformOverride, UvSet, Vec2, Vec3, Vec4, Video, VoidList, WarningType, WrapMode,
 };
-use crate::native::allocator::grow_array;
 use crate::native::api::{
     compute_normals, compute_topology, coordinate_axes_valid, euler_to_quat, find_blob_len,
     find_bool_len as api_find_bool_len, find_int_len as api_find_int_len, find_prop_concat,
@@ -219,6 +219,7 @@ use crate::native::api::{
     EMPTY_STRING, IDENTITY_MATRIX, IDENTITY_QUAT, IDENTITY_TRANSFORM, ZERO_VEC3,
 };
 use crate::native::buf::{buf_clear, buf_free, pop, BufView};
+use crate::native::element::ElementKind;
 use crate::native::error::{
     c_strcmp, memcmp, strcmp, strlen, ufbxi_check, ufbxi_check_err, ufbxi_check_msg,
     ufbxi_snprintf, Fail, EMPTY_CHAR,
@@ -326,10 +327,7 @@ pub(crate) type ElementView = crate::native::view::View<Element>;
 impl crate::native::view::View<Element> {
     #[inline(always)]
     pub(crate) fn props_view(&self) -> &PropsView {
-        // SAFETY: reinterpret the embedded `props` field in place (never a
-        // `&mut`, so writes through the element view do not retag it);
-        // interior-mutable, asserts no validity, correlated to `&self` (<= uc).
-        unsafe { PropsView::from_ptr(&raw mut (*self.get()).props) }
+        view_project_mut!(self, props)
     }
 }
 
@@ -1407,16 +1405,7 @@ pub(crate) fn sort_name_elements(
 ) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the three pointers are `uc`'s own live `ator_tmp` and the
-        // `tmp_arr`/`tmp_arr_size` slots that pair with it.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                name_elems.len().wrapping_mul(size_of::<NameElement>()),
-            )
-        },
+        uc.grow_tmp_arr(name_elems.len().wrapping_mul(size_of::<NameElement>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_name_element)))"
     );
     // SAFETY: `name_elems` carries an initialized `NameElement` run and
@@ -1475,16 +1464,7 @@ pub(crate) fn cmp_node_less<M: crate::native::view::Mode>(
 pub(crate) fn sort_node_ptrs(uc: &Context, nodes: Run<'_, Ref<Node>>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the three pointers are `uc`'s own live `ator_tmp` and the
-        // `tmp_arr`/`tmp_arr_size` slots that pair with it.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                nodes.len().wrapping_mul(size_of::<*mut Node>()),
-            )
-        },
+        uc.grow_tmp_arr(nodes.len().wrapping_mul(size_of::<*mut Node>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_node*)))"
     );
     // SAFETY: `nodes` carries non-null references to live nodes and `tmp_arr` was
@@ -1533,18 +1513,9 @@ pub(crate) fn sort_tmp_material_textures(
 ) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the three pointers are `uc`'s own live `ator_tmp` and the
-        // `tmp_arr`/`tmp_arr_size` slots that pair with it.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                mat_texs
+        uc.grow_tmp_arr(mat_texs
                     .len()
-                    .wrapping_mul(size_of::<TmpMaterialTexture>()),
-            )
-        },
+                    .wrapping_mul(size_of::<TmpMaterialTexture>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_tmp_material_texture)))"
     );
     // SAFETY: `mat_texs` carries an initialized `TmpMaterialTexture` run and
@@ -1616,18 +1587,9 @@ pub(crate) fn sort_connections(
     ufbx_assert!(index < 2);
     ufbxi_check!(
         uc,
-        // SAFETY: the three pointers are `uc`'s own live `ator_tmp` and the
-        // `tmp_arr`/`tmp_arr_size` slots that pair with it.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                connections
+        uc.grow_tmp_arr(connections
                     .len()
-                    .wrapping_mul(size_of::<Connection>()),
-            )
-        },
+                    .wrapping_mul(size_of::<Connection>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_connection)))"
     );
     // SAFETY: `connections` carries the initialized `Connection` run and
@@ -2794,7 +2756,7 @@ pub(crate) fn fetch_dst_element_header<M: Mode>(
     element: &View<Element, M>,
     prop: ConnectionPropKey<'_>,
     src_type: ElementType,
-) -> *mut Element {
+) -> Option<Ref<Element>> {
     let (begin, end) = find_dst_connection_range(element, prop);
     let conns = element.connections_dst_view();
     // C: `ufbxi_for_list(ufbx_connection, conn, conns)`
@@ -2802,27 +2764,28 @@ pub(crate) fn fetch_dst_element_header<M: Mode>(
     while conn_ix < end {
         let conn = conns.at(conn_ix);
         if conn.src_view().type_() == src_type {
-            // C reads the stored ref again for the returned pointer.
-            return conn.src().ptr();
+            return Some(conn.src());
         }
         conn_ix += 1;
     }
-    ptr::null_mut()
+    None
+}
+
+/// [`fetch_dst_element_header`] typed by the element struct instead of its enum.
+#[inline(always)]
+#[must_use]
+fn fetch_dst_ref<T: ElementKind>(
+    element: &View<Element>,
+    prop: ConnectionPropKey<'_>,
+) -> Option<Ref<T>> {
+    fetch_dst_element_header(element, prop, T::TYPE).and_then(Ref::downcast::<T>)
 }
 
 /// Find the first Node source connected to an element's default property.
 #[inline(always)]
 #[must_use]
 fn fetch_dst_node_header(element: &View<Element>) -> Option<Ref<Node>> {
-    let node = fetch_dst_element_header(
-        element,
-        ConnectionPropKey::from_option(None),
-        ElementType::Node,
-    );
-    // SAFETY: the lookup returns null or re-reads a stored scene Ref<Element>
-    // after checking Node; that Ref preserves stable, write-capable whole-object
-    // provenance.
-    unsafe { opt_ref(node.cast::<Node>()) }
+    fetch_dst_ref::<Node>(element, ConnectionPropKey::from_option(None))
 }
 
 /// Find the first Texture source connected to one element header.
@@ -2832,11 +2795,7 @@ fn fetch_dst_texture_header(
     element: &View<Element>,
     prop: ConnectionPropKey<'_>,
 ) -> Option<Ref<Texture>> {
-    let texture = fetch_dst_element_header(element, prop, ElementType::Texture);
-    // SAFETY: the lookup returns null or re-reads a stored scene Ref<Element>
-    // after checking Texture; that Ref preserves stable, write-capable
-    // whole-object provenance.
-    unsafe { opt_ref(texture.cast::<Texture>()) }
+    fetch_dst_ref::<Texture>(element, prop)
 }
 
 /// Find the first destination of `dst_type` connected to one element header.
@@ -2849,7 +2808,7 @@ pub(crate) fn fetch_src_element<M: Mode>(
     element: &View<Element, M>,
     prop: ConnectionPropKey<'_>,
     dst_type: ElementType,
-) -> *mut Element {
+) -> Option<Ref<Element>> {
     let (begin, end) = find_src_connection_range(element, prop);
     let conns = element.connections_src_view();
     // C: `ufbxi_for_list(ufbx_connection, conn, conns)`
@@ -2857,12 +2816,11 @@ pub(crate) fn fetch_src_element<M: Mode>(
     while conn_ix < end {
         let conn = conns.at(conn_ix);
         if conn.dst_view().type_() == dst_type {
-            // C reads the stored ref again for the returned pointer.
-            return conn.dst().ptr();
+            return Some(conn.dst());
         }
         conn_ix += 1;
     }
-    ptr::null_mut()
+    None
 }
 
 // ufbx.c:19202-19214 `ufbxi_fetch_dst_element`
@@ -2877,12 +2835,12 @@ fn fetch_dst_element(
     search_node: bool,
     prop: Option<&[u8]>,
     src_type: ElementType,
-) -> *mut Element {
+) -> Option<Ref<Element>> {
     let prop = ConnectionPropKey::from_option(prop);
 
     loop {
         let found = fetch_dst_element_header(walk.element(), prop, src_type);
-        if !found.is_null() {
+        if found.is_some() {
             return found;
         }
 
@@ -2891,7 +2849,7 @@ fn fetch_dst_element(
         }
     }
 
-    ptr::null_mut()
+    None
 }
 
 /// Find one named Camera endpoint of a StereoCamera.
@@ -2908,10 +2866,7 @@ fn fetch_stereo_camera_endpoint(
         Some(prop),
         ElementType::Camera,
     );
-    // SAFETY: the lookup returns null or re-reads a stored scene Ref<Element>
-    // after checking Camera; that Ref preserves stable, write-capable
-    // whole-object provenance.
-    unsafe { opt_ref(camera.cast::<Camera>()) }
+    camera.and_then(Ref::downcast::<Camera>)
 }
 
 // ufbx.c:19230-19252 `ufbxi_fetch_textures`
@@ -3272,16 +3227,7 @@ pub(crate) fn cmp_anim_prop_less<M: crate::native::view::Mode>(
 pub(crate) fn sort_anim_props(uc: &Context, aprops: Run<'_, AnimProp>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the three pointers are `uc`'s own live `ator_tmp` and the
-        // `tmp_arr`/`tmp_arr_size` slots that pair with it.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                aprops.len().wrapping_mul(size_of::<AnimProp>()),
-            )
-        },
+        uc.grow_tmp_arr(aprops.len().wrapping_mul(size_of::<AnimProp>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_anim_prop)))"
     );
     // SAFETY: `aprops` carries an initialized `AnimProp` run and `tmp_arr` was
@@ -3324,18 +3270,9 @@ pub(crate) fn sort_material_textures(
 ) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the three pointers are `uc`'s own live `ator_tmp` and the
-        // `tmp_arr`/`tmp_arr_size` slots that pair with it.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                textures
+        uc.grow_tmp_arr(textures
                     .len()
-                    .wrapping_mul(size_of::<MaterialTexture>()),
-            )
-        },
+                    .wrapping_mul(size_of::<MaterialTexture>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_material_texture)))"
     );
     // SAFETY: `textures` carries an initialized `MaterialTexture` run and
@@ -3412,18 +3349,9 @@ pub(crate) fn sort_bone_poses(uc: &Context, pose: &View<Pose>) -> Result<(), Fai
     let count: usize = pose.bone_poses_view().count();
     ufbxi_check!(
         uc,
-        // SAFETY: the three pointers are `uc`'s own live `ator_tmp` and the
-        // `tmp_arr`/`tmp_arr_size` slots that pair with it.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                pose.bone_poses_view()
+        uc.grow_tmp_arr(pose.bone_poses_view()
                     .count()
-                    .wrapping_mul(size_of::<BonePose>()),
-            )
-        },
+                    .wrapping_mul(size_of::<BonePose>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (pose->bone_poses.count * sizeof(ufbx_bone_pose)))"
     );
     // SAFETY: `bone_poses` is the pose's own `count`-element array and `tmp_arr`
@@ -3460,17 +3388,8 @@ pub(crate) unsafe fn sort_skin_weights(
 ) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the three pointers are `uc`'s own live `ator_tmp` and the
-        // `tmp_arr`/`tmp_arr_size` slots that pair with it.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                skin.max_weights_per_vertex()
-                    .wrapping_mul(size_of::<SkinWeight>()),
-            )
-        },
+        uc.grow_tmp_arr(skin.max_weights_per_vertex()
+                    .wrapping_mul(size_of::<SkinWeight>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (skin->max_weights_per_vertex * sizeof(ufbx_skin_weight)))"
     );
 
@@ -3519,18 +3438,9 @@ pub(crate) fn sort_blend_keyframes(
 ) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the three pointers are `uc`'s own live `ator_tmp` and the
-        // `tmp_arr`/`tmp_arr_size` slots that pair with it.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                keyframes
+        uc.grow_tmp_arr(keyframes
                     .len()
-                    .wrapping_mul(size_of::<BlendKeyframe>()),
-            )
-        },
+                    .wrapping_mul(size_of::<BlendKeyframe>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_blend_keyframe)))"
     );
     // SAFETY: `keyframes` carries an initialized `BlendKeyframe` run and
@@ -5918,10 +5828,7 @@ pub(crate) fn finalize_shader_texture<'a>(
             // Use `uc->tmp_arr` to store the texture inputs so we can search them while we insert new ones.
             ufbxi_check!(
                 uc,
-                grow_array::<u8>(
-                    uc.ator_tmp_view(),
-                    uc.tmp_arr_mut_ptr(),
-                    uc.tmp_arr_size_mut_ptr(),
+                uc.grow_tmp_arr(
                     (*shader.get())
                         .inputs
                         .count
@@ -6331,16 +6238,7 @@ unsafe fn deduplicate_textures(
 
     ufbxi_check!(
         uc,
-        // SAFETY: the three pointers are `uc`'s own live `ator_tmp` and the
-        // `tmp_arr`/`tmp_arr_size` slots that pair with it.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                count.wrapping_mul(size_of::<OrderedTexture>()),
-            )
-        },
+        uc.grow_tmp_arr(count.wrapping_mul(size_of::<OrderedTexture>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_ordered_texture)))"
     );
 
@@ -6866,18 +6764,7 @@ pub(crate) unsafe fn flip_attrib_winding(
             unsafe { indices.set_data(uc.tmp_mesh_consecutive_indices()) };
             return Ok(());
         }
-        // SAFETY: `result_mut_ptr` is `uc`'s own live result buffer, and
-        // `indices`' `data`/`count` describe the consecutive-index run being
-        // copied. The list keeps that count, and the data becomes a fresh
-        // initialized copy of exactly `count` indices in the result buffer
-        // (scene lifetime); a null copy is rejected by the check below.
-        unsafe {
-            indices.set_data(
-                uc.result_view()
-                    .push_copy_raw::<u32>(indices.count(), indices.data()),
-            )
-        };
-        ufbxi_check!(uc, !indices.data().is_null(), "indices->data");
+        ufbxi_check!(uc, indices.push_dup(uc.result_view()), "indices->data");
         // The push above is the fresh non-null result-arena run.
         uc.set_tmp_mesh_consecutive_indices(indices.data() as *mut u32);
     }
@@ -6979,16 +6866,7 @@ pub(crate) fn flip_winding(uc: &Context, mesh: &View<Mesh>) -> Result<(), Fail> 
     if mesh.edges().count > 0 {
         ufbxi_check!(
             uc,
-            // SAFETY: the three `uc` accessors hand out `uc`'s own tmp allocator
-            // and tmp-array header.
-            unsafe {
-                grow_array::<u8>(
-                    uc.ator_tmp_view(),
-                    uc.tmp_arr_mut_ptr(),
-                    uc.tmp_arr_size_mut_ptr(),
-                    mesh.num_indices().wrapping_add(1).wrapping_mul(size_of::<u32>()),
-                )
-            },
+            uc.grow_tmp_arr(mesh.num_indices().wrapping_add(1).wrapping_mul(size_of::<u32>())),
             "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), ((mesh->num_indices + 1) * sizeof(uint32_t)))"
         );
         // C: `uint32_t *index_mapping = (uint32_t*)uc->tmp_arr + 1;` — the
@@ -7535,16 +7413,7 @@ pub(crate) fn absolute_to_relative_path(
 
     ufbxi_check!(
         uc,
-        // SAFETY: the three `uc` accessors hand out `uc`'s own tmp allocator and
-        // tmp-array header.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                max_length,
-            )
-        },
+        uc.grow_tmp_arr(max_length),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (max_length))"
     );
     // SAFETY: the grow above sized `uc`'s own tmp array to at least
@@ -7703,16 +7572,7 @@ pub(crate) unsafe extern "C" fn file_content_less(
 pub(crate) fn sort_file_contents(uc: &Context, content: Run<'_, FileContent>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the three `uc` accessors hand out `uc`'s own tmp allocator and
-        // tmp-array header.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                content.len().wrapping_mul(size_of::<FileContent>()),
-            )
-        },
+        uc.grow_tmp_arr(content.len().wrapping_mul(size_of::<FileContent>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_file_content)))"
     );
     // SAFETY: `content` carries a live, initialized `FileContent` run and the
@@ -8768,33 +8628,19 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
         }
 
         if !uc.opts_view().skip_skin_vertices() {
-            // SAFETY: the data is a fresh zeroed `num_vertices`-element push on
-            // uc's result buffer (scene lifetime); zeroed `ufbx_skin_vertex`es
-            // are valid values, and a null push is rejected by the check below.
-            unsafe {
-                skin_view.vertices_view().set_count(num_vertices);
-                skin_view
-                    .vertices_view()
-                    .set_data(uc.result_view().push_zero::<SkinVertex>(num_vertices));
-            }
             ufbxi_check!(
                 uc,
-                !skin_view.vertices_view().data().is_null(),
+                skin_view
+                    .vertices_view()
+                    .push_zero(uc.result_view(), num_vertices),
                 "skin->vertices.data"
             );
 
-            // SAFETY: the data is a fresh zeroed `total_weights`-element push
-            // on uc's result buffer (scene lifetime); zeroed `ufbx_skin_weight`s
-            // are valid values, and a null push is rejected by the check below.
-            unsafe {
-                skin_view.weights_view().set_count(total_weights);
-                skin_view
-                    .weights_view()
-                    .set_data(uc.result_view().push_zero::<SkinWeight>(total_weights));
-            }
             ufbxi_check!(
                 uc,
-                !skin_view.weights_view().data().is_null(),
+                skin_view
+                    .weights_view()
+                    .push_zero(uc.result_view(), total_weights),
                 "skin->weights.data"
             );
 
@@ -8927,15 +8773,10 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             b"ChannelName",
             EMPTY_STRING.0,
         ));
-        // SAFETY: the fetched pointer is null or a live `ufbx_cache_file`, as
-        // pinned by the requested element type; the scene arena outlives it.
-        deformer_view.set_file(unsafe {
-            opt_ref(fetch_dst_element_header(
-                deformer_view.element(),
-                ConnectionPropKey::from_option(None),
-                ElementType::CacheFile,
-            ) as *mut CacheFile)
-        });
+        deformer_view.set_file(fetch_dst_ref::<CacheFile>(
+            deformer_view.element(),
+            ConnectionPropKey::from_option(None),
+        ));
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_cache_file, p_cache, uc->scene.cache_files)`
@@ -9031,19 +8872,11 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                     if i == 0 {
                         // Duplicate `index_data` for modification if we retain DOM
                         if uc.opts_view().retain_dom() {
-                            // SAFETY: `result_view()` is `uc`'s own live result
-                            // buffer, and `full_weights`'s `count`/`data` describe
-                            // the weight run being copied. The list keeps that
-                            // count and the data becomes the fresh initialized
-                            // copy of exactly `count` weights (scene lifetime); a
-                            // null copy is rejected by the check below.
-                            unsafe {
-                                full_weights.set_data(uc.result_view().push_copy_raw::<Real>(
-                                    full_weights.count(),
-                                    full_weights.data(),
-                                ))
-                            };
-                            ufbxi_check!(uc, !full_weights.data().is_null(), "full_weights->data");
+                            ufbxi_check!(
+                                uc,
+                                full_weights.push_dup(uc.result_view()),
+                                "full_weights->data"
+                            );
                         }
                         // C: `ufbxi_for_list(ufbx_real, p_weight, *full_weights)`
                         for weight_ix in 0..full_weights.count() {
@@ -9250,21 +9083,11 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                 let num_parts: usize = max_sz(mesh.materials().count, 1);
                 let material_parts = mesh.material_parts_view();
                 // `result_view()` is `uc`'s own result buffer.
-                // SAFETY: the data is a fresh zeroed `num_parts`-element push on
-                // uc's result buffer (scene lifetime); a null push is rejected by
-                // the check below before the count is raised. Zeroed
-                // `ufbx_mesh_part`s are valid values (empty lists).
-                unsafe {
-                    material_parts.set_data(uc.result_view().push_zero::<MeshPart>(num_parts))
-                };
                 ufbxi_check!(
                     uc,
-                    !material_parts.data().is_null(),
+                    material_parts.push_zero(uc.result_view(), num_parts),
                     "mesh->material_parts.data"
                 );
-                // SAFETY: see the `set_data` above; the run holds `num_parts`
-                // zeroed parts.
-                unsafe { material_parts.set_count(num_parts) };
             }
 
             if mesh.materials().count <= 1 {
@@ -9401,16 +9224,15 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
         finalize_nurbs_basis(uc, surface.basis_u())?;
         finalize_nurbs_basis(uc, surface.basis_v())?;
 
-        // SAFETY: the fetched destination is null or a live `ufbx_material`, as
-        // established by the checked source element type.
-        surface.set_material(unsafe {
-            opt_ref(fetch_dst_element(
+        surface.set_material(
+            fetch_dst_element(
                 ElementNodeWalk::from_nurbs_surface(surface),
                 true,
                 None,
                 ElementType::Material,
-            ) as *mut Material)
-        });
+            )
+            .and_then(Ref::downcast::<Material>),
+        );
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_anim_stack, p_stack, uc->scene.anim_stacks)`
@@ -9696,15 +9518,14 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
     let materials: &RefListView<Material> = uc.scene_view().materials_view();
     for material_ix in 0..materials.count() {
         let material: &MaterialView = materials.at(material_ix);
-        // SAFETY: the fetched pointer is null or a live `ufbx_shader`, as pinned
-        // by the requested element type; the scene arena outlives it.
-        material.set_shader(unsafe {
-            opt_ref(fetch_src_element(
+        material.set_shader(
+            fetch_src_element(
                 material.element(),
                 ConnectionPropKey::from_option(None),
                 ElementType::Shader,
-            ) as *mut Shader)
-        });
+            )
+            .and_then(Ref::downcast::<Shader>),
+        );
 
         // C `strcmp` over the material's interned `shading_model_name`, whose
         // bytes are NUL-terminated at `length` (see the shader loop above).
@@ -10007,15 +9828,10 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             texture.set_uv_set(EMPTY_STRING.0);
         }
 
-        // SAFETY: the fetched pointer is null or a live `ufbx_video`, as pinned
-        // by the requested element type; the scene arena outlives it.
-        texture.set_video(unsafe {
-            opt_ref(fetch_dst_element_header(
-                texture.element(),
-                ConnectionPropKey::from_option(None),
-                ElementType::Video,
-            ) as *mut Video)
-        });
+        texture.set_video(fetch_dst_ref::<Video>(
+            texture.element(),
+            ConnectionPropKey::from_option(None),
+        ));
         if let Some(texture_video) = texture.video() {
             let texture_video: &View<Video> = texture_video.view();
             texture.set_content(texture_video.content());
@@ -10163,16 +9979,10 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
     for node_ix in 0..scene_selection_nodes.count() {
         let node: &View<SelectionNode> = scene_selection_nodes.at(node_ix);
         node.set_target_node(fetch_dst_node_header(node.element()));
-        // SAFETY: the lookup returns null or re-reads a stored scene Ref<Element>
-        // after checking Mesh; that Ref preserves stable, write-capable
-        // whole-object provenance.
-        node.set_target_mesh(unsafe {
-            opt_ref(fetch_dst_element_header(
-                node.element(),
-                ConnectionPropKey::from_option(None),
-                ElementType::Mesh,
-            ) as *mut Mesh)
-        });
+        node.set_target_mesh(fetch_dst_ref::<Mesh>(
+            node.element(),
+            ConnectionPropKey::from_option(None),
+        ));
         // C: `if (!node->target_mesh && node->target_node) ... else if
         // (!node->target_node && node->target_mesh && node->target_mesh->instances.count > 0)`
         match (node.target_mesh(), node.target_node()) {
@@ -12191,9 +12001,7 @@ pub(crate) fn update_initial_clusters(scene_view: &SceneView) {
         } else {
             // C: `ufbx_transform root_transform;` — every member is written
             // below before the first read.
-            // SAFETY: `ufbx_transform` is a plain struct of `ufbx_real` fields,
-            // for which the all-zero bit pattern is a valid value.
-            let mut root_transform: Transform = unsafe { core::mem::zeroed() };
+            let mut root_transform: Transform = crate::native::zeroed::zeroed();
             root_transform.translation = ZERO_VEC3;
             root_transform.rotation = metadata.root_rotation();
             root_transform.scale.x = metadata.root_scale();
@@ -12258,52 +12066,48 @@ pub(crate) fn update_initial_clusters(scene_view: &SceneView) {
         // C: `ufbx_skin_cluster *cluster = *p_cluster;`
         let cluster: &View<SkinCluster> = skin_clusters.at(i);
 
-        let skin: *mut SkinDeformer = fetch_src_element(
+        let skin: Option<Ref<SkinDeformer>> = fetch_src_element(
             cluster.element(),
             ConnectionPropKey::from_option(None),
             ElementType::SkinDeformer,
-        ) as *mut SkinDeformer;
-        if skin.is_null() {
+        )
+        .and_then(Ref::downcast);
+        let Some(skin) = skin else {
             continue;
-        }
-        // SAFETY: `skin` is non-null here and was resolved from the cluster's own
-        // connections, so it points to a live, initialized `ufbx_skin_deformer`
-        // in the scene's arena, which carries write-capable provenance.
-        let skin_view: &View<SkinDeformer> = unsafe { View::<SkinDeformer>::from_ptr(skin) };
+        };
+        let skin_view: &View<SkinDeformer> = skin.view();
 
-        let mut node: *mut Node = fetch_src_element(
+        let mut node: Option<&View<Node>> = fetch_src_element(
             skin_view.element(),
             ConnectionPropKey::from_option(None),
             ElementType::Node,
-        ) as *mut Node;
-        if node.is_null() {
-            let mesh: *mut Mesh = fetch_src_element(
+        )
+        .and_then(Ref::downcast::<Node>)
+        .map(Ref::view);
+        if node.is_none() {
+            let mesh: Option<Ref<Mesh>> = fetch_src_element(
                 skin_view.element(),
                 ConnectionPropKey::from_option(None),
                 ElementType::Mesh,
-            ) as *mut Mesh;
+            )
+            .and_then(Ref::downcast);
             // C: `mesh->instances` — the `ufbx_mesh` element-header union view
             // (ufbx.h), which the generated struct keeps as `element.instances`.
-            if !mesh.is_null() {
-                // SAFETY: `mesh` is non-null (checked), so it points to a live,
-                // initialized `ufbx_mesh` in the arena that anchors a mesh view.
-                let mesh_view: &View<Mesh> = unsafe { View::<Mesh>::from_ptr(mesh) };
+            if let Some(mesh) = mesh {
+                let mesh_view: &View<Mesh> = mesh.view();
                 let instances: &View<RefList<Node>> = mesh_view.element().instances_view();
                 if instances.count() > 0 {
                     // C: `node = mesh->instances.data[0];`
-                    node = instances.at(0).get();
+                    node = Some(instances.at(0));
                 }
             }
         }
-        if node.is_null() {
-            continue;
-        }
 
         // Normalize to the non-helper node
-        // SAFETY: `node` is non-null here and was resolved from the scene's own
-        // element graph, so it points to a live, initialized `ufbx_node` in the
-        // scene's arena, which carries write-capable provenance.
-        let mut node_view: &View<Node> = unsafe { View::<Node>::from_ptr(node) };
+        // C: `if (!node) continue;`
+        let Some(mut node_view) = node else {
+            continue;
+        };
         if node_view.is_geometry_transform_helper() {
             // C: `node = node->parent;`
             // A geometry transform helper is always created as a child of

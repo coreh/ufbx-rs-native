@@ -1,0 +1,135 @@
+//! Rust-port infrastructure (not a ufbx.c section): C's `T x = { 0 };` and
+//! `memset(&x, 0, sizeof(x))` as a safe expression.
+//!
+//! [`Zeroable`] marks the types whose all-zero bytes are a valid value, and
+//! [`zeroed`] is the one place that materializes them. For structs the claim is
+//! not taken on trust: `zeroable_struct!` destructures the type exhaustively
+//! and requires every field to be `Zeroable`, so a field added by an upstream
+//! sync either is covered or stops the build. Enums name the variant they
+//! expect at discriminant zero, checked at compile time.
+
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+
+use crate::generated::*;
+use crate::native::allocator::Allocator;
+use crate::native::buf::Buf;
+use crate::native::parse::ElementInfo;
+use crate::prelude::InlineBuf;
+
+/// # Safety
+/// A value of `Self` whose every byte is zero must be a valid value. Implement
+/// it for structs through [`zeroable_struct`], which proves that per field.
+pub(crate) unsafe trait Zeroable: Sized {}
+
+/// C: `T x = { 0 };`
+#[inline(always)]
+pub(crate) const fn zeroed<T: Zeroable>() -> T {
+    // SAFETY: all-zero bytes are a valid `T` (`Zeroable`).
+    unsafe { core::mem::zeroed() }
+}
+
+/// Compile-time witness used by [`zeroable_struct`].
+pub(crate) const fn assert_zeroable<T: Zeroable>(_: &T) {}
+
+/// Implement [`Zeroable`] for structs, field by field. Invoke it where all the
+/// fields are visible. Tuple structs spell their fields `{ 0: name }`.
+macro_rules! zeroable_struct {
+    ($($ty:ident { $($field:tt $(: $name:ident)?),* $(,)? })*) => {$(
+        const _: () = {
+            // An exhaustive pattern (no `..`): a missing field is an error.
+            #[allow(dead_code)]
+            fn check(value: &$ty) {
+                let $ty { $($field $(: $name)?),* } = value;
+                $($crate::native::zeroed::zeroable_struct!(@field $field $($name)?);)*
+            }
+        };
+        // SAFETY: `check` above type-checks only if every field is `Zeroable`,
+        // and a struct is valid when all its fields are.
+        unsafe impl $crate::native::zeroed::Zeroable for $ty {}
+    )*};
+    (@field $field:ident) => { $crate::native::zeroed::assert_zeroable($field) };
+    (@field $field:tt $name:ident) => { $crate::native::zeroed::assert_zeroable($name) };
+}
+pub(crate) use zeroable_struct;
+
+macro_rules! zeroable_scalar {
+    ($($ty:ty),* $(,)?) => {$(
+        // SAFETY: zero is a valid value of every integer, float and `bool`.
+        unsafe impl Zeroable for $ty {}
+    )*};
+}
+zeroable_scalar!(bool, i8, i16, i32, i64, u8, u16, u32, u64, usize, f32, f64);
+
+macro_rules! zeroable_enum {
+    ($($ty:ident::$zero:ident),* $(,)?) => {$(
+        const _: () = assert!($ty::$zero as u32 == 0);
+        // SAFETY: discriminant zero is the variant asserted above.
+        unsafe impl Zeroable for $ty {}
+    )*};
+}
+zeroable_enum!(ErrorType::None, MirrorAxis::None, PropType::Unknown);
+
+macro_rules! zeroable_flags {
+    ($($ty:ident),* $(,)?) => {$(
+        const _: () = assert!(size_of::<$ty>() == size_of::<u32>());
+        // SAFETY: a `repr(transparent)` wrapper over `u32` (the generator's
+        // `emit_flag` shape), valid for any bits.
+        unsafe impl Zeroable for $ty {}
+    )*};
+}
+zeroable_flags!(PropFlags, BakedKeyFlags);
+
+macro_rules! zeroable_fn {
+    ($(($($arg:ident),*))*) => {$(
+        // SAFETY: the null-pointer niche makes all-zero bytes `None`.
+        unsafe impl<R, $($arg),*> Zeroable for Option<unsafe extern "C" fn($($arg),*) -> R> {}
+    )*};
+}
+zeroable_fn!((A)(A, B)(A, B, C)(A, B, C, D)(A, B, C, D, E));
+
+// SAFETY: a null raw pointer is a valid value.
+unsafe impl<T> Zeroable for *const T {}
+// SAFETY: a null raw pointer is a valid value.
+unsafe impl<T> Zeroable for *mut T {}
+// SAFETY: an array is valid when all its elements are.
+unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
+// SAFETY: a tuple is valid when all its elements are.
+unsafe impl<A: Zeroable, B: Zeroable> Zeroable for (A, B) {}
+// SAFETY: a tuple is valid when all its elements are.
+unsafe impl<A: Zeroable, B: Zeroable, C: Zeroable> Zeroable for (A, B, C) {}
+// SAFETY: `MaybeUninit` is valid for any bytes.
+unsafe impl<T> Zeroable for MaybeUninit<T> {}
+// SAFETY: `UnsafeCell` has the validity of its content.
+unsafe impl<T: Zeroable> Zeroable for UnsafeCell<T> {}
+
+zeroable_struct! {
+    Vec3 { x, y, z }
+    Vec4 { x, y, z, w }
+    Quat { x, y, z, w }
+    Matrix { m00, m10, m20, m01, m11, m21, m02, m12, m22, m03, m13, m23 }
+    Transform { translation, rotation, scale }
+    Prop { name, _internal_key, type_, flags, value_str, value_blob, value_int, value_vec4 }
+    Props { props, num_animated, defaults }
+    PropOverride { element_id, _internal_key, prop_name, value, value_str, value_int }
+    ErrorFrame { source_line, function, description }
+    Error { type_, description, stack_size, stack, info_length, info_buf }
+    BakedVec3 { time, value, flags }
+    RawAllocator { alloc_fn, realloc_fn, free_fn, free_allocator_fn, user }
+    RawAllocatorOpts { allocator, memory_limit, allocation_limit, huge_threshold, max_chunk_size }
+    RawStream { read_fn, skip_fn, size_fn, close_fn, user }
+    RawVertexStream { data, vertex_count, vertex_size }
+    RawOpenFileCb { fn_, user }
+    RawOpenFileOpts { _begin_zero, allocator, filename_null_terminated, _end_zero }
+    RawGeometryCacheOpts { _begin_zero, temp_allocator, result_allocator, open_file_cb, frames_per_second, mirror_axis, use_scale_factor, scale_factor, _end_zero }
+    RawGeometryCacheDataOpts { _begin_zero, open_file_cb, additive, use_weight, weight, ignore_transform, _end_zero }
+    MeshPart { index, num_faces, num_triangles, num_empty_faces, num_point_faces, num_line_faces, face_indices }
+    SkinVertex { weight_begin, num_weights, dq_weight }
+    SkinWeight { cluster_index, weight }
+    Allocator { error, current_size, max_size, num_allocs, max_allocs, huge_size, chunk_max, ator, name }
+    Buf { ator, chunks, pos, size, num_items, pushed_size, unordered, clearable }
+    ElementInfo { fbx_id, name, props, dom_node }
+}
+
+// SAFETY: the content is `MaybeUninit`, valid for any bytes.
+unsafe impl<T> Zeroable for InlineBuf<T> {}

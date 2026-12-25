@@ -31,6 +31,8 @@ use crate::native::platform::{math, max_real, min_real, stable_sort, ufbxi_ignor
 #[cfg(feature = "triangulation")]
 use crate::native::string_pool::{distsq2, dot3, length3, mul3, slow_normalized_cross3};
 #[cfg(feature = "triangulation")]
+use crate::native::view::view_project_mut;
+#[cfg(feature = "triangulation")]
 use crate::native::view::{view_raw_mut, view_read};
 use crate::native::view::{view_read_shared, view_write, Const, Mode, Run, View};
 #[cfg(feature = "triangulation")]
@@ -102,18 +104,16 @@ impl NgonContext {
     // `face`/`cur_face` (Face) — typed VIEW handles (reinterpret-in-place).
     #[inline(always)]
     pub(crate) fn face_view(&self) -> &FaceView {
-        unsafe { &*(&raw mut (*self.get()).face as *mut FaceView) }
+        view_project_mut!(self, face)
     }
     #[inline(always)]
     pub(crate) fn cur_face_view(&self) -> &FaceView {
-        unsafe { &*(&raw mut (*self.get()).cur_face as *mut FaceView) }
+        view_project_mut!(self, cur_face)
     }
     // `positions` (VertexVec3) — typed VIEW handle; reuse the shared VertexVec3View.
     #[inline(always)]
     pub(crate) fn positions_view(&self) -> &crate::native::subdivision::VertexVec3View {
-        unsafe {
-            &*(&raw mut (*self.get()).positions as *mut crate::native::subdivision::VertexVec3View)
-        }
+        view_project_mut!(self, positions)
     }
     // `face`/`cur_face` (Copy `Face`) / `cur_axis_dir` (Copy `Vec3`) — value getter/setter.
     #[inline(always)]

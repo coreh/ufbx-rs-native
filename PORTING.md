@@ -522,6 +522,20 @@ bind). The goal is not a zero unsafe count — it is that every residual
   format string) —
   safety theater (safe signature, unchecked deref inside) is worse than a
   declared obligation.
+- **C-shaped operations have safe spellings; reach for these first**:
+  - `T x = { 0 };` / `memset(&x, 0, sizeof(x))` → `zeroed()`
+    (`native/zeroed.rs`). A new struct opts in with `zeroable_struct!`, which
+    checks every field at compile time.
+  - `ufbxi_push_element(uc, info, T, E)` → `push_element::<T>(uc, info)`, and
+    `(T*)element` after a type test → `Ref::downcast::<T>()`. `ElementKind`
+    (`native/element.rs`) ties each struct to its enum value.
+  - `list.count = n; list.data = ufbxi_push_zero/push_copy(...); check(list.data)`
+    → `check(list_view.push_zero(buf, n))` / `push_copy` / `push_dup`.
+  - `ufbxi_grow_array(ator, &ctx->arr, &ctx->cap, n)` → the context's
+    `grow_<slot>(n)` method, which owns the pointer/capacity pairing.
+  - A nested-struct accessor on a context view → `view_project_mut!`.
+- **Never assign through a getter.** `view.list().count = n` compiles and
+  writes to a temporary copy. Use the setter or the `_view()` projection.
 - **Unsafe scope shrinks progressively**: function-wide `unsafe` gives way to
   per-cluster blocks, then per-operation blocks — and an `unsafe fn` whose
   obligations have all been discharged (params became borrows, body ops became

@@ -144,11 +144,11 @@ use crate::native::scene_process::{
     get_transform, mul_quat, AnimImp, ConnectionPropKey,
 };
 use crate::native::string_pool as sp;
+use crate::native::string_pool::dot3;
 use crate::native::string_pool::{
     add3, concat_str_cmp, cross3, get_concat_key, length3, lerp3, mul3, normalize3, safe_string,
     str_equal, str_less, sub3, ConcatParts, DEG_TO_RAD_DOUBLE, DPI, ONE_VEC3, RAD_TO_DEG_DOUBLE,
 };
-use crate::native::string_pool::dot3;
 use crate::native::topology::is_edge_smooth;
 use crate::prelude::as_f64;
 use crate::prelude::{Blob, List, OpenFileContext, Real, Ref, String, ThreadPoolContext};
@@ -745,9 +745,7 @@ pub(crate) unsafe fn load_stdio_prefix(
         return Ok(core::ptr::null_mut());
     }
     // C: `ufbx_stream stream = { 0 };`
-    // SAFETY: `RawStream` is a plain-data struct of pointers and integers, so the
-    // all-zero bit pattern is a valid (null callbacks, null user) value.
-    let mut stream: RawStream = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut stream: RawStream = crate::native::zeroed::zeroed();
     // SAFETY: `stream` is the fresh zeroed out-stream and `file_void` is the
     // caller's live `FILE*` handle (non-null, checked above).
     unsafe { stdio_init(&raw mut stream, file_void, false) };
@@ -1119,6 +1117,7 @@ pub(crate) fn get_prop_element_view<ME: Mode, MP: Mode>(
         ConnectionPropKey::from_nullable_string(prop_name),
         type_,
     )
+    .map_or(core::ptr::null_mut(), |elem| elem.ptr())
 }
 
 // Raw adapter retaining the C entry point's pointer validation and C-string
@@ -1158,6 +1157,7 @@ pub(crate) unsafe fn get_prop_element(
     // fixed `Element` header.
     let element = unsafe { View::<Element, Const>::from_ptr(element) };
     fetch_dst_element_header(element, ConnectionPropKey::from_option(prop_name), type_)
+        .map_or(core::ptr::null_mut(), |elem| elem.ptr())
 }
 
 // ufbx.c:30859-30867 `ufbx_find_prop_element_len`
@@ -1176,7 +1176,8 @@ pub(crate) fn find_prop_element_len<M: Mode>(
             element,
             ConnectionPropKey::from_string(prop.name_view()),
             type_,
-        ),
+        )
+        .map_or(core::ptr::null_mut(), |elem| elem.ptr()),
         None => core::ptr::null_mut(),
     }
 }
@@ -1251,9 +1252,7 @@ pub(crate) fn find_anim_props<M: Mode>(
     // `PhantomData` marker, so the C aggregate initializer becomes a zeroed
     // value with both public fields written (same shape as
     // `find_shader_prop_bindings_len` below).
-    // SAFETY: `List<AnimProp>` is a raw pointer, a `usize` and a zero-sized
-    // `PhantomData`, so the all-zero bit pattern is a valid (null, empty) value.
-    let mut result: List<AnimProp> = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut result: List<AnimProp> = crate::native::zeroed::zeroed();
     result.data = core::ptr::null();
     result.count = 0;
     ufbx_assert!(layer.is_some());
@@ -1644,9 +1643,7 @@ pub(crate) fn evaluate_prop_flags_len_view(
         result = unsafe { *found.as_ptr() };
     } else {
         // C: `memset(&result, 0, sizeof(result));`
-        // SAFETY: `Prop` is a plain-data struct of pointers, spans and scalars,
-        // so the all-zero bit pattern is a valid value (C `memset(&result, 0)`).
-        result = unsafe { MaybeUninit::zeroed().assume_init() };
+        result = crate::native::zeroed::zeroed();
         result.name.data = name.data;
         result.name.length = name.bytes.len();
         result._internal_key = get_name_key(name.bytes);
@@ -1754,9 +1751,7 @@ pub(crate) unsafe fn evaluate_props_flags(
     flags: u32,
 ) -> Props {
     // C: `ufbx_props ret = { NULL };`
-    // SAFETY: `Props` is a plain-data struct of pointers and counts, so the
-    // all-zero bit pattern is a valid (null, empty) value.
-    let mut ret: Props = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut ret: Props = crate::native::zeroed::zeroed();
     if element.is_null() {
         return ret;
     }
@@ -2834,9 +2829,7 @@ pub(crate) fn find_shader_prop_bindings_len<M: Mode>(
     // carries a private `PhantomData` marker, so the C aggregate initializer
     // becomes a zeroed value with both public fields written (same shape as
     // `native::scene_process::find_dst_connections`).
-    // SAFETY: an all-zero bit pattern is a valid `List<ShaderPropBinding>` (raw
-    // data pointer plus `usize` count and a zero-size `PhantomData` marker).
-    let mut bindings: List<ShaderPropBinding> = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut bindings: List<ShaderPropBinding> = crate::native::zeroed::zeroed();
     bindings.data = core::ptr::null();
     bindings.count = 0;
 
@@ -2981,9 +2974,7 @@ pub(crate) fn quat_slerp(a: Quat, mut b: Quat, t: Real) -> Quat {
     let rcp_len: f64 = 1.0 / math::sqrt(x * x + y * y + z * z + w * w);
 
     // C: `ufbx_quat ret;` — all four fields are written below.
-    // SAFETY: `Quat` is POD (four `Real`s); the all-zero bit pattern is valid
-    // and every field is overwritten before `ret` is read.
-    let mut ret: Quat = unsafe { core::mem::zeroed() };
+    let mut ret: Quat = crate::native::zeroed::zeroed();
     ret.x = (x * rcp_len) as Real;
     ret.y = (y * rcp_len) as Real;
     ret.z = (z * rcp_len) as Real;
@@ -3000,9 +2991,7 @@ pub(crate) fn quat_rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
     let xz: Real = q.x * v.z - q.z * v.x;
     let yz: Real = q.y * v.z - q.z * v.y;
     // C: `ufbx_vec3 r;` — every field is written below before the return.
-    // SAFETY: `Vec3` is POD (three `Real`s); the all-zero bit pattern is valid
-    // and every field is overwritten before `r` is read.
-    let mut r: Vec3 = unsafe { core::mem::zeroed() };
+    let mut r: Vec3 = crate::native::zeroed::zeroed();
     r.x = 2.0 * (q.w * yz + q.y * xy + q.z * xz) + v.x;
     r.y = 2.0 * (-(q.x * xy) - q.w * xz + q.z * yz) + v.y;
     r.z = 2.0 * (-(q.x * xz) - q.y * yz + q.w * xy) + v.z;
@@ -3026,9 +3015,7 @@ pub(crate) fn euler_to_quat(v: Vec3, order: RotationOrder) -> Quat {
     let cz: f64 = math::cos(vz);
     let sz: f64 = math::sin(vz);
     // C: `ufbx_quat q;` — every arm below writes all four fields.
-    // SAFETY: `Quat` is POD (four `Real`s); the all-zero bit pattern is valid
-    // and every arm overwrites all four fields before `q` is read.
-    let mut q: Quat = unsafe { core::mem::zeroed() };
+    let mut q: Quat = crate::native::zeroed::zeroed();
 
     // Generated by `misc/gen_rotation_order.py`
     match order {
@@ -3227,8 +3214,7 @@ pub(crate) fn matrix_mul<MA: Mode, MB: Mode>(a: &View<Matrix, MA>, b: &View<Matr
 
     // C: `ufbx_matrix dst;` — every field is written below before the return,
     // so the zero-fill is inert (upstream carries no `// ufbxi_uninit` marker).
-    // SAFETY: an all-zero bit pattern is a valid `Matrix` (all `Real` fields).
-    let mut dst: Matrix = unsafe { core::mem::zeroed() };
+    let mut dst: Matrix = crate::native::zeroed::zeroed();
 
     // SAFETY: both views root live initialized matrices; every field read below
     // is one of their own `mNN` fields.
@@ -3280,14 +3266,12 @@ pub(crate) fn matrix_invert<M: Mode>(m: &View<Matrix, M>) -> Matrix {
     // C: `ufbx_matrix r;` — the early-out arm `memset`s it and the fall-through
     // arm writes every field, so the zero-fill is inert (upstream carries no
     // `// ufbxi_uninit` marker).
-    // SAFETY: an all-zero bit pattern is a valid `Matrix` (all `Real` fields).
-    let mut r: Matrix = unsafe { core::mem::zeroed() };
+    let mut r: Matrix = crate::native::zeroed::zeroed();
     // C: `ufbx_fabs(det) <= UFBX_EPSILON` — `det` promotes to double at the
     // call and `UFBX_EPSILON` (ufbx_real) promotes for the comparison.
     if math::fabs(det as f64) <= as_f64!(math::EPSILON) {
         // C: `memset(&r, 0, sizeof(r));`
-        // SAFETY: as above, an all-zero bit pattern is a valid `Matrix`.
-        r = unsafe { core::mem::zeroed() };
+        r = crate::native::zeroed::zeroed();
         return r;
     }
 
@@ -3340,8 +3324,7 @@ pub(crate) fn matrix_for_normals<M: Mode>(m: &View<Matrix, M>) -> Matrix {
     let det_sign: Real = if det >= 0.0 { 1.0 } else { -1.0 };
 
     // C: `ufbx_matrix r;` — every field is written below before the return.
-    // SAFETY: an all-zero bit pattern is a valid `Matrix` (all `Real` fields).
-    let mut r: Matrix = unsafe { core::mem::zeroed() };
+    let mut r: Matrix = crate::native::zeroed::zeroed();
     // SAFETY: `m` points at a live `Matrix` per this fn's contract; every field
     // read below is one of its own `mNN` fields.
     unsafe {
@@ -3371,8 +3354,7 @@ pub(crate) fn transform_position<M: Mode>(m: &View<Matrix, M>, v: Vec3) -> Vec3 
     let m = m.as_ptr();
     // C: `ufbx_vec3 r;` — every field is written below before the return,
     // so the zero-fill is inert (upstream carries no `// ufbxi_uninit` marker).
-    // SAFETY: an all-zero bit pattern is a valid `Vec3` (all `Real` fields).
-    let mut r: Vec3 = unsafe { core::mem::zeroed() };
+    let mut r: Vec3 = crate::native::zeroed::zeroed();
     // SAFETY: the view roots a live initialized matrix; every field read is one
     // of its own `mNN` fields.
     unsafe {
@@ -3391,8 +3373,7 @@ pub(crate) fn transform_direction<M: Mode>(m: &View<Matrix, M>, v: Vec3) -> Vec3
     let m = m.as_ptr();
     // C: `ufbx_vec3 r;` — every field is written below before the return,
     // so the zero-fill is inert (upstream carries no `// ufbxi_uninit` marker).
-    // SAFETY: an all-zero bit pattern is a valid `Vec3` (all `Real` fields).
-    let mut r: Vec3 = unsafe { core::mem::zeroed() };
+    let mut r: Vec3 = crate::native::zeroed::zeroed();
     // SAFETY: the view roots a live initialized matrix; every field read is one
     // of its own `mNN` fields.
     unsafe {
@@ -3429,8 +3410,7 @@ pub(crate) fn transform_to_matrix<M: Mode>(t: &View<Transform, M>) -> Matrix {
     let zw: Real = q.z * q.w;
     // C: `ufbx_matrix m;` — every field is written below before the return,
     // so the zero-fill is inert (upstream carries no `// ufbxi_uninit` marker).
-    // SAFETY: an all-zero bit pattern is a valid `Matrix` (all `Real` fields).
-    let mut m: Matrix = unsafe { core::mem::zeroed() };
+    let mut m: Matrix = crate::native::zeroed::zeroed();
     m.m00 = sx * (-yy - zz + 0.5);
     m.m10 = sx * (xy + zw);
     m.m20 = sx * (-yw + xz);
@@ -3466,9 +3446,7 @@ pub(crate) fn matrix_to_transform<M: Mode>(m: &View<Matrix, M>) -> Transform {
 
     // C: `ufbx_transform t;` — every member is written below before the return,
     // so the zero-fill is inert (upstream carries no `// ufbxi_uninit` marker).
-    // SAFETY: an all-zero bit pattern is a valid `Transform` (all `Real`
-    // sub-fields).
-    let mut t: Transform = unsafe { core::mem::zeroed() };
+    let mut t: Transform = crate::native::zeroed::zeroed();
     // SAFETY: the live `Matrix` behind `m` holds four contiguous `Vec3` columns
     // (its `m00`..`m23` scalars), so `m_cols.add(0..=3)` each address a column.
     unsafe {
@@ -3621,10 +3599,10 @@ pub(crate) fn catch_get_skin_vertex_matrix<M: Mode>(
     // `q0` a non-`LetStmt` binding, which defeats clippy's type-alias escape
     // hatch for the `Real`-to-`f64` cast on its fields below.
     // SAFETY (this group): an all-zero bit pattern is a valid `Matrix`/`Quat` (all `Real`).
-    let mut mat: Matrix = unsafe { core::mem::zeroed() };
-    let mut q0: Quat = unsafe { core::mem::zeroed() };
-    let mut qe: Quat = unsafe { core::mem::zeroed() };
-    let mut first_q0: Quat = unsafe { core::mem::zeroed() };
+    let mut mat: Matrix = crate::native::zeroed::zeroed();
+    let mut q0: Quat = crate::native::zeroed::zeroed();
+    let mut qe: Quat = crate::native::zeroed::zeroed();
+    let mut first_q0: Quat = crate::native::zeroed::zeroed();
     let mut qs: Vec3 = Vec3 {
         x: 0.0,
         y: 0.0,
@@ -3735,11 +3713,11 @@ pub(crate) fn catch_get_skin_vertex_matrix<M: Mode>(
     if skin_vertex.dq_weight > 0.0 {
         // C: `ufbx_transform dqt; // ufbxi_uninit` — all ten scalars are
         // written below before `dqt` is read, so the zero-fill is inert.
-        // SAFETY: an all-zero bit pattern is a valid `Transform` (all `Real`).
-        let mut dqt: Transform = unsafe { core::mem::zeroed() }; // ufbxi_uninit
+        let mut dqt: Transform = crate::native::zeroed::zeroed(); // ufbxi_uninit
         let rcp_len: Real = (1.0
-            / math::sqrt((q0.x * q0.x + q0.y * q0.y + q0.z * q0.z + q0.w * q0.w) as f64))
-            as Real;
+            / math::sqrt(as_f64!(
+                q0.x * q0.x + q0.y * q0.y + q0.z * q0.z + q0.w * q0.w
+            ))) as Real;
         let rcp_len2x2: Real = 2.0 * rcp_len * rcp_len;
         dqt.rotation.x = q0.x * rcp_len;
         dqt.rotation.y = q0.y * rcp_len;
@@ -5653,6 +5631,15 @@ struct GeometryCacheBuffer {
     dst: [Real; GEOMETRY_CACHE_BUFFER_SIZE],
 }
 
+// SAFETY: zero is a valid value of either float array.
+#[cfg(feature = "geometry-cache")]
+unsafe impl crate::native::zeroed::Zeroable for GeometryCacheBufferSrc {}
+
+#[cfg(feature = "geometry-cache")]
+crate::native::zeroed::zeroable_struct! {
+    GeometryCacheBuffer { src, dst }
+}
+
 // ufbx.c:32823-32986 `ufbx_read_geometry_cache_real`
 #[inline(never)]
 pub(crate) unsafe fn read_geometry_cache_real(
@@ -5688,8 +5675,7 @@ pub(crate) unsafe fn read_geometry_cache_real(
             // struct per this fn's contract; read by value.
             unsafe { core::ptr::read(user_opts) }
         } else {
-            // SAFETY: an all-zero bit pattern is a valid `RawGeometryCacheDataOpts`.
-            unsafe { core::mem::zeroed() }
+            crate::native::zeroed::zeroed()
         };
 
         if opts.open_file_cb.fn_.is_none() {
@@ -5803,9 +5789,7 @@ pub(crate) unsafe fn read_geometry_cache_real(
         // here (Rust forbids `assume_init` on the float array); each element is
         // overwritten before it is read within `0..num_read`, so this is
         // behavior-identical to the C uninitialized buffer.
-        // SAFETY: an all-zero bit pattern is a valid `GeometryCacheBuffer` (a
-        // float-array union plus a `Real` array).
-        let mut buffer: GeometryCacheBuffer = unsafe { core::mem::zeroed() };
+        let mut buffer: GeometryCacheBuffer = crate::native::zeroed::zeroed();
         while src_count > 0 {
             let to_read = min_sz(src_count, GEOMETRY_CACHE_BUFFER_SIZE);
             src_count -= to_read;
@@ -6009,8 +5993,7 @@ pub(crate) unsafe fn sample_geometry_cache_real(
             // SAFETY: `user_opts` is non-null here; read by value.
             unsafe { core::ptr::read(user_opts) }
         } else {
-            // SAFETY: an all-zero bit pattern is a valid `RawGeometryCacheDataOpts`.
-            unsafe { core::mem::zeroed() }
+            crate::native::zeroed::zeroed()
         };
 
         let mut begin: usize = 0;
@@ -7085,8 +7068,7 @@ pub(crate) fn dom_array_size<M: Mode>(node: Option<&View<DomNode, M>>) -> usize 
 }
 // ufbx.c:33212-33220 `ufbx_dom_as_int32_list`
 pub(crate) fn dom_as_int32_list<M: Mode>(node: Option<&View<DomNode, M>>) -> List<i32> {
-    // SAFETY: an all-zero `List` is valid (null data, zero count).
-    let mut list: List<i32> = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut list: List<i32> = crate::native::zeroed::zeroed();
     list.data = core::ptr::null();
     list.count = 0;
     if let Some(node) = node {
@@ -7103,8 +7085,7 @@ pub(crate) fn dom_as_int32_list<M: Mode>(node: Option<&View<DomNode, M>>) -> Lis
 }
 // ufbx.c:33221-33229 `ufbx_dom_as_int64_list`
 pub(crate) fn dom_as_int64_list<M: Mode>(node: Option<&View<DomNode, M>>) -> List<i64> {
-    // SAFETY: an all-zero `List` is valid (null data, zero count).
-    let mut list: List<i64> = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut list: List<i64> = crate::native::zeroed::zeroed();
     list.data = core::ptr::null();
     list.count = 0;
     if let Some(node) = node {
@@ -7121,8 +7102,7 @@ pub(crate) fn dom_as_int64_list<M: Mode>(node: Option<&View<DomNode, M>>) -> Lis
 }
 // ufbx.c:33230-33238 `ufbx_dom_as_float_list`
 pub(crate) fn dom_as_float_list<M: Mode>(node: Option<&View<DomNode, M>>) -> List<f32> {
-    // SAFETY: an all-zero `List` is valid (null data, zero count).
-    let mut list: List<f32> = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut list: List<f32> = crate::native::zeroed::zeroed();
     list.data = core::ptr::null();
     list.count = 0;
     if let Some(node) = node {
@@ -7139,8 +7119,7 @@ pub(crate) fn dom_as_float_list<M: Mode>(node: Option<&View<DomNode, M>>) -> Lis
 }
 // ufbx.c:33239-33247 `ufbx_dom_as_double_list`
 pub(crate) fn dom_as_double_list<M: Mode>(node: Option<&View<DomNode, M>>) -> List<f64> {
-    // SAFETY: an all-zero `List` is valid (null data, zero count).
-    let mut list: List<f64> = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut list: List<f64> = crate::native::zeroed::zeroed();
     list.data = core::ptr::null();
     list.count = 0;
     if let Some(node) = node {
@@ -7157,8 +7136,7 @@ pub(crate) fn dom_as_double_list<M: Mode>(node: Option<&View<DomNode, M>>) -> Li
 }
 // ufbx.c:33248-33256 `ufbx_dom_as_real_list`
 pub(crate) fn dom_as_real_list<M: Mode>(node: Option<&View<DomNode, M>>) -> List<Real> {
-    // SAFETY: an all-zero `List` is valid (null data, zero count).
-    let mut list: List<Real> = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut list: List<Real> = crate::native::zeroed::zeroed();
     list.data = core::ptr::null();
     list.count = 0;
     // C: `sizeof(ufbx_real) == sizeof(double) ? ARRAY_F64 : ARRAY_F32`
@@ -7181,8 +7159,7 @@ pub(crate) fn dom_as_real_list<M: Mode>(node: Option<&View<DomNode, M>>) -> List
 }
 // ufbx.c:33257-33265 `ufbx_dom_as_blob_list`
 pub(crate) fn dom_as_blob_list<M: Mode>(node: Option<&View<DomNode, M>>) -> List<Blob> {
-    // SAFETY: an all-zero `List` is valid (null data, zero count).
-    let mut list: List<Blob> = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut list: List<Blob> = crate::native::zeroed::zeroed();
     list.data = core::ptr::null();
     list.count = 0;
     if let Some(node) = node {

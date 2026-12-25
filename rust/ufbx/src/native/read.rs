@@ -105,12 +105,13 @@ use crate::generated::{
     Thumbnail, ThumbnailFormat, TimeMode, Transform, Unknown, UvSet, Vec3, Vec4, VertexAttrib,
     VertexReal, VertexVec2, VertexVec3, VertexVec4, Video, VoidList, WarningType,
 };
-use crate::native::allocator::{grow_array, AllocatorView};
+use crate::native::allocator::AllocatorView;
 use crate::native::api::{
     find_int_len as api_find_int_len, find_prop_len, transform_to_matrix, EMPTY_BLOB, EMPTY_STRING,
     IDENTITY_MATRIX, IDENTITY_TRANSFORM,
 };
 use crate::native::buf::{buf_clear, pop, push_size, BufView};
+use crate::native::element::ElementKind;
 use crate::native::error::{
     c_strcmp, memchr, memcmp, strcmp, strlen, strncmp, ufbxi_check, ufbxi_check_err,
     ufbxi_check_msg, ufbxi_check_return, ufbxi_check_some, ufbxi_fail, ufbxi_fail_msg,
@@ -373,17 +374,7 @@ pub(crate) fn prop_less<M: Mode>(a: &View<Prop, M>, b: &View<Prop, M>) -> bool {
 pub(crate) fn sort_properties(uc: &Context, props: Run<'_, Prop>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the allocator, data pointer and size slots are uc's own
-        // `ator_tmp`/`tmp_arr`/`tmp_arr_size` fields, reached through its
-        // views — the matched triple `grow_array` requires.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                props.len().wrapping_mul(size_of::<Prop>()),
-            )
-        },
+        uc.grow_tmp_arr(props.len().wrapping_mul(size_of::<Prop>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_prop)))"
     );
     // SAFETY: `props` carries a live `Prop` run and `uc.tmp_arr()` was just
@@ -1281,7 +1272,7 @@ pub(crate) unsafe fn push_element_size(
     }
     // SAFETY: `info.dom_node()` is either null or a live DOM node owned by uc's
     // buffers — `opt_ref`'s contract; `elem` is the fresh push result.
-    unsafe { (*elem).dom_node = opt_ref(info.dom_node()) };
+    unsafe { (*elem).dom_node = info.dom_node() };
 
     if !uc.p_element_id().is_null() {
         // SAFETY: `p_element_id` is non-null (checked) and points at the
@@ -1370,7 +1361,7 @@ pub(crate) unsafe fn push_synthetic_element_size(
     elem_view.set_typed_id(typed_id);
     // SAFETY: `get_dom_node` returns either null or a DOM node owned by uc's
     // buffers — `opt_ref`'s contract.
-    elem_view.set_dom_node(unsafe { opt_ref(get_dom_node(uc, node)) });
+    elem_view.set_dom_node(get_dom_node(uc, node));
     if !name.is_null() {
         // C writes `elem->name.data` then `elem->name.length`; the zeroed slot
         // makes publishing the whole descriptor store the same bytes, and the
@@ -1414,26 +1405,25 @@ pub(crate) unsafe fn push_synthetic_element_size(
 }
 
 // ufbx.c:12420 `#define ufbxi_push_element(uc, info, type_name, type_enum)`
-///
-/// # Safety
-/// The two obligations `push_element_size` documents, with `size` fixed to
-/// `size_of::<T>()`: `T` must be the element struct C's `type_name` names for
-/// `type_enum`, and the strings/pointers `info` carries must outlive the scene.
-/// The view discharges only `info`'s own liveness, not what it points at.
+//
+// `type_enum` is `T::TYPE`. The element is returned as a view over its slot in
+// `uc`'s `tmp_elements`, which only appends until the load is torn down.
 #[inline(always)]
 #[must_use]
-pub(crate) unsafe fn push_element<T>(
-    uc: &Context,
+pub(crate) fn push_element<'a, T: ElementKind>(
+    uc: &'a Context,
     info: &View<ElementInfo, Mut>,
-    type_enum: ElementType,
-) -> *mut T {
-    // SAFETY: `info` views a live `ufbxi_element_info` (its mint invariant);
-    // `size_of::<T>()` is the size of the element struct for `type_enum` and
-    // `info`'s escaping pointers outlive the scene — this fn's own contract,
-    // forwarded to `push_element_size`.
-    ufbxi_maybe_null!(
-        unsafe { push_element_size(uc, info.get(), size_of::<T>(), type_enum) } as *mut T
-    )
+) -> Option<&'a View<T>> {
+    // SAFETY: `info` views a live `ufbxi_element_info`, and `T` is the struct of
+    // `T::TYPE` (`ElementKind`). The pointers the element keeps come from
+    // `info`'s `String`, `List` and `Ref` fields, whose own invariants promise
+    // storage that lives as long as any copy of them.
+    let elem: *mut T =
+        ufbxi_maybe_null!(
+            unsafe { push_element_size(uc, info.get(), size_of::<T>(), T::TYPE) } as *mut T
+        );
+    // SAFETY: non-null, it is the zeroed `size_of::<T>()`-byte slot just pushed.
+    unsafe { View::<T>::from_ptr_opt(elem) }
 }
 
 // ufbx.c:12421 `#define ufbxi_push_synthetic_element(uc, p_fbx_id, node, name, type_name, type_enum)`
@@ -1445,21 +1435,28 @@ pub(crate) unsafe fn push_element<T>(
 /// the scene.
 #[inline(always)]
 #[must_use]
-pub(crate) unsafe fn push_synthetic_element<T>(
-    uc: &Context,
+pub(crate) unsafe fn push_synthetic_element<'a, T: ElementKind>(
+    uc: &'a Context,
     p_fbx_id: &ScalarView<u64>,
     node: Option<&NodeView>,
     name: *const u8,
-    type_enum: ElementType,
-) -> *mut T {
+) -> Option<&'a View<T>> {
     // SAFETY: `name` is null or NUL-terminated and its bytes are the caller's
     // interned/pooled string, live for the scene — the pointer is passed
     // through unnarrowed because the element stores it; `T` is the element
-    // struct whose `size_of` is passed as the element size —
-    // `push_synthetic_element_size`'s contract.
-    ufbxi_maybe_null!(unsafe {
-        push_synthetic_element_size(uc, p_fbx_id, node, name, size_of::<T>(), type_enum)
-    } as *mut T)
+    // struct of `T::TYPE` (`ElementKind`) — `push_synthetic_element_size`'s
+    // contract. A non-null result is the zeroed `size_of::<T>()`-byte slot just
+    // pushed on `uc`'s append-only `tmp_elements`.
+    unsafe {
+        View::<T>::from_ptr_opt(ufbxi_maybe_null!(push_synthetic_element_size(
+            uc,
+            p_fbx_id,
+            node,
+            name,
+            size_of::<T>(),
+            T::TYPE
+        ) as *mut T))
+    }
 }
 
 // ufbx.c:12423-12431 `ufbxi_connect_oo`
@@ -1678,20 +1675,16 @@ pub(crate) fn setup_geometry_transform_helper(
         // SAFETY: `geo_fbx_id` is an unaliased local the callee writes, the
         // helper name is uc's own NUL-terminated option string, and `UfbxNode`
         // is the element struct for `ElementType::Node`.
-        let geo_node: *mut UfbxNode = unsafe {
+        let geo_node: Option<&View<UfbxNode>> = unsafe {
             push_synthetic_element::<UfbxNode>(
                 uc,
                 ScalarView::from_mut(&mut geo_fbx_id),
                 None,
                 uc.opts_view().geometry_transform_helper_name_view().data(),
-                ElementType::Node,
             )
         };
-        ufbxi_check!(uc, !geo_node.is_null(), "geo_node");
-        // SAFETY: `geo_node` is the fresh non-null element checked above — a
-        // result-buffer slot that stays alive, unmoved and write-capable for
-        // the rest of this block.
-        let geo_node: &View<UfbxNode, Mut> = unsafe { View::<UfbxNode>::from_ptr(geo_node) };
+        ufbxi_check!(uc, geo_node.is_some(), "geo_node");
+        let geo_node: &View<UfbxNode> = geo_node.unwrap();
         ufbxi_check!(
             uc,
             // SAFETY: the copy source is `geo_node`'s own `element.element_id`,
@@ -1818,21 +1811,16 @@ pub(crate) fn setup_scale_helper(
     // SAFETY: `scale_fbx_id` is an unaliased local the callee writes, the
     // helper name is uc's own NUL-terminated option string, and `UfbxNode` is
     // the element struct for `ElementType::Node`.
-    let scale_node: *mut UfbxNode = unsafe {
+    let scale_node: Option<&View<UfbxNode>> = unsafe {
         push_synthetic_element::<UfbxNode>(
             uc,
             ScalarView::from_mut(&mut scale_fbx_id),
             None,
             uc.opts_view().scale_helper_name_view().data(),
-            ElementType::Node,
         )
     };
-    ufbxi_check!(uc, !scale_node.is_null(), "scale_node");
-    // SAFETY: `scale_node` is the fresh non-null element just pushed into uc's
-    // own element arena — reached through `*mut` (write-capable provenance for
-    // `Mut`), live and unmoved for the rest of the load; the fields read below
-    // are the ones the push and this function initialize.
-    let scale_node: &View<UfbxNode> = unsafe { View::<UfbxNode>::from_ptr(scale_node) };
+    ufbxi_check!(uc, scale_node.is_some(), "scale_node");
+    let scale_node: &View<UfbxNode> = scale_node.unwrap();
     ufbxi_check!(
         uc,
         // C copies the four `element_id` bytes out of the element; reading the
@@ -1929,16 +1917,9 @@ pub(crate) fn read_model(
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
     ufbxi_ignore!(node);
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `UfbxNode` is the element struct for `ElementType::Node`.
-    let elem_node: *mut UfbxNode = unsafe { push_element::<UfbxNode>(uc, info, ElementType::Node) };
-    ufbxi_check!(uc, !elem_node.is_null(), "elem_node");
-    // SAFETY: `elem_node` is the fresh non-null element checked above — a
-    // result-buffer slot that stays alive, unmoved and write-capable for the
-    // rest of this call.
-    let elem_node: &View<UfbxNode, Mut> = unsafe { View::<UfbxNode>::from_ptr(elem_node) };
+    let elem_node: Option<&View<UfbxNode>> = push_element::<UfbxNode>(uc, info);
+    ufbxi_check!(uc, elem_node.is_some(), "elem_node");
+    let elem_node: &View<UfbxNode> = elem_node.unwrap();
     ufbxi_check!(
         uc,
         // SAFETY: the copy source is `elem_node`'s own `element.element_id`,
@@ -2011,35 +1992,20 @@ pub(crate) unsafe fn read_unknown(
     node_name: &[u8],
 ) -> Result<(), Fail> {
     ufbxi_ignore!(node);
-    // SAFETY: `element` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Unknown` is the element struct for `ElementType::Unknown`.
-    let unknown: *mut Unknown =
-        unsafe { push_element::<Unknown>(uc, element, ElementType::Unknown) };
-    ufbxi_check!(uc, !unknown.is_null(), "unknown");
-    // SAFETY: `unknown` is the fresh non-null element checked above; `node_name`
-    // is NUL-terminated within its own run (fn contract) — `strlen`'s contract.
-    unsafe {
-        (*unknown).type_ = type_;
-        (*unknown).sub_type = sub_type;
-        (*unknown).super_type.data = node_name.as_ptr();
-        (*unknown).super_type.length = strlen(node_name.as_ptr());
-    }
+    let unknown: Option<&View<Unknown>> = push_element::<Unknown>(uc, element);
+    ufbxi_check!(uc, unknown.is_some(), "unknown");
+    let unknown: &View<Unknown> = unknown.unwrap();
+    unknown.set_type(type_);
+    unknown.set_sub_type(sub_type);
+    // SAFETY: `node_name` is NUL-terminated within its own run (fn contract), so
+    // `strlen` measures a readable prefix of it.
+    unknown
+        .set_super_type(unsafe { String::new_c(node_name.as_ptr(), strlen(node_name.as_ptr())) });
 
     // `type`, `sub_type` and `node_name` are raw strings so they may need to be sanitized.
-    // SAFETY: each view is minted over a field of the fresh element above,
-    // holding the data/length pair written just now.
-    let (type_view, sub_type_view, super_type_view) = unsafe {
-        (
-            StringView::from_ptr(&raw mut (*unknown).type_),
-            StringView::from_ptr(&raw mut (*unknown).sub_type),
-            StringView::from_ptr(&raw mut (*unknown).super_type),
-        )
-    };
-    push_string_place_str(uc.string_pool_view(), type_view, false)?;
-    push_string_place_str(uc.string_pool_view(), sub_type_view, false)?;
-    push_string_place_str(uc.string_pool_view(), super_type_view, false)?;
+    push_string_place_str(uc.string_pool_view(), unknown.type_view(), false)?;
+    push_string_place_str(uc.string_pool_view(), unknown.sub_type_view(), false)?;
+    push_string_place_str(uc.string_pool_view(), unknown.super_type_view(), false)?;
 
     Ok(())
 }
@@ -2911,17 +2877,7 @@ pub(crate) unsafe extern "C" fn color_set_less(
 pub(crate) fn sort_uv_sets(uc: &Context, sets: Run<'_, UvSet>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the allocator, data pointer and size slots are uc's own
-        // `ator_tmp`/`tmp_arr`/`tmp_arr_size` fields, reached through its
-        // views — the matched triple `grow_array` requires.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                sets.len() * size_of::<UvSet>(),
-            )
-        },
+        uc.grow_tmp_arr(sets.len() * size_of::<UvSet>()),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_uv_set)))"
     );
     // SAFETY: `sets` carries a live `UvSet` run and `uc.tmp_arr()` was just
@@ -2946,17 +2902,7 @@ pub(crate) fn sort_uv_sets(uc: &Context, sets: Run<'_, UvSet>) -> Result<(), Fai
 pub(crate) fn sort_color_sets(uc: &Context, sets: Run<'_, ColorSet>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the allocator, data pointer and size slots are uc's own
-        // `ator_tmp`/`tmp_arr`/`tmp_arr_size` fields, reached through its
-        // views — the matched triple `grow_array` requires.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                sets.len() * size_of::<ColorSet>(),
-            )
-        },
+        uc.grow_tmp_arr(sets.len() * size_of::<ColorSet>()),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_color_set)))"
     );
     // SAFETY: `sets` carries a live `ColorSet` run and `uc.tmp_arr()` was just
@@ -3006,17 +2952,7 @@ pub(crate) unsafe extern "C" fn blend_offset_less(
 pub(crate) fn sort_blend_offsets(uc: &Context, offsets: Run<'_, BlendOffset>) -> Result<(), Fail> {
     ufbxi_check!(
         uc,
-        // SAFETY: the allocator, data pointer and size slots are uc's own
-        // `ator_tmp`/`tmp_arr`/`tmp_arr_size` fields, reached through its
-        // views — the matched triple `grow_array` requires.
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                offsets.len() * size_of::<BlendOffset>(),
-            )
-        },
+        uc.grow_tmp_arr(offsets.len() * size_of::<BlendOffset>()),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_blend_offset)))"
     );
     // SAFETY: `offsets` carries a live `BlendOffset` run and `uc.tmp_arr()` was
@@ -3052,19 +2988,9 @@ pub(crate) fn read_shape(
     let node_vertices: &NodeView = node_vertices.unwrap();
     let node_indices: &NodeView = node_indices.unwrap();
 
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `BlendShape` is the element struct for `ElementType::BlendShape`.
-    let shape: *mut BlendShape =
-        unsafe { push_element::<BlendShape>(uc, info, ElementType::BlendShape) };
-    ufbxi_check!(uc, !shape.is_null(), "shape");
-    // SAFETY: `shape` is the fresh non-null element just pushed into uc's
-    // `tmp_elements` arena (elements live there until finalize copies them into
-    // the result arena) — reached through `*mut` (write-capable provenance for
-    // `Mut`) and live for the borrow; the fields read below are the ones this
-    // function fills in first.
-    let shape: &View<BlendShape> = unsafe { View::<BlendShape>::from_ptr(shape) };
+    let shape: Option<&View<BlendShape>> = push_element::<BlendShape>(uc, info);
+    ufbxi_check!(uc, shape.is_some(), "shape");
+    let shape: &View<BlendShape> = shape.unwrap();
 
     if uc.opts_view().ignore_geometry() {
         return Ok(());
@@ -3232,7 +3158,7 @@ impl ElementInfoView {
         view_read!(self, props)
     }
     #[inline(always)]
-    pub(crate) fn dom_node(&self) -> *mut crate::generated::DomNode {
+    pub(crate) fn dom_node(&self) -> Option<Ref<crate::generated::DomNode>> {
         view_read!(self, dom_node)
     }
     #[inline(always)]
@@ -3252,7 +3178,7 @@ pub(crate) fn read_synthetic_blend_shapes(
     node: &NodeView,
     info: &ElementInfoView,
 ) -> Result<(), Fail> {
-    let mut deformer: *mut BlendDeformer = core::ptr::null_mut();
+    let mut deformer: Option<&View<BlendDeformer>> = None;
     let mut deformer_fbx_id: u64 = 0;
 
     // C: `ufbxi_for (ufbxi_node, n, node->children, node->num_children)`
@@ -3273,7 +3199,7 @@ pub(crate) fn read_synthetic_blend_shapes(
         )
         .0;
 
-        if deformer.is_null() {
+        if deformer.is_none() {
             // SAFETY: `deformer_fbx_id` is a live local `u64` out-slot;
             // `name.data` was written by the `'S'` fetch above as a
             // NUL-terminated parse-tree string; `BlendDeformer` is the element
@@ -3284,10 +3210,9 @@ pub(crate) fn read_synthetic_blend_shapes(
                     ScalarView::from_mut(&mut deformer_fbx_id),
                     Some(n),
                     name.data,
-                    ElementType::BlendDeformer,
                 )
             };
-            ufbxi_check!(uc, !deformer.is_null(), "deformer");
+            ufbxi_check!(uc, deformer.is_some(), "deformer");
             connect_oo(uc, deformer_fbx_id, info.fbx_id())?;
         }
 
@@ -3295,21 +3220,19 @@ pub(crate) fn read_synthetic_blend_shapes(
         // SAFETY: `channel_fbx_id` is a live local `u64` out-slot; `name.data`
         // is the NUL-terminated parse-tree string fetched above;
         // `BlendChannel` is the element struct for `ElementType::BlendChannel`.
-        let channel: *mut BlendChannel = unsafe {
+        let channel: Option<&View<BlendChannel>> = unsafe {
             push_synthetic_element::<BlendChannel>(
                 uc,
                 ScalarView::from_mut(&mut channel_fbx_id),
                 Some(n),
                 name.data,
-                ElementType::BlendChannel,
             )
         };
-        ufbxi_check!(uc, !channel.is_null(), "channel");
+        ufbxi_check!(uc, channel.is_some(), "channel");
+        let channel: &View<BlendChannel> = channel.unwrap();
 
         // C: `ufbx_real_list weight_list = { NULL, 0 };`
-        // SAFETY: `ufbx_real_list` is a plain pointer/count pair, for which the
-        // all-zero bit pattern is a valid (empty, null-data) value.
-        let weight_list: List<Real> = unsafe { core::mem::zeroed() };
+        let weight_list: List<Real> = crate::native::zeroed::zeroed();
         ufbxi_check!(
             uc,
             !uc.tmp_full_weights_view()
@@ -3377,15 +3300,16 @@ pub(crate) fn read_synthetic_blend_shapes(
         // `shape_props` is the `num_shape_props`-long run pushed on the result
         // arena, which outlives the scene.
         unsafe {
-            (*channel).element.name = name;
-            (*channel).element.props.props.data = shape_props;
-            (*channel).element.props.props.count = num_shape_props;
+            channel.element().set_name(name);
+            channel
+                .element()
+                .props()
+                .props_view()
+                .set(List::from_raw_parts(shape_props, num_shape_props));
         }
 
         // C: `ufbxi_element_info shape_info = { 0 };`
-        // SAFETY: `ufbxi_element_info` holds only integers, pointer/length
-        // pairs and a nullable dom-node pointer, so all-zero is a valid value.
-        let mut shape_info: ElementInfo = unsafe { core::mem::zeroed() };
+        let mut shape_info: ElementInfo = crate::native::zeroed::zeroed();
 
         shape_info.fbx_id = push_synthetic_id(uc);
         shape_info.name = name;
@@ -3587,6 +3511,10 @@ pub(crate) struct IdGroup {
     pub index: u32,
 }
 
+crate::native::zeroed::zeroable_struct! {
+    IdGroup { id, index }
+}
+
 // ufbx.c:13287-13292 `ufbxi_less_int32`
 pub(crate) unsafe extern "C" fn less_int32(
     user: *mut c_void,
@@ -3673,9 +3601,7 @@ pub(crate) fn assign_face_groups(
     let mut num_ids: u32 = 0;
 
     // C declares `seen_ids` uninitialized and zeroes it with the `memset` below.
-    // SAFETY: `ufbxi_id_group` is a pair of `u32`s, for which the all-zero bit
-    // pattern is a valid value.
-    let mut seen_ids: [IdGroup; SEEN_IDS_COUNT] = unsafe { core::mem::zeroed() };
+    let mut seen_ids: [IdGroup; SEEN_IDS_COUNT] = crate::native::zeroed::zeroed();
     // SAFETY: `seen_ids` is a live local array of exactly `SEEN_IDS_COUNT`
     // `ufbxi_id_group`s, so the zero fill covers exactly it.
     unsafe { core::ptr::write_bytes(seen_ids.as_mut_ptr(), 0, SEEN_IDS_COUNT) };
@@ -3948,17 +3874,9 @@ pub(crate) fn update_face_groups(
     }
 
     if need_copy {
-        // SAFETY: `count` stays `num_groups` and `data` becomes a fresh
-        // `num_groups`-long `push_zero` on `buf`, every part the valid all-zero
-        // `ufbx_mesh_part` (the loops below refill them); a null `data` is
-        // checked on the next line and fails the call before the list is read.
-        unsafe {
-            mesh.face_group_parts_view()
-                .set_data(buf.push_zero::<MeshPart>(num_groups))
-        };
         ufbxi_check_err!(
             error,
-            !mesh.face_group_parts().data.is_null(),
+            mesh.face_group_parts_view().push_zero(buf, num_groups),
             "mesh->face_group_parts.data"
         );
     }
@@ -4044,18 +3962,14 @@ fn subdivision_boundary_from_raw(raw: i32) -> SubdivisionBoundary {
 // Rust analogue and collapses away.
 #[inline(never)]
 pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Mesh` is the element struct for `ElementType::Mesh`.
-    let mesh: *mut Mesh = unsafe { push_element::<Mesh>(uc, info, ElementType::Mesh) };
-    ufbxi_check!(uc, !mesh.is_null(), "mesh");
+    let mesh: Option<&View<Mesh>> = push_element::<Mesh>(uc, info);
+    ufbxi_check!(uc, mesh.is_some(), "mesh");
+    let mesh: &View<Mesh> = mesh.unwrap();
     // SAFETY: `mesh` is the fresh non-null element just pushed into uc's
     // `tmp_elements` arena (elements live there until finalize copies them into
     // the result arena) — reached through `*mut` (write-capable provenance for
     // `Mut`) and live for the borrow; the fields accessed below are initialized
     // at each use site, as this function fills them in.
-    let mesh = unsafe { View::<Mesh>::from_ptr(mesh) };
 
     // In up to version 7100 FBX files blend shapes are contained within the same geometry node
     if uc.version() <= 7100 {
@@ -5052,18 +4966,9 @@ pub(crate) fn read_nurbs_curve(
     node: &NodeView,
     info: &ElementInfoView,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `NurbsCurve` is the element struct for `ElementType::NurbsCurve`.
-    let nurbs: *mut NurbsCurve =
-        unsafe { push_element::<NurbsCurve>(uc, info, ElementType::NurbsCurve) };
-    ufbxi_check!(uc, !nurbs.is_null(), "nurbs");
-    // SAFETY: `nurbs` is the fresh non-null element just pushed into uc's own
-    // element arena — reached through `*mut` (write-capable provenance for
-    // `Mut`), live and unmoved for the rest of the load; the fields below are
-    // the ones this function fills in.
-    let nurbs: &View<NurbsCurve> = unsafe { View::<NurbsCurve>::from_ptr(nurbs) };
+    let nurbs: Option<&View<NurbsCurve>> = push_element::<NurbsCurve>(uc, info);
+    ufbxi_check!(uc, nurbs.is_some(), "nurbs");
+    let nurbs: &View<NurbsCurve> = nurbs.unwrap();
 
     let mut dimension: i32 = 3;
 
@@ -5127,18 +5032,9 @@ pub(crate) fn read_nurbs_surface(
     node: &NodeView,
     info: &ElementInfoView,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `NurbsSurface` is the element struct for `ElementType::NurbsSurface`.
-    let nurbs: *mut NurbsSurface =
-        unsafe { push_element::<NurbsSurface>(uc, info, ElementType::NurbsSurface) };
-    ufbxi_check!(uc, !nurbs.is_null(), "nurbs");
-    // SAFETY: `nurbs` is the fresh non-null element just pushed into uc's own
-    // element arena — reached through `*mut` (write-capable provenance for
-    // `Mut`), live and unmoved for the rest of the load; the fields below are
-    // the ones this function fills in.
-    let nurbs: &View<NurbsSurface> = unsafe { View::<NurbsSurface>::from_ptr(nurbs) };
+    let nurbs: Option<&View<NurbsSurface>> = push_element::<NurbsSurface>(uc, info);
+    ufbxi_check!(uc, nurbs.is_some(), "nurbs");
+    let nurbs: &View<NurbsSurface> = nurbs.unwrap();
 
     let (order_u, order_v) = ufbxi_check_some!(
         uc,
@@ -5242,13 +5138,9 @@ pub(crate) fn read_nurbs_surface(
 // ufbx.c:13979-14038 `ufbxi_read_line`
 #[inline(never)]
 pub(crate) fn read_line(uc: &Context, node: &NodeView, info: &ElementInfoView) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `LineCurve` is the element struct for `ElementType::LineCurve`.
-    let line: *mut LineCurve =
-        unsafe { push_element::<LineCurve>(uc, info, ElementType::LineCurve) };
-    ufbxi_check!(uc, !line.is_null(), "line");
+    let line: Option<&View<LineCurve>> = push_element::<LineCurve>(uc, info);
+    ufbxi_check!(uc, line.is_some(), "line");
+    let line: &View<LineCurve> = line.unwrap();
 
     if !uc.opts_view().ignore_geometry() {
         let points: Option<&View<ValueArray>> = find_array(node, sp::Points.as_ptr(), b'r');
@@ -5261,7 +5153,6 @@ pub(crate) fn read_line(uc: &Context, node: &NodeView, info: &ElementInfoView) -
         // SAFETY: `line` is the fresh non-null element pushed into uc's stable
         // temporary arena, reached through `*mut` (write-capable provenance for
         // `Mut`) and live for the rest of the load.
-        let line: &View<LineCurve> = unsafe { View::<LineCurve>::from_ptr(line) };
         ufbxi_check!(uc, points.size() % 3 == 0, "points->size % 3 == 0");
 
         if points.size() > 0 {
@@ -5437,20 +5328,14 @@ pub(crate) fn read_bone(
 ) -> Result<(), Fail> {
     let _ = node; // C: `(void)node;`
 
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Bone` is the element struct for `ElementType::Bone`.
-    let bone: *mut Bone = unsafe { push_element::<Bone>(uc, info, ElementType::Bone) };
-    ufbxi_check!(uc, !bone.is_null(), "bone");
+    let bone: Option<&View<Bone>> = push_element::<Bone>(uc, info);
+    ufbxi_check!(uc, bone.is_some(), "bone");
+    let bone: &View<Bone> = bone.unwrap();
 
     // C-parity: `sub_type` is matched by POINTER IDENTITY against the interned
     // `ufbxi_Root` constant, so compare the borrowed run's own address.
     if sub_type.as_ptr() == sp::Root.as_ptr() {
-        // SAFETY: `bone` is the fresh non-null element pushed above.
-        unsafe {
-            (*bone).is_root = true;
-        }
+        bone.set_is_root(true);
     }
 
     Ok(())
@@ -5468,17 +5353,11 @@ pub(crate) fn read_marker(
     let _ = node; // C: `(void)node;`
     let _ = sub_type; // C: `(void)sub_type;`
 
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Marker` is the element struct for `ElementType::Marker`.
-    let marker: *mut Marker = unsafe { push_element::<Marker>(uc, info, ElementType::Marker) };
-    ufbxi_check!(uc, !marker.is_null(), "marker");
+    let marker: Option<&View<Marker>> = push_element::<Marker>(uc, info);
+    ufbxi_check!(uc, marker.is_some(), "marker");
+    let marker: &View<Marker> = marker.unwrap();
 
-    // SAFETY: `marker` is the fresh non-null element pushed above.
-    unsafe {
-        (*marker).type_ = type_;
-    }
+    marker.set_type(type_);
 
     Ok(())
 }
@@ -5486,17 +5365,9 @@ pub(crate) fn read_marker(
 // ufbx.c:14075-14105 `ufbxi_read_skin`
 #[inline(never)]
 pub(crate) fn read_skin(uc: &Context, node: &NodeView, info: &ElementInfoView) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `SkinDeformer` is the element struct for
-    // `ElementType::SkinDeformer`.
-    let skin: *mut SkinDeformer =
-        unsafe { push_element::<SkinDeformer>(uc, info, ElementType::SkinDeformer) };
-    ufbxi_check!(uc, !skin.is_null(), "skin");
-    // SAFETY: `skin` is the fresh non-null element pushed above, owned by uc's
-    // element buffer — write-capable provenance.
-    let skin: &View<SkinDeformer> = unsafe { View::<SkinDeformer>::from_ptr(skin) };
+    let skin: Option<&View<SkinDeformer>> = push_element::<SkinDeformer>(uc, info);
+    ufbxi_check!(uc, skin.is_some(), "skin");
+    let skin: &View<SkinDeformer> = skin.unwrap();
 
     if let Some(Checked(skinning_type)) =
         find_val1::<Checked<*const u8>>(node, sp::SkinningType.as_ptr())
@@ -5543,14 +5414,9 @@ pub(crate) fn read_skin_cluster(
     node: &NodeView,
     info: &ElementInfoView,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `SkinCluster` is the element struct for
-    // `ElementType::SkinCluster`.
-    let cluster: *mut SkinCluster =
-        unsafe { push_element::<SkinCluster>(uc, info, ElementType::SkinCluster) };
-    ufbxi_check!(uc, !cluster.is_null(), "cluster");
+    let cluster: Option<&View<SkinCluster>> = push_element::<SkinCluster>(uc, info);
+    ufbxi_check!(uc, cluster.is_some(), "cluster");
+    let cluster: &View<SkinCluster> = cluster.unwrap();
 
     let indices: Option<&View<ValueArray>> = find_array(node, sp::Indexes.as_ptr(), b'i');
     let weights: Option<&View<ValueArray>> = find_array(node, sp::Weights.as_ptr(), b'r');
@@ -5562,15 +5428,19 @@ pub(crate) fn read_skin_cluster(
             indices.size() == weights.size(),
             "indices->size == weights->size"
         );
-        // SAFETY: `cluster` is the fresh non-null element; the `'i'`/`'r'`
-        // payloads are `size` `u32`s and `size` reals, of equal length (just
-        // checked).
+        cluster.set_num_weights(indices.size());
+        // SAFETY: `find_array` returned an `'i'` (`u32`) and an `'r'` (`Real`)
+        // array, each `size` initialized elements that live as long as the
+        // scene (retained arrays are pushed on the result buffer).
         unsafe {
-            (*cluster).num_weights = indices.size();
-            (*cluster).vertices.data = indices.data() as *const u32;
-            (*cluster).weights.data = weights.data() as *const Real;
-            (*cluster).vertices.count = (*cluster).num_weights;
-            (*cluster).weights.count = (*cluster).num_weights;
+            cluster.vertices_view().set(List::from_raw_parts(
+                indices.data() as *const u32,
+                cluster.num_weights(),
+            ));
+            cluster.weights_view().set(List::from_raw_parts(
+                weights.data() as *const Real,
+                cluster.num_weights(),
+            ));
         }
     }
 
@@ -5593,11 +5463,11 @@ pub(crate) fn read_skin_cluster(
         // `read_transform_matrix` requires.
         unsafe {
             read_transform_matrix(
-                View::<Matrix>::from_ptr(&raw mut (*cluster).mesh_node_to_bone),
+                View::<Matrix>::from_ptr(cluster.mesh_node_to_bone_raw()),
                 &*(transform.data() as *const [Real; 16]),
             );
             read_transform_matrix(
-                View::<Matrix>::from_ptr(&raw mut (*cluster).bind_to_world),
+                View::<Matrix>::from_ptr(cluster.bind_to_world_raw()),
                 &*(transform_link.data() as *const [Real; 16]),
             );
         }
@@ -5613,19 +5483,12 @@ pub(crate) fn read_blend_channel(
     node: &NodeView,
     info: &ElementInfoView,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `BlendChannel` is the element struct for
-    // `ElementType::BlendChannel`.
-    let channel: *mut BlendChannel =
-        unsafe { push_element::<BlendChannel>(uc, info, ElementType::BlendChannel) };
-    ufbxi_check!(uc, !channel.is_null(), "channel");
+    let channel: Option<&View<BlendChannel>> = push_element::<BlendChannel>(uc, info);
+    ufbxi_check!(uc, channel.is_some(), "channel");
+    let channel: &View<BlendChannel> = channel.unwrap();
 
     // C: `ufbx_real_list list = { NULL, 0 };`
-    // SAFETY: `ufbx_real_list` is a plain pointer/count pair, for which the
-    // all-zero bit pattern is a valid (empty, null-data) value.
-    let mut list: List<Real> = unsafe { core::mem::zeroed() };
+    let mut list: List<Real> = crate::native::zeroed::zeroed();
     let full_weights: Option<&View<ValueArray>> = find_array(node, sp::FullWeights.as_ptr(), b'r');
     if let Some(full_weights) = full_weights {
         // The `'r'` payload is a run of `size` reals.
@@ -5647,7 +5510,7 @@ pub(crate) fn read_blend_channel(
     // `count == 0` operand is checked first, then the `deform_percent` presence;
     // both are side-effect free, so the nested form preserves the `&&` order.
     // SAFETY: `channel` is the fresh non-null element pushed above.
-    if unsafe { (*channel).element.props.props.count } == 0 {
+    if channel.element().props().props_view().count() == 0 {
         if let Some(deform_percent) = deform_percent {
             let num_shape_props: usize = 1;
             let shape_props: *mut Prop = uc.result_view().push_zero::<Prop>(num_shape_props);
@@ -5675,8 +5538,11 @@ pub(crate) fn read_blend_channel(
             // SAFETY: `channel` is the fresh non-null element and `shape_props`
             // is the result-owned run of `num_shape_props` props filled in above.
             unsafe {
-                (*channel).element.props.props.data = shape_props;
-                (*channel).element.props.props.count = num_shape_props;
+                channel
+                    .element()
+                    .props()
+                    .props_view()
+                    .set(List::from_raw_parts(shape_props, num_shape_props));
             }
         }
     }
@@ -5986,17 +5852,9 @@ pub(crate) fn read_animation_curve(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `AnimCurve` is the element struct for `ElementType::AnimCurve`.
-    let curve: *mut AnimCurve =
-        unsafe { push_element::<AnimCurve>(uc, info, ElementType::AnimCurve) };
-    ufbxi_check!(uc, !curve.is_null(), "curve");
-    // SAFETY: `curve` is the fresh non-null element pushed above, owned by uc's
-    // element buffer — write-capable provenance, live and unmoved for the rest of
-    // the load.
-    let curve: &View<AnimCurve> = unsafe { View::<AnimCurve>::from_ptr(curve) };
+    let curve: Option<&View<AnimCurve>> = push_element::<AnimCurve>(uc, info);
+    ufbxi_check!(uc, curve.is_some(), "curve");
+    let curve: &View<AnimCurve> = curve.unwrap();
 
     read_extrapolation(curve.pre_extrapolation_view(), node, &sp::Pre_Extrapolation);
     read_extrapolation(
@@ -6479,17 +6337,9 @@ pub(crate) fn read_material(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Material` is the element struct for `ElementType::Material`.
-    let material: *mut Material =
-        unsafe { push_element::<Material>(uc, info, ElementType::Material) };
-    ufbxi_check!(uc, !material.is_null(), "material");
-    // SAFETY: `material` is the fresh non-null element pushed above — a
-    // result-buffer slot that stays alive, unmoved and write-capable for the
-    // rest of this call.
-    let material: &View<Material, Mut> = unsafe { View::<Material>::from_ptr(material) };
+    let material: Option<&View<Material>> = push_element::<Material>(uc, info);
+    ufbxi_check!(uc, material.is_some(), "material");
+    let material: &View<Material> = material.unwrap();
 
     if let Some(got) = find_val1::<Checked<String>>(node, sp::ShadingModel.as_ptr()) {
         material.set_shading_model_name(got.0);
@@ -6509,16 +6359,9 @@ pub(crate) fn read_texture(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Texture` is the element struct for `ElementType::Texture`.
-    let texture: *mut Texture = unsafe { push_element::<Texture>(uc, info, ElementType::Texture) };
-    ufbxi_check!(uc, !texture.is_null(), "texture");
-    // SAFETY: `texture` is the fresh non-null element pushed above — a
-    // result-buffer slot that stays alive, unmoved and write-capable for the
-    // rest of this call.
-    let texture: &View<Texture, Mut> = unsafe { View::<Texture>::from_ptr(texture) };
+    let texture: Option<&View<Texture>> = push_element::<Texture>(uc, info);
+    ufbxi_check!(uc, texture.is_some(), "texture");
+    let texture: &View<Texture> = texture.unwrap();
 
     texture.set_type(TextureType::File);
 
@@ -6562,26 +6405,20 @@ pub(crate) fn read_layered_texture(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Texture` is the element struct for `ElementType::Texture`.
-    let texture: *mut Texture = unsafe { push_element::<Texture>(uc, info, ElementType::Texture) };
-    ufbxi_check!(uc, !texture.is_null(), "texture");
+    let texture: Option<&View<Texture>> = push_element::<Texture>(uc, info);
+    ufbxi_check!(uc, texture.is_some(), "texture");
+    let texture: &View<Texture> = texture.unwrap();
 
-    // SAFETY: `texture` is the fresh non-null element pushed above.
-    unsafe {
-        (*texture).type_ = TextureType::Layered;
+    texture.set_type(TextureType::Layered);
 
-        (*texture).filename = EMPTY_STRING.0;
-        (*texture).absolute_filename = EMPTY_STRING.0;
-        (*texture).relative_filename = EMPTY_STRING.0;
-    }
+    texture.set_filename(EMPTY_STRING.0);
+    texture.set_absolute_filename(EMPTY_STRING.0);
+    texture.set_relative_filename(EMPTY_STRING.0);
 
     // SAFETY: `texture` is the fresh non-null element, so its `element_id` is the
     // id `push_element` just assigned to it.
     let extra: *mut TextureExtra =
-        unsafe { push_element_extra::<TextureExtra>(uc, (*texture).element.element_id) };
+        push_element_extra::<TextureExtra>(uc, texture.element().element_id());
     ufbxi_check!(uc, !extra.is_null(), "extra");
 
     let alphas: Option<&View<ValueArray>> = find_array(node, sp::Alphas.as_ptr(), b'r');
@@ -6614,15 +6451,9 @@ pub(crate) fn read_video(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Video` is the element struct for `ElementType::Video`.
-    let video: *mut Video = unsafe { push_element::<Video>(uc, info, ElementType::Video) };
-    ufbxi_check!(uc, !video.is_null(), "video");
-    // SAFETY: `video` is the fresh non-null element pushed above — a result-buffer
-    // slot that stays alive, unmoved and write-capable for the rest of this call.
-    let video: &View<Video, Mut> = unsafe { View::<Video>::from_ptr(video) };
+    let video: Option<&View<Video>> = push_element::<Video>(uc, info);
+    ufbxi_check!(uc, video.is_some(), "video");
+    let video: &View<Video> = video.unwrap();
 
     video.set_filename(EMPTY_STRING.0);
     video.set_absolute_filename(EMPTY_STRING.0);
@@ -6669,13 +6500,9 @@ pub(crate) fn read_anim_stack(
 ) -> Result<(), Fail> {
     let _ = node; // C: `(void)node;`
 
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `AnimStack` is the element struct for `ElementType::AnimStack`.
-    let stack: *mut AnimStack =
-        unsafe { push_element::<AnimStack>(uc, info, ElementType::AnimStack) };
-    ufbxi_check!(uc, !stack.is_null(), "stack");
+    let stack: Option<&View<AnimStack>> = push_element::<AnimStack>(uc, info);
+    ufbxi_check!(uc, stack.is_some(), "stack");
+    let stack: &View<AnimStack> = stack.unwrap();
 
     let hash: u32 = crate::native::hash::hash_ptr!(info.name_view().data());
     // The map's comparator (`map_cmp_const_char_ptr`) only READS the key slot,
@@ -6699,7 +6526,7 @@ pub(crate) fn read_anim_stack(
         // arena `ufbxi_tmp_anim_stack` whose two fields are written here.
         unsafe {
             (*entry).name = info.name_view().data();
-            (*entry).stack = stack;
+            (*entry).stack = stack.get();
         }
     }
 
@@ -6714,17 +6541,9 @@ pub(crate) fn read_pose(
     info: &ElementInfoView,
     sub_type: &[u8],
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Pose` is the element struct for `ElementType::Pose`.
-    let pose: *mut Pose = unsafe { push_element::<Pose>(uc, info, ElementType::Pose) };
-    ufbxi_check!(uc, !pose.is_null(), "pose");
-    // SAFETY: `pose` is the fresh non-null element just pushed into uc's own
-    // element arena — reached through `*mut` (write-capable provenance for
-    // `Mut`), live and unmoved for the rest of the load; the fields below are
-    // the ones this function fills in.
-    let pose: &View<Pose> = unsafe { View::<Pose>::from_ptr(pose) };
+    let pose: Option<&View<Pose>> = push_element::<Pose>(uc, info);
+    ufbxi_check!(uc, pose.is_some(), "pose");
+    let pose: &View<Pose> = pose.unwrap();
 
     // TODO: What are the actual other types?
     // C-parity: `sub_type` is matched by POINTER IDENTITY against the interned
@@ -6824,16 +6643,9 @@ pub(crate) fn sort_shader_prop_bindings(
     // the matched triple `grow_array` requires.
     ufbxi_check!(
         uc,
-        unsafe {
-            grow_array::<u8>(
-                uc.ator_tmp_view(),
-                uc.tmp_arr_mut_ptr(),
-                uc.tmp_arr_size_mut_ptr(),
-                bindings
+        uc.grow_tmp_arr(bindings
                     .len()
-                    .wrapping_mul(size_of::<ShaderPropBinding>()),
-            )
-        },
+                    .wrapping_mul(size_of::<ShaderPropBinding>())),
         // C-parity: `ufbxi_check`'s `cond` is not preceded by `#`/`##` in its own
         // replacement list, so argument prescan expands `ufbxi_grow_array` before
         // `ufbxi_cond_str` stringifies it (C11 6.10.3.1). Verbatim post-expansion text.
@@ -6862,17 +6674,11 @@ pub(crate) fn read_binding_table(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `ShaderBinding` is the element struct for
-    // `ElementType::ShaderBinding`.
-    let bindings: *mut ShaderBinding =
-        unsafe { push_element::<ShaderBinding>(uc, info, ElementType::ShaderBinding) };
-    ufbxi_check!(uc, !bindings.is_null(), "bindings");
+    let bindings: Option<&View<ShaderBinding>> = push_element::<ShaderBinding>(uc, info);
+    ufbxi_check!(uc, bindings.is_some(), "bindings");
+    let bindings: &View<ShaderBinding> = bindings.unwrap();
     // SAFETY: `bindings` is the fresh non-null result-arena element checked
     // above and stays live and unmoved for the rest of the load.
-    let bindings = unsafe { View::<ShaderBinding>::from_ptr(bindings) };
 
     let mut num_entries: usize = 0;
     // C: `ufbxi_for (ufbxi_node, n, node->children, node->num_children)`
@@ -6941,14 +6747,8 @@ pub(crate) fn read_selection_set(
 ) -> Result<(), Fail> {
     let _ = node; // C: `(void)node;`
 
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `SelectionSet` is the element struct for
-    // `ElementType::SelectionSet`.
-    let set: *mut SelectionSet =
-        unsafe { push_element::<SelectionSet>(uc, info, ElementType::SelectionSet) };
-    ufbxi_check!(uc, !set.is_null(), "set");
+    let set: Option<&View<SelectionSet>> = push_element::<SelectionSet>(uc, info);
+    ufbxi_check!(uc, set.is_some(), "set");
 
     Ok(())
 }
@@ -6986,17 +6786,11 @@ pub(crate) fn read_selection_node(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `SelectionNode` is the element struct for
-    // `ElementType::SelectionNode`.
-    let sel: *mut SelectionNode =
-        unsafe { push_element::<SelectionNode>(uc, info, ElementType::SelectionNode) };
-    ufbxi_check!(uc, !sel.is_null(), "sel");
+    let sel: Option<&View<SelectionNode>> = push_element::<SelectionNode>(uc, info);
+    ufbxi_check!(uc, sel.is_some(), "sel");
+    let sel: &View<SelectionNode> = sel.unwrap();
     // SAFETY: `sel` is the fresh non-null element pushed above (checked) — scene
     // arena memory, live and unmoved, with write-capable provenance.
-    let sel: &View<SelectionNode, Mut> = unsafe { View::<SelectionNode, Mut>::from_ptr(sel) };
 
     let mut in_set: i32 = 0;
     if let Some(got) = find_val1::<i32>(node, sp::IsTheNodeInSet.as_ptr()) {
@@ -7029,13 +6823,8 @@ pub(crate) fn read_character(
 ) -> Result<(), Fail> {
     let _ = node; // C: `(void)node;`
 
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Character` is the element struct for `ElementType::Character`.
-    let character: *mut Character =
-        unsafe { push_element::<Character>(uc, info, ElementType::Character) };
-    ufbxi_check!(uc, !character.is_null(), "character");
+    let character: Option<&View<Character>> = push_element::<Character>(uc, info);
+    ufbxi_check!(uc, character.is_some(), "character");
 
     // TODO: There's some extremely cursed all-caps data in characters
 
@@ -7049,26 +6838,19 @@ pub(crate) fn read_audio_clip(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `AudioClip` is the element struct for `ElementType::AudioClip`.
-    let audio: *mut AudioClip =
-        unsafe { push_element::<AudioClip>(uc, info, ElementType::AudioClip) };
-    ufbxi_check!(uc, !audio.is_null(), "audio");
+    let audio: Option<&View<AudioClip>> = push_element::<AudioClip>(uc, info);
+    ufbxi_check!(uc, audio.is_some(), "audio");
+    let audio: &View<AudioClip> = audio.unwrap();
 
-    // SAFETY: `audio` is the fresh non-null element pushed above.
-    unsafe {
-        (*audio).filename = EMPTY_STRING.0;
-        (*audio).absolute_filename = EMPTY_STRING.0;
-        (*audio).relative_filename = EMPTY_STRING.0;
-    }
+    audio.set_filename(EMPTY_STRING.0);
+    audio.set_absolute_filename(EMPTY_STRING.0);
+    audio.set_relative_filename(EMPTY_STRING.0);
 
     let content_node = find_child(node, sp::Content.as_ptr());
     // SAFETY: `audio` is the fresh non-null element pushed above, so
-    // `&raw mut (*audio).content` is a live `ufbx_blob` destination with
+    // `audio.content_raw()` is a live `ufbx_blob` destination with
     // write-capable provenance, live and unmoved for the call.
-    let content_blob: &BlobView = unsafe { BlobView::from_ptr(&raw mut (*audio).content) };
+    let content_blob: &BlobView = unsafe { BlobView::from_ptr(audio.content_raw()) };
     read_embedded_blob(uc, content_blob, content_node)?;
 
     Ok(())
@@ -7124,19 +6906,9 @@ pub(crate) fn read_constraint(
 ) -> Result<(), Fail> {
     let _ = node; // C: `(void)node;`
 
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Constraint` is the element struct for
-    // `ElementType::Constraint`.
-    let constraint: *mut Constraint =
-        unsafe { push_element::<Constraint>(uc, info, ElementType::Constraint) };
-    ufbxi_check!(uc, !constraint.is_null(), "constraint");
-    // SAFETY: `constraint` is the fresh non-null element just pushed into uc's
-    // own element arena — reached through `*mut` (write-capable provenance for
-    // `Mut`), live and unmoved for the rest of the load; the fields below are
-    // the ones this function fills in.
-    let constraint: &View<Constraint> = unsafe { View::<Constraint>::from_ptr(constraint) };
+    let constraint: Option<&View<Constraint>> = push_element::<Constraint>(uc, info);
+    ufbxi_check!(uc, constraint.is_some(), "constraint");
+    let constraint: &View<Constraint> = constraint.unwrap();
 
     if let Some(got) = find_val1::<Checked<String>>(node, sp::Type.as_ptr()) {
         constraint.set_type_name(got.0);
@@ -7229,7 +7001,7 @@ pub(crate) unsafe fn read_synthetic_attribute(
         // SAFETY: `ufbx_string` is a plain pointer/length pair, for which the
         // all-zero bit pattern is a valid (empty, null-data) value.
         let (mut attrib_type_str, mut attrib_name_str): (String, String) =
-            unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
+            crate::native::zeroed::zeroed();
         split_type_and_name(
             uc,
             View::from_ref(&type_and_name),
@@ -7473,10 +7245,7 @@ pub(crate) fn read_global_settings(uc: &Context, node: &NodeView) -> Result<(), 
 // ufbx.c:15030-15182 `ufbxi_read_object`
 #[inline(never)]
 pub(crate) fn read_object(uc: &Context, node: &NodeView) -> Result<(), Fail> {
-    // SAFETY: `ElementInfo` is a plain C aggregate of scalars, pointers and
-    // `Option<Ref<_>>` niches, so the all-zero bit pattern is valid; `node` is
-    // a parse-tree NodeView, which is what the DOM lookup expects.
-    let mut info: ElementInfo = unsafe { core::mem::zeroed() };
+    let mut info: ElementInfo = crate::native::zeroed::zeroed();
     info.dom_node = get_dom_node(uc, Some(node));
 
     if node.name() == sp::GlobalSettings.as_ptr() {
@@ -7534,8 +7303,7 @@ pub(crate) fn read_object(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     }
 
     // C: `ufbx_string type_str;` — fully written by `ufbxi_split_type_and_name`.
-    // SAFETY: all-zero is a valid `ufbx_string`.
-    let mut type_str: String = unsafe { core::mem::zeroed() };
+    let mut type_str: String = crate::native::zeroed::zeroed();
     split_type_and_name(
         uc,
         View::from_ref(&type_and_name),
@@ -7907,6 +7675,10 @@ pub(crate) struct ObjectBatch {
     pub task_index: u32,
 }
 
+crate::native::zeroed::zeroable_struct! {
+    ObjectBatch { nodes, num_nodes, task_index }
+}
+
 // ufbx.c:15212-15317 `ufbxi_read_objects_threaded`
 //
 // Stays `unsafe fn`: it drives the thread pool. `ufbxi_thread_pool` is read and
@@ -7924,9 +7696,7 @@ pub(crate) unsafe fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
     // C: `ufbxi_object_batch batches[UFBX_THREAD_GROUP_COUNT]; // ufbxi_uninit`
     // + `memset(batches, 0, sizeof(batches));` — collapsed into a zero
     // initializer (precedent: `bits_counts` in `native::deflate`).
-    // SAFETY: `ObjectBatch` holds only integers and a nullable node-run pointer,
-    // so the all-zero bit pattern is a valid (empty) batch.
-    let mut batches: [ObjectBatch; THREAD_GROUP_COUNT] = unsafe { core::mem::zeroed() }; // ufbxi_uninit
+    let mut batches: [ObjectBatch; THREAD_GROUP_COUNT] = crate::native::zeroed::zeroed(); // ufbxi_uninit
 
     let mut empty_count: usize = 0;
     let mut batch_index: usize = 0;
@@ -7994,14 +7764,7 @@ pub(crate) unsafe fn read_objects_threaded(uc: &Context) -> Result<(), Fail> {
                 // element type `u8` matches the `T` requested.
                 ufbxi_check!(
                     uc,
-                    unsafe {
-                        grow_array::<u8>(
-                            uc.ator_tmp_view(),
-                            uc.read_buffer_mut_ptr(),
-                            uc.read_buffer_size_mut_ptr(),
-                            size,
-                        )
-                    },
+                    uc.grow_read_buffer(size),
                     // C-parity: verbatim post-expansion `#cond` text (see the C11
                     // 6.10.3.1 note in `sort_shader_prop_bindings`).
                     "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->read_buffer)), (&uc->read_buffer), (&uc->read_buffer_size), (size))"
@@ -8343,20 +8106,16 @@ pub(crate) unsafe fn read_take_anim_channel(
     // SAFETY: `&raw mut curve_fbx_id` is a live local `uint64_t` slot, `name` is the
     // caller's NUL-terminated channel name (fn contract), and `AnimCurve` is the
     // element struct for `ElementType::AnimCurve`.
-    let curve: *mut AnimCurve = unsafe {
+    let curve: Option<&View<AnimCurve>> = unsafe {
         push_synthetic_element::<AnimCurve>(
             uc,
             ScalarView::from_mut(&mut curve_fbx_id),
             Some(node),
             name,
-            ElementType::AnimCurve,
         )
     };
-    ufbxi_check!(uc, !curve.is_null(), "curve");
-    // SAFETY: `curve` is the fresh non-null element pushed above — a live
-    // `ufbx_anim_curve` in uc's own result arena, reached through `*mut`
-    // (write-capable provenance for `Mut`).
-    let curve: &View<AnimCurve> = unsafe { View::<AnimCurve>::from_ptr(curve) };
+    ufbxi_check!(uc, curve.is_some(), "curve");
+    let curve: &View<AnimCurve> = curve.unwrap();
 
     // SAFETY: `connect_op` reads the `prop` string it is handed; `curve`'s
     // `element.name` is the interned scene string the push installed.
@@ -8834,13 +8593,12 @@ unsafe fn read_take_prop_channel_rec(
         // SAFETY: `&raw mut value_fbx_id` is a live local `uint64_t` slot and
         // `name.data` is the caller's NUL-terminated interned name; `AnimValue` is
         // the element struct for `ElementType::AnimValue`.
-        let value: *mut AnimValue = unsafe {
+        let value: Option<&View<AnimValue>> = unsafe {
             push_synthetic_element::<AnimValue>(
                 uc,
                 ScalarView::from_mut(&mut value_fbx_id),
                 Some(node),
                 name.data,
-                ElementType::AnimValue,
             )
         };
         // PORT DIVERGENCE (ufbx.c:15735): C omits this check, so a null `value`
@@ -8848,7 +8606,8 @@ unsafe fn read_take_prop_channel_rec(
         // force the `connect_oo` below to fail) reaches the projection in the
         // loop and is dereferenced. Guard it here, matching every other
         // `push_synthetic_element` site; reconcile once upstream lands the fix.
-        ufbxi_check!(uc, !value.is_null(), "value");
+        ufbxi_check!(uc, value.is_some(), "value");
+        let value: &View<AnimValue> = value.unwrap();
 
         // Add a "virtual" connection between the animated property and the layer/target
         connect_oo(uc, value_fbx_id, layer_fbx_id)?;
@@ -8866,7 +8625,7 @@ unsafe fn read_take_prop_channel_rec(
             // element's own `ufbx_real`; `ScalarView<Real>` is `repr(transparent)`
             // over `Real` and the arena element is written only through it here.
             let p_default: &ScalarView<Real> = unsafe {
-                &*((&raw mut (*value).default_value as *mut Real).add(i) as *const ScalarView<Real>)
+                &*((value.default_value_raw() as *mut Real).add(i) as *const ScalarView<Real>)
             };
             // SAFETY: `channel_names[i]` is the NUL-terminated `'C'` value fetched
             // for that channel — an interned pool string live for the scene.
@@ -8930,9 +8689,7 @@ pub(crate) fn read_take_object(
 // ufbx.c:15771-15832 `ufbxi_read_take`
 #[inline(never)]
 pub(crate) fn read_take(uc: &Context, node: &NodeView) -> Result<(), Fail> {
-    // SAFETY: `ufbx_prop` is a plain C aggregate of strings, scalars and enum
-    // tags whose all-zero bit pattern is valid.
-    let mut tmp_props: [Prop; 4] = unsafe { core::mem::zeroed() };
+    let mut tmp_props: [Prop; 4] = crate::native::zeroed::zeroed();
     let mut num_props: u32 = 0;
 
     // C: `int64_t start, stop;` — written by each successful `"LL"` fetch.
@@ -9020,42 +8777,38 @@ pub(crate) fn read_take(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     // Treat the Take as a post-7000 version animation stack and layer.
     // SAFETY: `stack_fbx_id` is an unaliased local out-param, `node` is a
     // parse-tree NodeView and `name` is the pooled string read above.
-    let stack: *mut AnimStack = unsafe {
+    let stack: Option<&View<AnimStack>> = unsafe {
         push_synthetic_element::<AnimStack>(
             uc,
             ScalarView::from_mut(&mut stack_fbx_id),
             Some(node),
             name,
-            ElementType::AnimStack,
         )
     };
-    ufbxi_check!(uc, !stack.is_null(), "stack");
+    ufbxi_check!(uc, stack.is_some(), "stack");
+    let stack: &View<AnimStack> = stack.unwrap();
 
-    // SAFETY: `stack` is the fresh non-null element checked above.
-    unsafe {
-        (*stack).element.props.props.count = num_props as usize;
-        (*stack).element.props.props.data = uc
-            .result_view()
-            .push_copy_slice(&tmp_props[..num_props as usize]);
-        ufbxi_check!(
-            uc,
-            !(*stack).element.props.props.data.is_null(),
-            "stack->props.props.data"
-        );
-    }
+    ufbxi_check!(
+        uc,
+        stack
+            .element()
+            .props()
+            .props_view()
+            .push_copy(uc.result_view(), &tmp_props[..num_props as usize]),
+        "stack->props.props.data"
+    );
 
     // SAFETY: `layer_fbx_id` is an unaliased local out-param, `node` is a
     // parse-tree NodeView and the name is a static pooled string.
-    let layer: *mut AnimLayer = unsafe {
+    let layer: Option<&View<AnimLayer>> = unsafe {
         push_synthetic_element::<AnimLayer>(
             uc,
             ScalarView::from_mut(&mut layer_fbx_id),
             Some(node),
             sp::BaseLayer.as_ptr(),
-            ElementType::AnimLayer,
         )
     };
-    ufbxi_check!(uc, !layer.is_null(), "layer");
+    ufbxi_check!(uc, layer.is_some(), "layer");
 
     connect_oo(uc, layer_fbx_id, stack_fbx_id)?;
 
@@ -9096,9 +8849,7 @@ pub(crate) fn read_legacy_settings(uc: &Context, node: &NodeView) -> Result<(), 
     }
     uc.set_read_legacy_settings(true);
 
-    // SAFETY: `ufbx_prop` is a plain C aggregate whose all-zero bit pattern is
-    // valid.
-    let mut tmp_props: [Prop; 2] = unsafe { core::mem::zeroed() };
+    let mut tmp_props: [Prop; 2] = crate::native::zeroed::zeroed();
     let mut num_props: u32 = 0;
 
     let frame_rate = find_child_strcmp(node, b"FrameRate");
@@ -9304,19 +9055,17 @@ pub(crate) fn read_root(uc: &Context) -> Result<(), Fail> {
             let mut root_info: ElementInfo = core::mem::zeroed();
             root_info.fbx_id = uc.root_id();
             root_info.name = EMPTY_STRING.0;
-            let root: *mut UfbxNode = push_element::<UfbxNode>(
-                uc,
-                View::<ElementInfo>::from_mut(&mut root_info),
-                ElementType::Node,
-            );
-            ufbxi_check!(uc, !root.is_null(), "root");
+            let root: Option<&View<UfbxNode>> =
+                push_element::<UfbxNode>(uc, View::<ElementInfo>::from_mut(&mut root_info));
+            ufbxi_check!(uc, root.is_some(), "root");
+            let root: &View<UfbxNode> = root.unwrap();
             // SAFETY: `root` is the fresh non-null element the push returns,
             // living in uc's own write-capable element arena.
-            setup_root_node(uc, View::<UfbxNode>::from_ptr(root));
+            setup_root_node(uc, root);
             ufbxi_check!(
             uc,
             !uc.tmp_node_ids_view()
-                .push_copy_ref(&(*root).element.element_id)
+                .push_copy_ref(&root.element().element_id())
                 .is_null(),
             // C-parity: verbatim post-expansion `#cond` text (see the C11
             // 6.10.3.1 note in `sort_shader_prop_bindings`).
@@ -9756,37 +9505,30 @@ pub(crate) unsafe fn read_legacy_material(
     // SAFETY: `name` is null or NUL-terminated and its bytes stay live for the
     // scene (fn contract); `Material` is the element struct for
     // `ElementType::Material`.
-    let material: *mut Material = unsafe {
-        push_synthetic_element::<Material>(uc, p_fbx_id, Some(node), name, ElementType::Material)
-    };
-    ufbxi_check!(uc, !material.is_null(), "material");
+    let material: Option<&View<Material>> =
+        unsafe { push_synthetic_element::<Material>(uc, p_fbx_id, Some(node), name) };
+    ufbxi_check!(uc, material.is_some(), "material");
+    let material: &View<Material> = material.unwrap();
 
     // C: `ufbx_prop tmp_props[ufbxi_arraycount(ufbxi_legacy_material_props)];`
     // — uninitialized in C; only the `num_props` prefix that
     // `ufbxi_read_legacy_props()` wrote is ever read (upstream carries no
     // `// ufbxi_uninit` marker here).
-    // SAFETY: `ufbx_prop` is a C aggregate of pointer/length pairs, scalars and
-    // enum tags, for which the all-zero bit pattern is a valid value.
-    let mut tmp_props: [Prop; LEGACY_MATERIAL_PROPS_COUNT] = unsafe { core::mem::zeroed() };
+    let mut tmp_props: [Prop; LEGACY_MATERIAL_PROPS_COUNT] = crate::native::zeroed::zeroed();
     let num_props: usize = read_legacy_props(node, &mut tmp_props, &LEGACY_MATERIAL_PROPS);
 
-    // SAFETY: `material` is the fresh non-null element pushed above.
-    unsafe {
-        (*material).shading_model_name = EMPTY_STRING.0;
-        (*material).element.props.props.count = num_props;
-        (*material).element.props.props.data =
-            uc.result_view().push_copy_slice(&tmp_props[..num_props]);
-        ufbxi_check!(
-            uc,
-            !(*material).element.props.props.data.is_null(),
-            "material->props.props.data"
-        );
-    }
+    material.set_shading_model_name(EMPTY_STRING.0);
+    ufbxi_check!(
+        uc,
+        material
+            .element()
+            .props()
+            .props_view()
+            .push_copy(uc.result_view(), &tmp_props[..num_props]),
+        "material->props.props.data"
+    );
 
-    // SAFETY: `material` is the fresh non-null element pushed above.
-    unsafe {
-        (*material).shader_prop_prefix = EMPTY_STRING.0;
-    }
+    material.set_shader_prop_prefix(EMPTY_STRING.0);
 
     Ok(())
 }
@@ -9809,16 +9551,10 @@ pub(crate) unsafe fn read_legacy_link(
     // SAFETY: `name` is null or NUL-terminated and its bytes stay live for the
     // scene (fn contract); `SkinCluster` is the element struct for
     // `ElementType::SkinCluster`.
-    let cluster: *mut SkinCluster = unsafe {
-        push_synthetic_element::<SkinCluster>(
-            uc,
-            p_fbx_id,
-            Some(node),
-            name,
-            ElementType::SkinCluster,
-        )
-    };
-    ufbxi_check!(uc, !cluster.is_null(), "cluster");
+    let cluster: Option<&View<SkinCluster>> =
+        unsafe { push_synthetic_element::<SkinCluster>(uc, p_fbx_id, Some(node), name) };
+    ufbxi_check!(uc, cluster.is_some(), "cluster");
+    let cluster: &View<SkinCluster> = cluster.unwrap();
 
     // TODO: Merge with ufbxi_read_skin_cluster(), at least partially?
     let indices: Option<&View<ValueArray>> = find_array(node, sp::Indexes.as_ptr(), b'i');
@@ -9831,15 +9567,19 @@ pub(crate) unsafe fn read_legacy_link(
             indices.size() == weights.size(),
             "indices->size == weights->size"
         );
-        // SAFETY: `cluster` is the fresh non-null element pushed above, and the
-        // two live array descriptors carry `size` `uint32_t` / `ufbx_real` values
-        // respectively, with the two sizes equal (checked above).
+        cluster.set_num_weights(indices.size());
+        // SAFETY: `find_array` returned an `'i'` (`u32`) and an `'r'` (`Real`)
+        // array, each `size` initialized elements that live as long as the
+        // scene (retained arrays are pushed on the result buffer).
         unsafe {
-            (*cluster).num_weights = indices.size();
-            (*cluster).vertices.data = indices.data() as *const u32;
-            (*cluster).weights.data = weights.data() as *const Real;
-            (*cluster).vertices.count = (*cluster).num_weights;
-            (*cluster).weights.count = (*cluster).num_weights;
+            cluster.vertices_view().set(List::from_raw_parts(
+                indices.data() as *const u32,
+                cluster.num_weights(),
+            ));
+            cluster.weights_view().set(List::from_raw_parts(
+                weights.data() as *const Real,
+                cluster.num_weights(),
+            ));
         }
     }
 
@@ -9862,11 +9602,11 @@ pub(crate) unsafe fn read_legacy_link(
         // `read_transform_matrix` reads.
         unsafe {
             read_transform_matrix(
-                View::<Matrix>::from_ptr(&raw mut (*cluster).mesh_node_to_bone),
+                View::<Matrix>::from_ptr(cluster.mesh_node_to_bone_raw()),
                 &*(transform.data() as *const [Real; 16]),
             );
             read_transform_matrix(
-                View::<Matrix>::from_ptr(&raw mut (*cluster).bind_to_world),
+                View::<Matrix>::from_ptr(cluster.bind_to_world_raw()),
                 &*(transform_link.data() as *const [Real; 16]),
             );
         }
@@ -9882,30 +9622,23 @@ pub(crate) fn read_legacy_light(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Light` is the element struct for `ElementType::Light`.
-    let light: *mut Light = unsafe { push_element::<Light>(uc, info, ElementType::Light) };
-    ufbxi_check!(uc, !light.is_null(), "light");
+    let light: Option<&View<Light>> = push_element::<Light>(uc, info);
+    ufbxi_check!(uc, light.is_some(), "light");
+    let light: &View<Light> = light.unwrap();
 
     // C: `ufbx_prop tmp_props[ufbxi_arraycount(ufbxi_legacy_light_props)];`
-    // SAFETY: `ufbx_prop` is a C aggregate of pointer/length pairs, scalars and
-    // enum tags, for which the all-zero bit pattern is a valid value.
-    let mut tmp_props: [Prop; LEGACY_LIGHT_PROPS_COUNT] = unsafe { core::mem::zeroed() };
+    let mut tmp_props: [Prop; LEGACY_LIGHT_PROPS_COUNT] = crate::native::zeroed::zeroed();
     let num_props: usize = read_legacy_props(node, &mut tmp_props, &LEGACY_LIGHT_PROPS);
 
-    // SAFETY: `light` is the fresh non-null element pushed above.
-    unsafe {
-        (*light).element.props.props.count = num_props;
-        (*light).element.props.props.data =
-            uc.result_view().push_copy_slice(&tmp_props[..num_props]);
-        ufbxi_check!(
-            uc,
-            !(*light).element.props.props.data.is_null(),
-            "light->props.props.data"
-        );
-    }
+    ufbxi_check!(
+        uc,
+        light
+            .element()
+            .props()
+            .props_view()
+            .push_copy(uc.result_view(), &tmp_props[..num_props]),
+        "light->props.props.data"
+    );
 
     Ok(())
 }
@@ -9917,30 +9650,23 @@ pub(crate) fn read_legacy_camera(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Camera` is the element struct for `ElementType::Camera`.
-    let camera: *mut Camera = unsafe { push_element::<Camera>(uc, info, ElementType::Camera) };
-    ufbxi_check!(uc, !camera.is_null(), "camera");
+    let camera: Option<&View<Camera>> = push_element::<Camera>(uc, info);
+    ufbxi_check!(uc, camera.is_some(), "camera");
+    let camera: &View<Camera> = camera.unwrap();
 
     // C: `ufbx_prop tmp_props[ufbxi_arraycount(ufbxi_legacy_camera_props)];`
-    // SAFETY: `ufbx_prop` is a C aggregate of pointer/length pairs, scalars and
-    // enum tags, for which the all-zero bit pattern is a valid value.
-    let mut tmp_props: [Prop; LEGACY_CAMERA_PROPS_COUNT] = unsafe { core::mem::zeroed() };
+    let mut tmp_props: [Prop; LEGACY_CAMERA_PROPS_COUNT] = crate::native::zeroed::zeroed();
     let num_props: usize = read_legacy_props(node, &mut tmp_props, &LEGACY_CAMERA_PROPS);
 
-    // SAFETY: `camera` is the fresh non-null element pushed above.
-    unsafe {
-        (*camera).element.props.props.count = num_props;
-        (*camera).element.props.props.data =
-            uc.result_view().push_copy_slice(&tmp_props[..num_props]);
-        ufbxi_check!(
-            uc,
-            !(*camera).element.props.props.data.is_null(),
-            "camera->props.props.data"
-        );
-    }
+    ufbxi_check!(
+        uc,
+        camera
+            .element()
+            .props()
+            .props_view()
+            .push_copy(uc.result_view(), &tmp_props[..num_props]),
+        "camera->props.props.data"
+    );
 
     Ok(())
 }
@@ -9952,17 +9678,12 @@ pub(crate) fn read_legacy_limb_node(
     node: &NodeView,
     info: &View<ElementInfo, Mut>,
 ) -> Result<(), Fail> {
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Bone` is the element struct for `ElementType::Bone`.
-    let bone: *mut Bone = unsafe { push_element::<Bone>(uc, info, ElementType::Bone) };
-    ufbxi_check!(uc, !bone.is_null(), "bone");
+    let bone: Option<&View<Bone>> = push_element::<Bone>(uc, info);
+    ufbxi_check!(uc, bone.is_some(), "bone");
+    let bone: &View<Bone> = bone.unwrap();
 
     // C: `ufbx_prop tmp_props[ufbxi_arraycount(ufbxi_legacy_bone_props)];`
-    // SAFETY: `ufbx_prop` is a C aggregate of pointer/length pairs, scalars and
-    // enum tags, for which the all-zero bit pattern is a valid value.
-    let mut tmp_props: [Prop; LEGACY_BONE_PROPS_COUNT] = unsafe { core::mem::zeroed() };
+    let mut tmp_props: [Prop; LEGACY_BONE_PROPS_COUNT] = crate::native::zeroed::zeroed();
     let mut num_props: usize = 0;
 
     let prop_node = find_child_strcmp(node, b"Properties");
@@ -9970,17 +9691,14 @@ pub(crate) fn read_legacy_limb_node(
         num_props = read_legacy_props(prop_node, &mut tmp_props, &LEGACY_BONE_PROPS);
     }
 
-    // SAFETY: `bone` is the fresh non-null element pushed above.
-    unsafe {
-        (*bone).element.props.props.count = num_props;
-        (*bone).element.props.props.data =
-            uc.result_view().push_copy_slice(&tmp_props[..num_props]);
-        ufbxi_check!(
-            uc,
-            !(*bone).element.props.props.data.is_null(),
-            "bone->props.props.data"
-        );
-    }
+    ufbxi_check!(
+        uc,
+        bone.element()
+            .props()
+            .props_view()
+            .push_copy(uc.result_view(), &tmp_props[..num_props]),
+        "bone->props.props.data"
+    );
 
     Ok(())
 }
@@ -10001,18 +9719,14 @@ pub(crate) fn read_legacy_mesh(
     let node_vertices: &NodeView = node_vertices.unwrap();
     let node_indices: &NodeView = node_indices.unwrap();
 
-    // SAFETY: `info` views the caller's live `ufbxi_element_info`, whose `name`
-    // is a pooled NUL-terminated string and whose `props`/`dom_node` point into
-    // uc's own buffers, so all three survive being stored into the element by
-    // pointer; `Mesh` is the element struct for `ElementType::Mesh`.
-    let mesh: *mut Mesh = unsafe { push_element::<Mesh>(uc, info, ElementType::Mesh) };
-    ufbxi_check!(uc, !mesh.is_null(), "mesh");
+    let mesh: Option<&View<Mesh>> = push_element::<Mesh>(uc, info);
+    ufbxi_check!(uc, mesh.is_some(), "mesh");
+    let mesh: &View<Mesh> = mesh.unwrap();
     // SAFETY: `mesh` is the fresh non-null element just pushed into uc's
     // `tmp_elements` arena (elements live there until finalize copies them into
     // the result arena) — reached through `*mut` (write-capable provenance for
     // `Mut`) and live for the borrow; the fields accessed below are initialized
     // at each use site, as this function fills them in.
-    let mesh = unsafe { View::<Mesh>::from_ptr(mesh) };
 
     read_synthetic_blend_shapes(uc, node, info)?;
 
@@ -10279,7 +9993,7 @@ pub(crate) fn read_legacy_mesh(
     }
 
     let mut skin_fbx_id: u64 = 0;
-    let mut skin: *mut SkinDeformer = core::ptr::null_mut();
+    let mut skin: Option<&View<SkinDeformer>> = None;
 
     // Materials, Skin Clusters
     // C: `ufbxi_for(ufbxi_node, child, node->children, node->num_children)`
@@ -10290,8 +10004,7 @@ pub(crate) fn read_legacy_mesh(
             // written by `split_type_and_name` below.
             // SAFETY: `ufbx_string` is a plain pointer/length pair, for which
             // the all-zero bit pattern is a valid (empty, null-data) value.
-            let (mut type_, mut name): (String, String) =
-                unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
+            let (mut type_, mut name): (String, String) = crate::native::zeroed::zeroed();
             let Unchecked(type_and_name) = ufbxi_check_some!(
                 uc,
                 get_val1::<Unchecked<String>>(child),
@@ -10310,8 +10023,7 @@ pub(crate) fn read_legacy_mesh(
             // written by `split_type_and_name` below.
             // SAFETY: `ufbx_string` is a plain pointer/length pair, for which
             // the all-zero bit pattern is a valid (empty, null-data) value.
-            let (mut type_, mut name): (String, String) =
-                unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
+            let (mut type_, mut name): (String, String) = crate::native::zeroed::zeroed();
             let Unchecked(type_and_name) = ufbxi_check_some!(
                 uc,
                 get_val1::<Unchecked<String>>(child),
@@ -10325,7 +10037,7 @@ pub(crate) fn read_legacy_mesh(
             let node_fbx_id: u64 = synthetic_id_from_string(uc, type_and_name.data);
             ufbxi_check!(uc, node_fbx_id != 0, "node_fbx_id");
             connect_oo(uc, node_fbx_id, fbx_id)?;
-            if skin.is_null() {
+            if skin.is_none() {
                 // SAFETY: `&raw mut skin_fbx_id` is a live local `uint64_t` slot,
                 // `info`'s `name.data` is a NUL-terminated interned name, and
                 // `SkinDeformer` is the element struct for
@@ -10336,10 +10048,9 @@ pub(crate) fn read_legacy_mesh(
                         ScalarView::from_mut(&mut skin_fbx_id),
                         None,
                         info.name_view().data(),
-                        ElementType::SkinDeformer,
                     )
                 };
-                ufbxi_check!(uc, !skin.is_null(), "skin");
+                ufbxi_check!(uc, skin.is_some(), "skin");
                 connect_oo(uc, skin_fbx_id, info.fbx_id())?;
             }
             connect_oo(uc, fbx_id, skin_fbx_id)?;
@@ -10400,12 +10111,8 @@ pub(crate) fn read_legacy_media(uc: &Context, node: &NodeView) -> Result<(), Fai
 pub(crate) fn read_legacy_model(uc: &Context, node: &NodeView) -> Result<(), Fail> {
     // C: `ufbx_string type_and_name, type, name;` — all three are written
     // before use by the two calls below.
-    // SAFETY: all-zero is a valid `ufbx_string`; `node` is a parse-tree
-    // NodeView and `type_and_name` is an unaliased local of exactly the type
-    // the `s` format writes, so on success it is a pooled `data`/`length` pair
-    // — which is what the split and the synthetic-id hash below read.
-    let mut type_: String = unsafe { core::mem::zeroed() };
-    let mut name: String = unsafe { core::mem::zeroed() };
+    let mut type_: String = crate::native::zeroed::zeroed();
+    let mut name: String = crate::native::zeroed::zeroed();
     let type_and_name: String = ufbxi_check_some!(
         uc,
         get_val1::<Unchecked<String>>(node),
@@ -10414,39 +10121,25 @@ pub(crate) fn read_legacy_model(uc: &Context, node: &NodeView) -> Result<(), Fai
     .0;
     split_type_and_name(uc, View::from_ref(&type_and_name), &mut type_, &mut name)?;
 
-    // SAFETY: all-zero is a valid `ufbxi_element_info`; `info` is an unaliased
-    // local, `type_and_name.data` is the pooled string read above, `node` is a
-    // parse-tree NodeView. `info`'s `name` is the pooled NUL-terminated name and
-    // its `dom_node` points into uc's own DOM buffer, so the pointers the element
-    // stores outlive the scene, and `UfbxNode` is the element struct for
-    // `ElementType::Node`; `elem_node` is the fresh element the push
-    // returns — checked non-null before its `element_id` is copied into uc's
-    // own `tmp_node_ids` buffer.
-    let mut info: ElementInfo = unsafe { core::mem::zeroed() };
-    unsafe {
-        info.fbx_id = synthetic_id_from_string(uc, type_and_name.data);
-        ufbxi_check!(uc, info.fbx_id != 0, "info.fbx_id");
-        info.name = name;
-        info.dom_node = get_dom_node(uc, Some(node));
+    let mut info: ElementInfo = crate::native::zeroed::zeroed();
+    info.fbx_id = synthetic_id_from_string(uc, type_and_name.data);
+    ufbxi_check!(uc, info.fbx_id != 0, "info.fbx_id");
+    info.name = name;
+    info.dom_node = get_dom_node(uc, Some(node));
 
-        let elem_node: *mut UfbxNode = push_element::<UfbxNode>(
-            uc,
-            View::<ElementInfo>::from_mut(&mut info),
-            ElementType::Node,
-        );
-        ufbxi_check!(uc, !elem_node.is_null(), "elem_node");
-        ufbxi_check!(
+    let elem_node: Option<&View<UfbxNode>> =
+        push_element::<UfbxNode>(uc, View::<ElementInfo>::from_mut(&mut info));
+    ufbxi_check!(uc, elem_node.is_some(), "elem_node");
+    let elem_node: &View<UfbxNode> = elem_node.unwrap();
+    ufbxi_check!(
             uc,
             !uc.tmp_node_ids_view()
-                .push_copy_ref(&(*elem_node).element.element_id)
+                .push_copy_ref(&elem_node.element().element_id())
                 .is_null(),
             "((uint32_t*)ufbxi_push_size_copy((&uc->tmp_node_ids), sizeof(uint32_t), (1), (&elem_node->element.element_id)))"
         );
-    }
 
-    // SAFETY: all-zero is a valid `ufbxi_element_info`; `name` is the pooled
-    // string split out above.
-    let mut attrib_info: ElementInfo = unsafe { core::mem::zeroed() };
+    let mut attrib_info: ElementInfo = crate::native::zeroed::zeroed();
     attrib_info.fbx_id = push_synthetic_id(uc);
     attrib_info.name = name;
     attrib_info.dom_node = info.dom_node;
@@ -10558,21 +10251,21 @@ pub(crate) fn read_legacy_root(uc: &Context) -> Result<(), Fail> {
         // — checked non-null before it is set up and before its `element_id` is
         // copied into uc's own `tmp_node_ids` buffer.
         unsafe {
-            let root: *mut UfbxNode = push_synthetic_element::<UfbxNode>(
+            let root: Option<&View<UfbxNode>> = push_synthetic_element::<UfbxNode>(
                 uc,
                 &*(uc.root_id_mut_ptr() as *const ScalarView<u64>),
                 None,
                 EMPTY_CHAR.as_ptr(),
-                ElementType::Node,
             );
-            ufbxi_check!(uc, !root.is_null(), "root");
+            ufbxi_check!(uc, root.is_some(), "root");
+            let root: &View<UfbxNode> = root.unwrap();
             // SAFETY: `root` is the fresh non-null element the push returns,
             // living in uc's own write-capable element arena.
-            setup_root_node(uc, View::<UfbxNode>::from_ptr(root));
+            setup_root_node(uc, root);
             ufbxi_check!(
             uc,
             !uc.tmp_node_ids_view()
-                .push_copy_ref(&(*root).element.element_id)
+                .push_copy_ref(&root.element().element_id())
                 .is_null(),
             // C-parity: verbatim post-expansion `#cond` text (see the C11
             // 6.10.3.1 note in `sort_shader_prop_bindings`).
@@ -10632,22 +10325,16 @@ pub(crate) fn read_legacy_root(uc: &Context) -> Result<(), Fail> {
                 StringView::from_mut(&mut layer_info.name),
                 true,
             )?;
-            let layer: *mut AnimLayer = push_element::<AnimLayer>(
-                uc,
-                View::<ElementInfo>::from_mut(&mut layer_info),
-                ElementType::AnimLayer,
-            );
-            ufbxi_check!(uc, !layer.is_null(), "layer");
+            let layer: Option<&View<AnimLayer>> =
+                push_element::<AnimLayer>(uc, View::<ElementInfo>::from_mut(&mut layer_info));
+            ufbxi_check!(uc, layer.is_some(), "layer");
 
             // C: `ufbxi_element_info stack_info = layer_info;` (struct copy)
             let mut stack_info: ElementInfo = core::ptr::read(&layer_info);
             stack_info.fbx_id = push_synthetic_id(uc);
-            let stack: *mut AnimStack = push_element::<AnimStack>(
-                uc,
-                View::<ElementInfo>::from_mut(&mut stack_info),
-                ElementType::AnimStack,
-            );
-            ufbxi_check!(uc, !stack.is_null(), "stack");
+            let stack: Option<&View<AnimStack>> =
+                push_element::<AnimStack>(uc, View::<ElementInfo>::from_mut(&mut stack_info));
+            ufbxi_check!(uc, stack.is_some(), "stack");
 
             connect_oo(uc, layer_info.fbx_id, stack_info.fbx_id)?;
         }

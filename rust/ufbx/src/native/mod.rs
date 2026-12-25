@@ -10,6 +10,10 @@ pub mod platform;
 // -- Rust-port infrastructure (not a ufbx.c section): reinterpret-in-place views
 //    + safe iteration over contiguous arena arrays (see module docs).
 pub mod view;
+// -- Rust-port infrastructure (not a ufbx.c section): safe `= { 0 }`
+pub mod zeroed;
+// -- Rust-port infrastructure (not a ufbx.c section): element struct <-> type enum
+pub mod element;
 // -- Float parsing (hand-rolled strtod + bigint)
 pub mod float_parse;
 // -- DEFLATE implementation

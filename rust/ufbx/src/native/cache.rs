@@ -11,6 +11,7 @@
 //! The XML parser this section drives lives in `native::xml`
 //! (`UFBXI_FEATURE_XML`, derived from the geometry-cache feature).
 #![allow(dead_code, unused_imports)]
+use crate::native::view::view_project_mut;
 use core::ffi::c_void;
 use core::mem::{size_of, size_of_val, MaybeUninit};
 
@@ -355,6 +356,11 @@ pub(crate) struct InnerCacheContext {
 #[cfg(feature = "geometry-cache")]
 pub(crate) struct CacheContext(core::cell::UnsafeCell<core::mem::MaybeUninit<InnerCacheContext>>);
 
+#[cfg(feature = "geometry-cache")]
+crate::native::zeroed::zeroable_struct! {
+    CacheContext { 0: inner }
+}
+
 // Typed interior-mutable view over the `opts` field, reinterpreted in place.
 // Generated ABI-fixed `RawGeometryCacheOpts` is the inner storage;
 // `MaybeUninit` makes forming `&GeometryCacheOptsView` assert no validity — each leaf getter
@@ -404,31 +410,19 @@ pub(crate) type GeometryCacheView = crate::native::view::View<GeometryCache>;
 impl GeometryCacheView {
     #[inline(always)]
     pub(crate) fn frames_view(&self) -> &crate::prelude::ListView<crate::generated::CacheFrame> {
-        // SAFETY: reinterpret the non-Copy `List` field in place as a view.
-        unsafe {
-            &*(&raw mut (*self.get()).frames
-                as *mut crate::prelude::ListView<crate::generated::CacheFrame>)
-        }
+        view_project_mut!(self, frames)
     }
 
     #[inline(always)]
     pub(crate) fn extra_info_view(&self) -> &crate::prelude::ListView<crate::prelude::String> {
-        // SAFETY: reinterpret the non-Copy `List` field in place as a view.
-        unsafe {
-            &*(&raw mut (*self.get()).extra_info
-                as *mut crate::prelude::ListView<crate::prelude::String>)
-        }
+        view_project_mut!(self, extra_info)
     }
 
     #[inline(always)]
     pub(crate) fn channels_view(
         &self,
     ) -> &crate::prelude::ListView<crate::generated::CacheChannel> {
-        // SAFETY: reinterpret the non-Copy `List` field in place as a view.
-        unsafe {
-            &*(&raw mut (*self.get()).channels
-                as *mut crate::prelude::ListView<crate::generated::CacheChannel>)
-        }
+        view_project_mut!(self, channels)
     }
 
     #[inline(always)]
@@ -459,7 +453,7 @@ impl CacheContext {
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_result(&self) -> crate::native::buf::Buf {
-        unsafe { core::ptr::read(&raw const (*self.get()).result) }
+        view_read!(self, result)
     }
 
     #[inline(always)]
@@ -475,58 +469,51 @@ impl CacheContext {
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn result_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).result as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, result)
     }
 
     // `tmp` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp)
     }
 
     // `tmp_stack` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_stack_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_stack as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_stack)
     }
 
     // `cache` — typed VIEW handle (reinterpret-in-place); accessors on `GeometryCacheView`.
     #[inline(always)]
     pub(crate) fn cache_view(&self) -> &GeometryCacheView {
-        // SAFETY: repr(transparent) over the `cache` field inside this context's outer
-        // UnsafeCell; shared interior-mutable view, asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).cache as *mut GeometryCacheView) }
+        view_project_mut!(self, cache)
     }
 
     // `error` — typed VIEW handle (reinterpret-in-place); accessors on `ErrorView`.
     #[inline(always)]
     pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
-        // SAFETY: repr(transparent) over the `error` field inside this context's outer
-        // UnsafeCell; shared interior-mutable view, asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).error as *mut crate::native::error::ErrorView) }
+        view_project_mut!(self, error)
     }
 
     // `channel_name`/`xml_filename`/`stream_filename` (String) — typed VIEW
     // handles (reinterpret-in-place).
     #[inline(always)]
     pub(crate) fn channel_name_view(&self) -> &crate::prelude::StringView {
-        unsafe { &*(&raw mut (*self.get()).channel_name as *mut crate::prelude::StringView) }
+        view_project_mut!(self, channel_name)
     }
     #[inline(always)]
     pub(crate) fn xml_filename_view(&self) -> &crate::prelude::StringView {
-        unsafe { &*(&raw mut (*self.get()).xml_filename as *mut crate::prelude::StringView) }
+        view_project_mut!(self, xml_filename)
     }
     #[inline(always)]
     pub(crate) fn stream_filename_view(&self) -> &crate::prelude::StringView {
-        unsafe { &*(&raw mut (*self.get()).stream_filename as *mut crate::prelude::StringView) }
+        view_project_mut!(self, stream_filename)
     }
     // `open_file_cb` (RawOpenFileCb) — typed VIEW handle; `.fn_` is read + written.
     #[inline(always)]
     pub(crate) fn open_file_cb_view(&self) -> &crate::prelude::RawOpenFileCbView {
-        unsafe { &*(&raw mut (*self.get()).open_file_cb as *mut crate::prelude::RawOpenFileCbView) }
+        view_project_mut!(self, open_file_cb)
     }
     // `open_file_cb` — raw-ptr getter (const address for `*const RawOpenFileCb` params).
     #[inline(always)]
@@ -536,7 +523,7 @@ impl CacheContext {
     // `stream` (RawStream) — typed VIEW handle (reinterpret-in-place); callback leaves read-only.
     #[inline(always)]
     pub(crate) fn stream_view(&self) -> &crate::prelude::RawStreamView {
-        unsafe { &*(&raw mut (*self.get()).stream as *mut crate::prelude::RawStreamView) }
+        view_project_mut!(self, stream)
     }
     // `buffer` (`[u8; 128]`) — whole-array raw-ptr getters + byte size (mirrors `sizeof`).
     #[inline(always)]
@@ -599,10 +586,7 @@ impl CacheContext {
     // `opts` — typed VIEW handle (reinterpret-in-place); leaf accessors on `GeometryCacheOptsView`.
     #[inline(always)]
     pub(crate) fn opts_view(&self) -> &GeometryCacheOptsView {
-        // SAFETY: `GeometryCacheOptsView` is repr(transparent) over the `opts` field's layout,
-        // which lives in this context's outer UnsafeCell; a shared interior-mutable
-        // `&GeometryCacheOptsView` is sound and asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).opts as *mut GeometryCacheOptsView) }
+        view_project_mut!(self, opts)
     }
 
     // `tmp_arr_size` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -617,6 +601,23 @@ impl CacheContext {
         view_raw_mut!(self, tmp_arr)
     }
 
+    /// C: `ufbxi_grow_array(ator, &tmp_arr, &tmp_arr_size, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_tmp_arr(&self, n: usize) -> bool {
+        // SAFETY: `tmp_arr`/`tmp_arr_size` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<u8>(
+                AllocatorView::from_ptr(self.ator_tmp()),
+                self.tmp_arr_mut_ptr(),
+                self.tmp_arr_size_mut_ptr(),
+                n,
+            )
+        }
+    }
+
     // `string_pool` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn string_pool_mut_ptr(&self) -> *mut StringPool {
@@ -626,17 +627,14 @@ impl CacheContext {
     // access; whole value getter/setter for the faithful C struct-copy sites.
     #[inline(always)]
     pub(crate) fn string_pool_view(&self) -> &crate::native::string_pool::StringPoolView {
-        unsafe {
-            &*(&raw mut (*self.get()).string_pool
-                as *mut crate::native::string_pool::StringPoolView)
-        }
+        view_project_mut!(self, string_pool)
     }
     #[inline(always)]
     /// Moves the field out by bitwise read (`ptr::read`). C does this as plain
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_string_pool(&self) -> StringPool {
-        unsafe { core::ptr::read(&raw const (*self.get()).string_pool) }
+        view_read!(self, string_pool)
     }
     #[inline(always)]
     pub(crate) fn set_string_pool(&self, string_pool: StringPool) {
@@ -667,6 +665,23 @@ impl CacheContext {
         view_raw_mut!(self, name_buf)
     }
 
+    /// C: `ufbxi_grow_array(ator, &name_buf, &name_cap, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_name_buf(&self, n: usize) -> bool {
+        // SAFETY: `name_buf`/`name_cap` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<u8>(
+                AllocatorView::from_ptr(self.ator_tmp()),
+                self.name_buf_mut_ptr(),
+                self.name_cap_mut_ptr(),
+                n,
+            )
+        }
+    }
+
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn error_mut_ptr(&self) -> *mut Error {
@@ -682,10 +697,7 @@ impl CacheContext {
     // `ator_result` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_result_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_result as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_result)
     }
 
     // `imp` — scalar value accessor.
@@ -1235,18 +1247,7 @@ pub(crate) fn cache_load_mc(cc: &CacheContext) -> Result<(), Fail> {
                     (size as usize).wrapping_add(alignment).wrapping_sub(1) & !(alignment - 1);
                 ufbxi_check_err!(
                     cc.error_view(),
-                    // SAFETY: growing cc's own paired `name_buf`/`name_cap`
-                    // growth state through its temp allocator, minted from the
-                    // live `ator_tmp` cc loads through (cc construction
-                    // invariant).
-                    unsafe {
-                        grow_array::<u8>(
-                            AllocatorView::from_ptr(cc.ator_tmp()),
-                            cc.name_buf_mut_ptr(),
-                            cc.name_cap_mut_ptr(),
-                            padded_length
-                        )
-                    },
+                    cc.grow_name_buf(padded_length),
                     "ufbxi_grow_array_size((cc->ator_tmp), sizeof(**(&cc->name_buf)), (&cc->name_buf), (&cc->name_cap), (padded_length))"
                 );
                 // SAFETY: `name_buf` was just grown to `padded_length`, so it
@@ -1408,14 +1409,7 @@ pub(crate) fn cache_sort_tmp_channels(
     // error string.
     ufbxi_check_err!(
         cc.error_view(),
-        unsafe {
-            grow_array::<u8>(
-                AllocatorView::from_ptr(cc.ator_tmp()),
-                cc.tmp_arr_mut_ptr(),
-                cc.tmp_arr_size_mut_ptr(),
-                channels.len().wrapping_mul(size_of::<CacheTmpChannel>())
-            )
-        },
+        cc.grow_tmp_arr(channels.len().wrapping_mul(size_of::<CacheTmpChannel>())),
         "ufbxi_grow_array_size((cc->ator_tmp), sizeof(**(&cc->tmp_arr)), (&cc->tmp_arr), (&cc->tmp_arr_size), (count * sizeof(ufbxi_cache_tmp_channel)))"
     );
     // SAFETY: `channels` carries a live `CacheTmpChannel` run; the scratch
@@ -1599,9 +1593,7 @@ pub(crate) fn cache_load_xml_imp(cc: &CacheContext, doc: &XmlDocumentView) -> Re
 #[inline(never)]
 pub(crate) fn cache_load_xml(cc: &CacheContext) -> Result<(), Fail> {
     // C: `ufbxi_xml_load_opts opts = { 0 };`
-    // SAFETY: all-zero `XmlLoadOpts` is valid (null pointers, `None`
-    // callbacks, zero lengths).
-    let mut opts: XmlLoadOpts = unsafe { core::mem::zeroed() };
+    let mut opts: XmlLoadOpts = crate::native::zeroed::zeroed();
     opts.ator = cc.ator_tmp();
     opts.read_fn = cc.stream_view().read_fn();
     opts.read_user = cc.stream_view().user();
@@ -1935,14 +1927,7 @@ pub(crate) fn cache_sort_frames(
     // error string.
     ufbxi_check_err!(
         cc.error_view(),
-        unsafe {
-            grow_array::<u8>(
-                AllocatorView::from_ptr(cc.ator_tmp()),
-                cc.tmp_arr_mut_ptr(),
-                cc.tmp_arr_size_mut_ptr(),
-                frames.len().wrapping_mul(size_of::<CacheFrame>())
-            )
-        },
+        cc.grow_tmp_arr(frames.len().wrapping_mul(size_of::<CacheFrame>())),
         "ufbxi_grow_array_size((cc->ator_tmp), sizeof(**(&cc->tmp_arr)), (&cc->tmp_arr), (&cc->tmp_arr_size), (count * sizeof(ufbx_cache_frame)))"
     );
     // SAFETY: `frames` carries a live `CacheFrame` run; the scratch buffer is
@@ -2313,16 +2298,12 @@ pub(crate) unsafe fn load_geometry_cache(
         // and leaves the caller's copy intact (the struct is plain data).
         unsafe { core::ptr::read(user_opts) }
     } else {
-        // SAFETY: `RawGeometryCacheOpts` is plain data whose all-zero bit
-        // pattern is the C `= { 0 }` default.
-        unsafe { core::mem::zeroed() }
+        crate::native::zeroed::zeroed()
     };
 
     // C: `ufbxi_cache_context cc = { UFBX_ERROR_NONE };` / `ufbxi_allocator ator_tmp = { 0 };`
-    // SAFETY: both are plain-data structs whose all-zero bit pattern is the C
-    // zero-initializer these lines port.
-    let cc: CacheContext = unsafe { core::mem::zeroed() };
-    let mut ator_tmp: Allocator = unsafe { core::mem::zeroed() };
+    let cc: CacheContext = crate::native::zeroed::zeroed();
+    let mut ator_tmp: Allocator = crate::native::zeroed::zeroed();
     // SAFETY: both allocators report into `cc`'s own error slot; `cc` is this
     // frame's context and stays in place for the whole load, which also bounds
     // the local `ator_tmp`.
@@ -2642,9 +2623,7 @@ pub(crate) unsafe extern "C" fn less_external_file(
 #[inline(never)]
 pub(crate) fn load_external_cache(uc: &Context, file: &ExternalFileView) -> Result<(), Fail> {
     // C: `ufbxi_cache_context cc = { UFBX_ERROR_NONE };`
-    // SAFETY: `CacheContext` is plain data whose all-zero bit pattern is the C
-    // zero-initializer this line ports.
-    let cc: CacheContext = unsafe { core::mem::zeroed() };
+    let cc: CacheContext = crate::native::zeroed::zeroed();
     cc.set_owned_by_scene(true);
 
     cc.set_open_file_cb(uc.opts_view().open_file_cb());

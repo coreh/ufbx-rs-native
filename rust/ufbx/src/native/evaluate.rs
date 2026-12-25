@@ -20,6 +20,7 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+use crate::native::view::view_project_mut;
 use core::ffi::c_void;
 use core::mem::{size_of, MaybeUninit};
 use core::ptr;
@@ -34,10 +35,10 @@ use crate::generated::{
 };
 #[cfg(feature = "scene-eval")]
 use crate::generated::{
-    AnimStack, AudioLayer, BlendChannel, BlendKeyframe, BlendShape, BonePose, CacheFile, Camera,
-    Constraint, ConstraintTarget, DisplayLayer, Material, MaterialMap, MaterialTexture,
-    NameElement, Pose, RawEvaluateOpts, SelectionNode, SelectionSet, Shader, ShaderTexture,
-    ShaderTextureInput, SkinCluster, StereoCamera, Texture, TextureLayer, Video,
+    AnimStack, AudioLayer, BlendChannel, BlendKeyframe, BonePose, Constraint, ConstraintTarget,
+    DisplayLayer, Material, MaterialMap, MaterialTexture, NameElement, Pose, RawEvaluateOpts,
+    SelectionNode, SelectionSet, Shader, ShaderTexture, ShaderTextureInput, SkinCluster,
+    StereoCamera, Texture, TextureLayer,
 };
 #[cfg(any(feature = "scene-eval", feature = "baking"))]
 use crate::generated::{AnimValue, Node as UfbxNode};
@@ -696,13 +697,8 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
     }
     if uc.deferred_load() {
         // C: `ufbx_stream stream = { 0 };` / `ufbx_open_file_opts opts = { 0 };`
-        // SAFETY: `ufbx_stream` is C plain data — nullable `Option<extern fn>`
-        // callbacks and a `*mut c_void` user pointer — so the all-zero pattern is
-        // a valid inhabitant (`None` callbacks, null user).
-        let mut stream: RawStream = unsafe { MaybeUninit::zeroed().assume_init() };
-        // SAFETY: `ufbx_open_file_opts` is C plain data (a `bool` flag plus
-        // POD sub-structs), for which all-zero is a valid inhabitant.
-        let mut opts: RawOpenFileOpts = unsafe { MaybeUninit::zeroed().assume_init() };
+        let mut stream: RawStream = crate::native::zeroed::zeroed();
+        let mut opts: RawOpenFileOpts = crate::native::zeroed::zeroed();
         let filename: *const u8 = uc.load_filename();
         let mut filename_len: usize = uc.load_filename_len();
         let ok: bool;
@@ -722,10 +718,7 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
         // C: `ufbx_error error; error.type = UFBX_ERROR_NONE;` — C initializes
         // only `type`; the struct is only copied below after the open-file
         // path fully wrote it (zero-filled here, C leaves the rest uninit).
-        // SAFETY: `ufbx_error` is C plain data — an enum whose `NONE` variant is
-        // discriminant 0, counts, and inline character arrays — so the all-zero
-        // pattern is a valid inhabitant.
-        let mut error: Error = unsafe { MaybeUninit::zeroed().assume_init() };
+        let mut error: Error = crate::native::zeroed::zeroed();
         error.type_ = ErrorType::None;
         // C: `uc->opts.open_file_cb.fn == &ufbx_default_open_file` — compare
         // by address against the ONE exported `ufbx_default_open_file` object
@@ -1059,8 +1052,7 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
         // SAFETY: `ufbx_geometry_cache_data_opts` is C plain data — POD fields
         // plus nullable callback/user pointers — so all-zero is a valid
         // inhabitant.
-        let mut cache_opts: RawGeometryCacheDataOpts =
-            unsafe { MaybeUninit::zeroed().assume_init() };
+        let mut cache_opts: RawGeometryCacheDataOpts = crate::native::zeroed::zeroed();
         // SAFETY: the source is `uc`'s own `opts.open_file_cb` field, live and
         // initialized for the `&Context` borrow; `ufbx_open_file_cb` is `Copy`,
         // so the read does not duplicate ownership.
@@ -1745,9 +1737,7 @@ pub(crate) fn find_element_prop_overrides(
     // C: `ufbx_prop_override_list result = { overrides->data + begin, end - begin };`
     // (`List<T>` carries a private `PhantomData` marker, so the aggregate
     // initializer becomes a zeroed value with both public fields written.)
-    // SAFETY: `ufbx_prop_override_list` is a pointer plus a count (plus a
-    // zero-sized marker), for which the all-zero pattern is a valid inhabitant.
-    let mut result: List<PropOverride> = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut result: List<PropOverride> = crate::native::zeroed::zeroed();
     // C writes `data + begin` even for an empty range (`begin <= count`, so it
     // is at most one past the end); the wrapping projection keeps the address
     // without an in-bounds dereference claim.
@@ -2663,9 +2653,7 @@ pub(crate) unsafe fn evaluate_selected_props(
     };
 
     // C: `ufbx_props prop_list;` — every field is written below.
-    // SAFETY: `ufbx_props` is C plain data — a pointer/count run, counts and a
-    // nullable defaults pointer — for which all-zero is a valid inhabitant.
-    let mut prop_list: crate::generated::Props = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut prop_list: crate::generated::Props = crate::native::zeroed::zeroed();
     prop_list.props.data = props;
     // C: `prop_list.props.count = prop_list.num_animated = num_props;`
     prop_list.props.count = num_props;
@@ -2917,7 +2905,7 @@ impl EvalContext {
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_result(&self) -> crate::native::buf::Buf {
-        unsafe { core::ptr::read(&raw const (*self.get()).result) }
+        view_read!(self, result)
     }
 
     #[inline(always)]
@@ -2928,40 +2916,31 @@ impl EvalContext {
     // `scene` (Scene) — typed VIEW handle (reinterpret-in-place); accessors on SceneView.
     #[inline(always)]
     pub(crate) fn scene_view(&self) -> &crate::native::parse::SceneView {
-        // SAFETY: repr(transparent) over the owned `scene` field inside the outer
-        // UnsafeCell; shared interior-mutable view, asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).scene as *mut crate::native::parse::SceneView) }
+        view_project_mut!(self, scene)
     }
 
     // `src_scene` (Scene) — typed VIEW handle (reinterpret-in-place); accessors on SceneView.
     #[inline(always)]
     pub(crate) fn src_scene_view(&self) -> &crate::native::parse::SceneView {
-        // SAFETY: repr(transparent) over the owned `src_scene` field inside the outer
-        // UnsafeCell; shared interior-mutable view, asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).src_scene as *mut crate::native::parse::SceneView) }
+        view_project_mut!(self, src_scene)
     }
 
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn result_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).result as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, result)
     }
 
     // `tmp` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp)
     }
 
     // `opts` — typed VIEW handle (reinterpret-in-place); leaf accessors on `EvaluateOptsView`.
     #[inline(always)]
     pub(crate) fn opts_view(&self) -> &EvaluateOptsView {
-        // SAFETY: `EvaluateOptsView` is repr(transparent) over the `opts` field's layout,
-        // which lives in this context's outer UnsafeCell; a shared interior-mutable
-        // `&EvaluateOptsView` is sound and asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).opts as *mut EvaluateOptsView) }
+        view_project_mut!(self, opts)
     }
 
     // `src_scene` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -2992,9 +2971,7 @@ impl EvalContext {
     // error-form check macros through the SAFE `fail_err`/`fail_err_no_stack`.
     #[inline(always)]
     pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
-        // SAFETY: the context-owned `error` field is interior-mutable arena memory;
-        // `&raw mut` keeps write provenance (never `&T`); borrow of `self` anchors `'a <= self`.
-        unsafe { crate::native::error::ErrorView::from_ptr(&raw mut (*self.get()).error) }
+        view_project_mut!(self, error)
     }
 
     // `ator_tmp` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3006,10 +2983,7 @@ impl EvalContext {
     // `ator_tmp` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_tmp_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_tmp as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_tmp)
     }
 
     // `ator_result` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3021,10 +2995,7 @@ impl EvalContext {
     // `ator_result` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_result_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_result as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_result)
     }
 
     // `anim` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -3121,31 +3092,58 @@ pub(crate) unsafe fn translate_element(ec: &EvalContext, elem: *mut c_void) -> *
     }
 }
 
+// `ufbxi_translate_element` at the type of the reference field it is applied to:
+// C's `x->field = (T*)ufbxi_translate_element(ec, x->field);` casts through
+// `void*`, while a typed field keeps its own `T` on both sides.
+//
+/// # Safety
+/// `elem` must name an element of `ec`'s source scene (C: the implicit
+/// precondition of `ufbxi_translate_element`).
+#[cfg(feature = "scene-eval")]
+#[inline(always)]
+unsafe fn translate_ref<T>(ec: &EvalContext, elem: Ref<T>) -> Ref<T> {
+    // SAFETY: `elem` is a source-scene element (fn contract), so the result is
+    // the non-null matching slot of the destination element buffer, which holds
+    // the same element type at the same offset and lives as long as the
+    // evaluated scene.
+    unsafe { Ref::from_ptr(translate_element(ec, elem.ptr() as *mut c_void) as *mut T) }
+}
+
+// [`translate_ref`] for nullable fields (`elem ? ... : NULL`).
+//
+/// # Safety
+/// As for [`translate_ref`] when `elem` is non-null.
+#[cfg(feature = "scene-eval")]
+#[inline(always)]
+unsafe fn translate_opt<T>(ec: &EvalContext, elem: Option<Ref<T>>) -> Option<Ref<T>> {
+    // SAFETY: forwarded contract.
+    elem.map(|elem| unsafe { translate_ref(ec, elem) })
+}
+
 // ufbx.c:26163-26175 `ufbxi_translate_element_list`
+// C takes `void *p_list` to accept every `ufbx_*_list`; the typed list view
+// says the same without the cast.
+/// # Safety
+/// Every entry of `list` must name an element of `ec`'s source scene.
 #[cfg(feature = "scene-eval")]
 #[inline(never)]
-pub(crate) unsafe fn translate_element_list(
+pub(crate) unsafe fn translate_element_list<T>(
     ec: &EvalContext,
-    p_list: *mut c_void,
+    list: &View<crate::prelude::RefList<T>>,
 ) -> Result<(), Fail> {
-    // C: `ufbx_element_list *list = (ufbx_element_list*)p_list;`
-    let list: *mut crate::prelude::RefList<Element> =
-        p_list as *mut crate::prelude::RefList<Element>;
-    // SAFETY: this `unsafe fn` requires `p_list` to address a live
-    // `ufbx_element_list` of the source scene, so its count and element array
-    // base are its own fields.
-    let (count, src): (usize, *mut *mut Element) =
-        unsafe { ((*list).count, (*list).data as *mut *mut Element) };
-    let dst: *mut *mut Element = ec.result_view().push::<*mut Element>(count);
+    let count: usize = list.count();
+    let src: *const Ref<T> = list.data();
+    let dst: *mut Ref<T> = ec.result_view().push::<Ref<T>>(count);
     ufbxi_check_err!(ec.error_view(), !dst.is_null(), "dst");
-    // SAFETY: as above, retargeting the same live list at the pushed array.
-    unsafe { (*list).data = dst as *const Ref<Element> };
-    for i in 0..count {
-        // SAFETY: `i < count`, so slot `i` is in bounds of both the source list's
-        // element array and the `count`-element allocation just pushed into
-        // `dst`; the source slot holds a source-scene element, which is
-        // `translate_element`'s contract.
-        unsafe { *dst.add(i) = translate_element(ec, *src.add(i) as *mut c_void) };
+    // SAFETY: `i < count`, so slot `i` is in bounds of both the list's element
+    // array and the `count`-element run just pushed into `dst`; the source slot
+    // holds a source-scene element (fn contract). `dst` is fully written before
+    // the list is read again.
+    unsafe {
+        list.set_data(dst);
+        for i in 0..count {
+            dst.add(i).write(translate_ref(ec, src.add(i).read()));
+        }
     }
     Ok(())
 }
@@ -3163,10 +3161,7 @@ pub(crate) unsafe fn translate_maps(ec: &EvalContext, maps: Run<'_, MaterialMap>
         // `translate_element`'s contract; a non-null result names the matching
         // destination-scene texture, which is `opt_ref`'s contract.
         unsafe {
-            map.set_texture(opt_ref(translate_element(
-                ec,
-                map.texture().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut Texture));
+            map.set_texture(translate_opt(ec, map.texture()));
         }
     }
 }
@@ -3202,7 +3197,7 @@ pub(crate) unsafe fn translate_anim(
     // SAFETY: `anim` is the non-null (checked just above) freshly pushed copy, so
     // its `layers` field is a live `ufbx_element_list` of source-scene layers —
     // `translate_element_list`'s contract.
-    unsafe { translate_element_list(ec, &raw mut (*anim).layers as *mut c_void) }?;
+    unsafe { translate_element_list(ec, View::<Anim>::from_ptr(anim).layers_view()) }?;
     // C: `*p_anim = anim;`
     p_anim.set(anim);
     Ok(())
@@ -3346,20 +3341,10 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // non-null `Ref`s to source-scene elements — `translate_element`'s
         // contract — read by value and written back in place.
         unsafe {
-            *(src.src_raw() as *mut *mut Element) =
-                translate_element(ec, src.src().ptr() as *mut c_void);
-        }
-        unsafe {
-            *(src.dst_raw() as *mut *mut Element) =
-                translate_element(ec, src.dst().ptr() as *mut c_void);
-        }
-        unsafe {
-            *(dst.src_raw() as *mut *mut Element) =
-                translate_element(ec, dst.src().ptr() as *mut c_void);
-        }
-        unsafe {
-            *(dst.dst_raw() as *mut *mut Element) =
-                translate_element(ec, dst.dst().ptr() as *mut c_void);
+            src.set_src(translate_ref(ec, src.src()));
+            src.set_dst(translate_ref(ec, src.dst()));
+            dst.set_src(translate_ref(ec, dst.src()));
+            dst.set_dst(translate_ref(ec, dst.dst()));
         }
     }
 
@@ -3386,9 +3371,8 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
     // source-scene premise names a source-scene element — `translate_element`'s
     // contract.
     unsafe {
-        *(ec.scene_view().root_node_mut_ptr() as *mut *mut UfbxNode) =
-            translate_element(ec, ec.scene_view().root_node().ptr() as *mut c_void)
-                as *mut UfbxNode;
+        ec.scene_view()
+            .set_root_node(translate_ref(ec, ec.scene_view().root_node()));
     }
     // SAFETY: `anim` is a field of the destination scene struct inside `ec`,
     // reached through a `Mut` view, so the pointer addresses a live,
@@ -3497,7 +3481,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
             // SAFETY: `instances` is the destination element copy's own
             // `ufbx_element_list`, whose byte copy still lists source-scene
             // elements — `translate_element_list`'s contract.
-            unsafe { translate_element_list(ec, dst_view.instances_raw() as *mut c_void) }?;
+            unsafe { translate_element_list(ec, dst_view.instances_view()) }?;
         }
 
         // C: `ufbx_name_element named = ec->src_scene.elements_by_name.data[i];`
@@ -3519,8 +3503,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // `translate_element`'s contract — read by value and written back in
         // place.
         unsafe {
-            *(named.element_raw() as *mut *mut Element) =
-                translate_element(ec, named.element().ptr() as *mut c_void);
+            named.set_element(translate_ref(ec, named.element()));
         }
     }
 
@@ -3538,80 +3521,29 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // `translate_element`'s contract — and the translated pointer is
         // written back into the same field.
         unsafe {
-            *(node.parent_raw() as *mut *mut UfbxNode) = translate_element(
-                ec,
-                node.parent().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut UfbxNode;
+            node.set_parent(translate_opt(ec, node.parent()));
         }
         // SAFETY: `children` is the node's own `ufbx_element_list`, still
         // listing source-scene elements — `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, node.children_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, node.children_view()) }?;
 
         // SAFETY: as for `parent` above.
         unsafe {
-            *(node.attrib_raw() as *mut *mut Element) = translate_element(
-                ec,
-                node.attrib().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            );
-        }
-        // SAFETY: as for `parent` above.
-        unsafe {
-            *(node.mesh_raw() as *mut *mut Mesh) = translate_element(
-                ec,
-                node.mesh().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut Mesh;
-        }
-        // SAFETY: as for `parent` above.
-        unsafe {
-            *(node.light_raw() as *mut *mut crate::generated::Light) = translate_element(
-                ec,
-                node.light().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            )
-                as *mut crate::generated::Light;
-        }
-        // SAFETY: as for `parent` above.
-        unsafe {
-            *(node.camera_raw() as *mut *mut Camera) = translate_element(
-                ec,
-                node.camera().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut Camera;
-        }
-        // SAFETY: as for `parent` above.
-        unsafe {
-            *(node.bone_raw() as *mut *mut crate::generated::Bone) = translate_element(
-                ec,
-                node.bone().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            )
-                as *mut crate::generated::Bone;
-        }
-        // SAFETY: as for `parent` above.
-        unsafe {
-            *(node.inherit_scale_node_raw() as *mut *mut UfbxNode) = translate_element(
-                ec,
-                node.inherit_scale_node()
-                    .map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut UfbxNode;
-        }
-        // SAFETY: as for `parent` above.
-        unsafe {
-            *(node.scale_helper_raw() as *mut *mut UfbxNode) = translate_element(
-                ec,
-                node.scale_helper().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut UfbxNode;
-        }
-        // SAFETY: as for `parent` above.
-        unsafe {
-            *(node.bind_pose_raw() as *mut *mut Pose) = translate_element(
-                ec,
-                node.bind_pose().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut Pose;
+            node.set_attrib(translate_opt(ec, node.attrib()));
+            node.set_mesh(translate_opt(ec, node.mesh()));
+            node.set_light(translate_opt(ec, node.light()));
+            node.set_camera(translate_opt(ec, node.camera()));
+            node.set_bone(translate_opt(ec, node.bone()));
+            node.set_inherit_scale_node(translate_opt(ec, node.inherit_scale_node()));
+            node.set_scale_helper(translate_opt(ec, node.scale_helper()));
+            node.set_bind_pose(translate_opt(ec, node.bind_pose()));
         }
 
         if node.all_attribs_view().count() > 1 {
             // SAFETY: `all_attribs` is the node's own `ufbx_element_list`, still
             // naming source-scene elements — `translate_element_list`'s
             // contract.
-            unsafe { translate_element_list(ec, node.all_attribs_raw() as *mut c_void) }?;
+            unsafe { translate_element_list(ec, node.all_attribs_view()) }?;
         } else if node.all_attribs_view().count() == 1 {
             // C: `node->all_attribs.data = &node->attrib;` — the single-element
             // list is retargeted at that node's own already translated `attrib`
@@ -3630,17 +3562,12 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
 
         // SAFETY: as for `parent` above.
         unsafe {
-            *(node.geometry_transform_helper_raw() as *mut *mut UfbxNode) = translate_element(
-                ec,
-                node.geometry_transform_helper()
-                    .map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            )
-                as *mut UfbxNode;
+            node.set_geometry_transform_helper(translate_opt(ec, node.geometry_transform_helper()));
         }
 
         // SAFETY: `materials` is the node's own `ufbx_element_list`, still
         // listing source-scene elements — `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, node.materials_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, node.materials_view()) }?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_mesh, p_mesh, ec->scene.meshes)` — see the
@@ -3654,11 +3581,11 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // destination mesh's own `ufbx_element_list`, whose byte copy still
         // lists source-scene elements — `translate_element_list`'s contract.
         unsafe {
-            translate_element_list(ec, mesh.materials_raw() as *mut c_void)?;
-            translate_element_list(ec, mesh.skin_deformers_raw() as *mut c_void)?;
-            translate_element_list(ec, mesh.blend_deformers_raw() as *mut c_void)?;
-            translate_element_list(ec, mesh.cache_deformers_raw() as *mut c_void)?;
-            translate_element_list(ec, mesh.all_deformers_raw() as *mut c_void)?;
+            translate_element_list(ec, mesh.materials_view())?;
+            translate_element_list(ec, mesh.skin_deformers_view())?;
+            translate_element_list(ec, mesh.blend_deformers_view())?;
+            translate_element_list(ec, mesh.cache_deformers_view())?;
+            translate_element_list(ec, mesh.all_deformers_view())?;
         }
     }
 
@@ -3672,14 +3599,8 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // naming source-scene elements — `translate_element`'s contract — and
         // the result is written back in place.
         unsafe {
-            *(stereo.left_raw() as *mut *mut Camera) = translate_element(
-                ec,
-                stereo.left().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut Camera;
-            *(stereo.right_raw() as *mut *mut Camera) = translate_element(
-                ec,
-                stereo.right().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut Camera;
+            stereo.set_left(translate_opt(ec, stereo.left()));
+            stereo.set_right(translate_opt(ec, stereo.right()));
         }
     }
 
@@ -3691,7 +3612,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // SAFETY: `clusters` is that deformer's own `ufbx_element_list`, whose
         // byte copy still lists source-scene elements —
         // `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, skin.clusters_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, skin.clusters_view()) }?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_skin_cluster, p_cluster, ec->scene.skin_clusters)`
@@ -3704,10 +3625,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // source-scene element — `translate_element`'s contract — and the
         // result is written back in place.
         unsafe {
-            *(cluster.bone_node_raw() as *mut *mut UfbxNode) = translate_element(
-                ec,
-                cluster.bone_node().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut UfbxNode;
+            cluster.set_bone_node(translate_opt(ec, cluster.bone_node()));
         }
     }
 
@@ -3719,7 +3637,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // SAFETY: `channels` is that deformer's own `ufbx_element_list`, whose
         // byte copy still lists source-scene elements —
         // `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, blend.channels_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, blend.channels_view()) }?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_blend_channel, p_chan, ec->scene.blend_channels)`
@@ -3743,19 +3661,14 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         let keys_run = unsafe { SliceViewIter::<BlendKeyframe>::from_raw_parts(keys, count) };
         for (i, key) in keys_run.enumerate() {
             // C: `keys[i] = chan->keyframes.data[i];` (struct assignment)
-            // SAFETY: `i` is below the keyframe count, so slot `i` is in bounds
-            // of the source keyframe run; `key` views the matching slot of the
-            // pushed allocation, a separate one.
-            unsafe {
-                ptr::copy_nonoverlapping(chan.keyframes_view().data().add(i), key.get(), 1);
-            }
+            // Slot `i` is read through the source list's bounds-checked accessor.
+            key.write_value(chan.keyframes_view().copy_at(i));
             // SAFETY: `keys[i]` holds the copy made just above, whose `shape`
             // is a non-null `Ref` to a source-scene element —
             // `translate_element`'s contract — read by value and written back
             // in place.
             unsafe {
-                *(key.shape_raw() as *mut *mut BlendShape) =
-                    translate_element(ec, key.shape().ptr() as *mut c_void) as *mut BlendShape;
+                key.set_shape(translate_ref(ec, key.shape()));
             }
         }
         // SAFETY: all `count` slots were initialized and translated above; the
@@ -3769,10 +3682,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // source-scene element — `translate_element`'s contract — and the
         // result is written back in place.
         unsafe {
-            *(chan.target_shape_raw() as *mut *mut BlendShape) = translate_element(
-                ec,
-                chan.target_shape().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut BlendShape;
+            chan.set_target_shape(translate_opt(ec, chan.target_shape()));
         }
     }
 
@@ -3786,10 +3696,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // source-scene element — `translate_element`'s contract — and the
         // result is written back in place.
         unsafe {
-            *(deformer.file_raw() as *mut *mut CacheFile) = translate_element(
-                ec,
-                deformer.file().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut CacheFile;
+            deformer.set_file(translate_opt(ec, deformer.file()));
         }
     }
 
@@ -3804,10 +3711,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // source-scene element — `translate_element`'s contract — and the
         // result is written back in place.
         unsafe {
-            *(material.shader_raw() as *mut *mut Shader) = translate_element(
-                ec,
-                material.shader().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut Shader;
+            material.set_shader(translate_opt(ec, material.shader()));
         }
         // C: `material->fbx.maps` / `material->pbr.maps` — the flat `maps[]`
         // union view; the generated struct keeps only the named branch, whose
@@ -3849,19 +3753,14 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
             unsafe { SliceViewIter::<MaterialTexture>::from_raw_parts(textures, count) };
         for (i, texture) in textures_run.enumerate() {
             // C: `textures[i] = material->textures.data[i];` (struct assignment)
-            // SAFETY: `i` is below the texture count, so slot `i` is in bounds
-            // of the source run; `texture` views the matching slot of the pushed
-            // allocation, a separate one.
-            unsafe {
-                ptr::copy_nonoverlapping(material.textures_view().data().add(i), texture.get(), 1);
-            }
+            // Slot `i` is read through the source list's bounds-checked accessor.
+            texture.write_value(material.textures_view().copy_at(i));
             // SAFETY: `textures[i]` holds the copy made just above, whose
             // `texture` is a non-null `Ref` to a source-scene element —
             // `translate_element`'s contract — read by value and written back
             // in place.
             unsafe {
-                *(texture.texture_raw() as *mut *mut Texture) =
-                    translate_element(ec, texture.texture().ptr() as *mut c_void) as *mut Texture;
+                texture.set_texture(translate_ref(ec, texture.texture()));
             }
         }
         // SAFETY: all `count` slots were initialized and translated above; the
@@ -3882,10 +3781,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // `translate_element`'s contract — and the result is written back in
         // place.
         unsafe {
-            *(texture.video_raw() as *mut *mut Video) = translate_element(
-                ec,
-                texture.video().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut Video;
+            texture.set_video(translate_opt(ec, texture.video()));
         }
 
         // `layers` is that texture's own list, whose byte copy still describes
@@ -3903,19 +3799,14 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         let layers_run = unsafe { SliceViewIter::<TextureLayer>::from_raw_parts(layers, count) };
         for (i, layer) in layers_run.enumerate() {
             // C: `layers[i] = texture->layers.data[i];` (struct assignment)
-            // SAFETY: `i` is below the layer count, so slot `i` is in bounds of
-            // the source run; `layer` views the matching slot of the pushed
-            // allocation, a separate one.
-            unsafe {
-                ptr::copy_nonoverlapping(texture.layers_view().data().add(i), layer.get(), 1);
-            }
+            // Slot `i` is read through the source list's bounds-checked accessor.
+            layer.write_value(texture.layers_view().copy_at(i));
             // SAFETY: `layers[i]` holds the copy made just above, whose
             // `texture` is a non-null `Ref` to a source-scene element —
             // `translate_element`'s contract — read by value and written back
             // in place.
             unsafe {
-                *(layer.texture_raw() as *mut *mut Texture) =
-                    translate_element(ec, layer.texture().ptr() as *mut c_void) as *mut Texture;
+                layer.set_texture(translate_ref(ec, layer.texture()));
             }
         }
         // SAFETY: all `count` slots were initialized and translated above; the
@@ -3928,7 +3819,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // SAFETY: `file_textures` is that texture's own `ufbx_element_list`,
         // whose byte copy still lists source-scene elements —
         // `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, texture.file_textures_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, texture.file_textures_view()) }?;
 
         // C: `if (texture->shader) { ... }` — the texture's own nullable
         // `Option<Ref<ShaderTexture>>` field, whose `Some` case carries the
@@ -3980,7 +3871,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // SAFETY: `bindings` is that shader's own `ufbx_element_list`, whose byte
         // copy still lists source-scene elements — `translate_element_list`'s
         // contract.
-        unsafe { translate_element_list(ec, shader.bindings_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, shader.bindings_view()) }?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_display_layer, p_layer, ec->scene.display_layers)`
@@ -3992,7 +3883,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // SAFETY: `nodes` is that layer's own `ufbx_element_list`, whose byte
         // copy still lists source-scene elements — `translate_element_list`'s
         // contract.
-        unsafe { translate_element_list(ec, layer.nodes_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, layer.nodes_view()) }?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_selection_set, p_set, ec->scene.selection_sets)`
@@ -4004,7 +3895,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // SAFETY: `nodes` is that set's own `ufbx_element_list`, whose byte copy
         // still lists source-scene elements — `translate_element_list`'s
         // contract.
-        unsafe { translate_element_list(ec, set.nodes_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, set.nodes_view()) }?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_selection_node, p_node, ec->scene.selection_nodes)`
@@ -4018,14 +3909,8 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // source-scene element — `translate_element`'s contract — and the
         // result is written back in place.
         unsafe {
-            *(node.target_node_raw() as *mut *mut UfbxNode) = translate_element(
-                ec,
-                node.target_node().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut UfbxNode;
-            *(node.target_mesh_raw() as *mut *mut Mesh) = translate_element(
-                ec,
-                node.target_mesh().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut Mesh;
+            node.set_target_node(translate_opt(ec, node.target_node()));
+            node.set_target_mesh(translate_opt(ec, node.target_mesh()));
         }
     }
 
@@ -4040,28 +3925,10 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // source-scene element — `translate_element`'s contract — and the
         // result is written back in place.
         unsafe {
-            *(constraint.node_raw() as *mut *mut UfbxNode) = translate_element(
-                ec,
-                constraint.node().map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut UfbxNode;
-            *(constraint.aim_up_node_raw() as *mut *mut UfbxNode) = translate_element(
-                ec,
-                constraint
-                    .aim_up_node()
-                    .map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut UfbxNode;
-            *(constraint.ik_effector_raw() as *mut *mut UfbxNode) = translate_element(
-                ec,
-                constraint
-                    .ik_effector()
-                    .map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut UfbxNode;
-            *(constraint.ik_end_node_raw() as *mut *mut UfbxNode) = translate_element(
-                ec,
-                constraint
-                    .ik_end_node()
-                    .map_or(ptr::null_mut(), |r| r.ptr()) as *mut c_void,
-            ) as *mut UfbxNode;
+            constraint.set_node(translate_opt(ec, constraint.node()));
+            constraint.set_aim_up_node(translate_opt(ec, constraint.aim_up_node()));
+            constraint.set_ik_effector(translate_opt(ec, constraint.ik_effector()));
+            constraint.set_ik_end_node(translate_opt(ec, constraint.ik_end_node()));
         }
 
         // `targets` is that constraint's own list, whose byte copy still
@@ -4080,19 +3947,14 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
             unsafe { SliceViewIter::<ConstraintTarget>::from_raw_parts(targets, count) };
         for (i, target) in targets_run.enumerate() {
             // C: `targets[i] = constraint->targets.data[i];` (struct assignment)
-            // SAFETY: `i` is below the target count, so slot `i` is in bounds of
-            // the source run; `target` views the matching slot of the pushed
-            // allocation, a separate one.
-            unsafe {
-                ptr::copy_nonoverlapping(constraint.targets_view().data().add(i), target.get(), 1);
-            }
+            // Slot `i` is read through the source list's bounds-checked accessor.
+            target.write_value(constraint.targets_view().copy_at(i));
             // SAFETY: `targets[i]` holds the copy made just above, whose
             // `node` is a non-null `Ref` to a source-scene element —
             // `translate_element`'s contract — read by value and written back
             // in place.
             unsafe {
-                *(target.node_raw() as *mut *mut UfbxNode) =
-                    translate_element(ec, target.node().ptr() as *mut c_void) as *mut UfbxNode;
+                target.set_node(translate_ref(ec, target.node()));
             }
         }
         // SAFETY: all `count` slots were initialized and translated above; the
@@ -4112,7 +3974,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // SAFETY: `clips` is that layer's own `ufbx_element_list`, whose byte
         // copy still lists source-scene elements — `translate_element_list`'s
         // contract.
-        unsafe { translate_element_list(ec, layer.clips_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, layer.clips_view()) }?;
     }
 
     // C: `ufbxi_for_ptr_list(ufbx_anim_stack, p_stack, ec->scene.anim_stacks)`
@@ -4124,7 +3986,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // SAFETY: `layers` is that stack's own `ufbx_element_list`, whose byte
         // copy still lists source-scene elements — `translate_element_list`'s
         // contract.
-        unsafe { translate_element_list(ec, stack.layers_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, stack.layers_view()) }?;
         // SAFETY: `anim` is that stack's own `ufbx_anim*` field, reached through
         // a `Mut` view, so the pointer addresses a live, write-capable slot in
         // arena-owned interior-mutable storage — the storage the shared
@@ -4145,7 +4007,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // SAFETY: `anim_values` is that layer's own `ufbx_element_list`, whose
         // byte copy still lists source-scene elements —
         // `translate_element_list`'s contract.
-        unsafe { translate_element_list(ec, layer.anim_values_raw() as *mut c_void) }?;
+        unsafe { translate_element_list(ec, layer.anim_values_view()) }?;
         // `anim_props` is that layer's own list, whose byte copy still describes
         // the source scene's anim-prop run.
         let count = layer.anim_props_view().count();
@@ -4161,21 +4023,15 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         let props_run = unsafe { SliceViewIter::<AnimProp>::from_raw_parts(props, count) };
         for (i, prop) in props_run.enumerate() {
             // C: `props[i] = layer->anim_props.data[i];` (struct assignment)
-            // SAFETY: `i` is below the anim-prop count, so slot `i` is in bounds
-            // of the source run; `prop` views the matching slot of the pushed
-            // allocation, a separate one.
-            unsafe {
-                ptr::copy_nonoverlapping(layer.anim_props_view().data().add(i), prop.get(), 1);
-            }
+            // Slot `i` is read through the source list's bounds-checked accessor.
+            prop.write_value(layer.anim_props_view().copy_at(i));
             // SAFETY: `props[i]` holds the copy made just above, whose
             // `element` and `anim_value` are non-null `Ref`s to source-scene
             // elements — `translate_element`'s contract — read by value and
             // written back in place.
             unsafe {
-                *(prop.element_raw() as *mut *mut Element) =
-                    translate_element(ec, prop.element().ptr() as *mut c_void);
-                *(prop.anim_value_raw() as *mut *mut AnimValue) =
-                    translate_element(ec, prop.anim_value().ptr() as *mut c_void) as *mut AnimValue;
+                prop.set_element(translate_ref(ec, prop.element()));
+                prop.set_anim_value(translate_ref(ec, prop.anim_value()));
             }
         }
         // Maintain NULL sentinel
@@ -4214,19 +4070,14 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         let bones_run = unsafe { SliceViewIter::<BonePose>::from_raw_parts(bones, count) };
         for (i, bone) in bones_run.enumerate() {
             // C: `bones[i] = pose->bone_poses.data[i];` (struct assignment)
-            // SAFETY: `i` is below the bone-pose count, so slot `i` is in bounds
-            // of the source run; `bone` views the matching slot of the pushed
-            // allocation, a separate one.
-            unsafe {
-                ptr::copy_nonoverlapping(pose.bone_poses_view().data().add(i), bone.get(), 1);
-            }
+            // Slot `i` is read through the source list's bounds-checked accessor.
+            bone.write_value(pose.bone_poses_view().copy_at(i));
             // SAFETY: `bones[i]` holds the copy made just above, whose
             // `bone_node` is a non-null `Ref` to a source-scene element —
             // `translate_element`'s contract — read by value and written back
             // in place.
             unsafe {
-                *(bone.bone_node_raw() as *mut *mut UfbxNode) =
-                    translate_element(ec, bone.bone_node().ptr() as *mut c_void) as *mut UfbxNode;
+                bone.set_bone_node(translate_ref(ec, bone.bone_node()));
             }
         }
         // SAFETY: all `count` slots were initialized and translated above; the
@@ -4377,8 +4228,7 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // SAFETY: `ufbx_geometry_cache_data_opts` is a plain options struct of
         // scalars, enums with a zero discriminant and nullable callback pointers,
         // for which an all-zero bit pattern is a valid value.
-        let mut cache_opts: RawGeometryCacheDataOpts =
-            unsafe { MaybeUninit::zeroed().assume_init() };
+        let mut cache_opts: RawGeometryCacheDataOpts = crate::native::zeroed::zeroed();
         // C: `cache_opts.open_file_cb = ec->opts.open_file_cb;` (struct assignment)
         // SAFETY: the source is the `open_file_cb` field of `ec`'s own live
         // options struct and the destination is the field of the local
@@ -4636,33 +4486,21 @@ impl AnimOptsView {
 
     #[inline(always)]
     pub(crate) fn layer_ids_view(&self) -> &crate::prelude::RawListView<u32> {
-        // SAFETY: reinterpret the non-Copy `RawList` field in place as a view;
-        // interior-mutable, asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).layer_ids as *mut crate::prelude::RawListView<u32>) }
+        view_project_mut!(self, layer_ids)
     }
 
     #[inline(always)]
     pub(crate) fn override_layer_weights_view(
         &self,
     ) -> &crate::prelude::RawListView<crate::prelude::Real> {
-        // SAFETY: reinterpret the non-Copy `RawList` field in place as a view;
-        // interior-mutable, asserts no validity.
-        unsafe {
-            &*(&raw const (*self.get()).override_layer_weights
-                as *const crate::prelude::RawListView<crate::prelude::Real>)
-        }
+        view_project_mut!(self, override_layer_weights)
     }
 
     #[inline(always)]
     pub(crate) fn transform_overrides_view(
         &self,
     ) -> &crate::prelude::RawListView<crate::generated::TransformOverride> {
-        // SAFETY: reinterpret the non-Copy `RawList` field in place as a view;
-        // interior-mutable, asserts no validity.
-        unsafe {
-            &*(&raw const (*self.get()).transform_overrides
-                as *const crate::prelude::RawListView<crate::generated::TransformOverride>)
-        }
+        view_project_mut!(self, transform_overrides)
     }
 
     #[inline(always)]
@@ -4694,7 +4532,7 @@ impl CreateAnimContext {
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_result(&self) -> crate::native::buf::Buf {
-        unsafe { core::ptr::read(&raw const (*self.get()).result) }
+        view_read!(self, result)
     }
 
     #[inline(always)]
@@ -4705,16 +4543,13 @@ impl CreateAnimContext {
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn result_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).result as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, result)
     }
 
     // `opts` — typed VIEW handle (reinterpret-in-place); leaf accessors on `AnimOptsView`.
     #[inline(always)]
     pub(crate) fn opts_view(&self) -> &AnimOptsView {
-        // SAFETY: repr(transparent) over the `opts` field inside this context's
-        // outer UnsafeCell; shared interior-mutable view, asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).opts as *mut AnimOptsView) }
+        view_project_mut!(self, opts)
     }
 
     // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -4733,9 +4568,7 @@ impl CreateAnimContext {
     // error-form check macros through the SAFE `fail_err`/`fail_err_no_stack`.
     #[inline(always)]
     pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
-        // SAFETY: the context-owned `error` field is interior-mutable arena memory;
-        // `&raw mut` keeps write provenance (never `&T`); borrow of `self` anchors `'a <= self`.
-        unsafe { crate::native::error::ErrorView::from_ptr(&raw mut (*self.get()).error) }
+        view_project_mut!(self, error)
     }
 
     // `ator_result` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -4747,10 +4580,7 @@ impl CreateAnimContext {
     // `ator_result` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_result_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_result as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_result)
     }
 
     // `anim` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -4763,9 +4593,7 @@ impl CreateAnimContext {
     // generated `View<Anim, M>` surface.
     #[inline(always)]
     pub(crate) fn anim_view(&self) -> &View<Anim> {
-        // SAFETY: reinterpret the `anim` field in place inside this context's
-        // outer UnsafeCell; shared interior-mutable view, asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).anim as *mut View<Anim>) }
+        view_project_mut!(self, anim)
     }
 
     // `imp` — scalar value accessor.
@@ -5364,6 +5192,11 @@ pub(crate) struct BakeTimeList {
 }
 
 #[cfg(feature = "baking")]
+crate::native::zeroed::zeroable_struct! {
+    BakeTimeList { data, count }
+}
+
+#[cfg(feature = "baking")]
 impl BakeTimeList {
     /// Construct a complete mutable bake-time list descriptor.
     ///
@@ -5659,20 +5492,14 @@ pub(crate) type BakedAnimView = crate::native::view::View<crate::generated::Bake
 impl BakedAnimView {
     #[inline(always)]
     pub(crate) fn nodes_view(&self) -> &crate::prelude::ListView<crate::generated::BakedNode> {
-        unsafe {
-            &*(&raw mut (*self.get()).nodes
-                as *mut crate::prelude::ListView<crate::generated::BakedNode>)
-        }
+        view_project_mut!(self, nodes)
     }
 
     #[inline(always)]
     pub(crate) fn elements_view(
         &self,
     ) -> &crate::prelude::ListView<crate::generated::BakedElement> {
-        unsafe {
-            &*(&raw mut (*self.get()).elements
-                as *mut crate::prelude::ListView<crate::generated::BakedElement>)
-        }
+        view_project_mut!(self, elements)
     }
 
     #[inline(always)]
@@ -5698,7 +5525,7 @@ impl BakedAnimView {
 
     #[inline(always)]
     pub(crate) fn metadata_view(&self) -> &BakedAnimMetadataView {
-        unsafe { &*(&raw mut (*self.get()).metadata as *mut BakedAnimMetadataView) }
+        view_project_mut!(self, metadata)
     }
 }
 
@@ -5719,7 +5546,7 @@ impl BakeContext {
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_result(&self) -> crate::native::buf::Buf {
-        unsafe { core::ptr::read(&raw const (*self.get()).result) }
+        view_read!(self, result)
     }
 
     #[inline(always)]
@@ -5730,87 +5557,73 @@ impl BakeContext {
     // `layer_weight_times` (BakeTimeList) — typed VIEW handle (reinterpret-in-place).
     #[inline(always)]
     pub(crate) fn layer_weight_times_view(&self) -> &BakeTimeListView {
-        // SAFETY: reinterpret the BakeTimeList field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).layer_weight_times as *mut BakeTimeListView) }
+        view_project_mut!(self, layer_weight_times)
     }
 
     #[inline(always)]
     pub(crate) fn bake_view(&self) -> &BakedAnimView {
-        // SAFETY: reinterpret the `bake` field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).bake as *mut BakedAnimView) }
+        view_project_mut!(self, bake)
     }
 
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn result_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).result as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, result)
     }
 
     // `tmp` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp)
     }
 
     // `tmp_bake_props` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_bake_props_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_bake_props as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_bake_props)
     }
 
     // `tmp_bake_stack` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_bake_stack_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_bake_stack as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_bake_stack)
     }
 
     // `tmp_elements` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_elements_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_elements as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_elements)
     }
 
     // `tmp_nodes` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_nodes_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_nodes as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_nodes)
     }
 
     // `tmp_prop` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_prop_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_prop as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_prop)
     }
 
     // `tmp_props` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_props_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_props as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_props)
     }
 
     // `tmp_times` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_times_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_times as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_times)
     }
 
     // `opts` — typed VIEW handle (reinterpret-in-place). Leaf accessors live on
     // `BakeOptsView`; no validity asserted until a field is read.
     #[inline(always)]
     pub(crate) fn opts_view(&self) -> &BakeOptsView {
-        // SAFETY: `BakeOptsView` is repr(transparent) over the `opts` field's layout;
-        // the field lives in this context's outer UnsafeCell, so a shared
-        // interior-mutable `&BakeOptsView` is sound and asserts no validity.
-        unsafe { &*(&raw mut (*self.get()).opts as *mut BakeOptsView) }
+        view_project_mut!(self, opts)
     }
 
     // `tmp_arr_size` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -5823,6 +5636,23 @@ impl BakeContext {
     #[inline(always)]
     pub(crate) fn tmp_arr_mut_ptr(&self) -> *mut *mut u8 {
         view_raw_mut!(self, tmp_arr)
+    }
+
+    /// C: `ufbxi_grow_array(ator, &tmp_arr, &tmp_arr_size, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_tmp_arr(&self, n: usize) -> bool {
+        // SAFETY: `tmp_arr`/`tmp_arr_size` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<u8>(
+                self.ator_tmp_view(),
+                self.tmp_arr_mut_ptr(),
+                self.tmp_arr_size_mut_ptr(),
+                n,
+            )
+        }
     }
 
     // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -5841,9 +5671,7 @@ impl BakeContext {
     // error-form check macros through the SAFE `fail_err`/`fail_err_no_stack`.
     #[inline(always)]
     pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
-        // SAFETY: the context-owned `error` field is interior-mutable arena memory;
-        // `&raw mut` keeps write provenance (never `&T`); borrow of `self` anchors `'a <= self`.
-        unsafe { crate::native::error::ErrorView::from_ptr(&raw mut (*self.get()).error) }
+        view_project_mut!(self, error)
     }
 
     // `ator_tmp` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -5855,10 +5683,7 @@ impl BakeContext {
     // `ator_tmp` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_tmp_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_tmp as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_tmp)
     }
 
     // `ator_result` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -5870,10 +5695,7 @@ impl BakeContext {
     // `ator_result` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_result_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_result as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_result)
     }
 
     // `scene` — scalar value accessor.
@@ -6291,17 +6113,7 @@ pub(crate) fn sort_bake_times(bc: &BakeContext, times: Run<'_, BakeTime>) -> Res
     // allocation-parity invariant).
     ufbxi_check_err!(
         bc.error_view(),
-        // SAFETY: the allocator, scratch-array slot and its size are all `bc`'s
-        // own fields, live for the `&BakeContext` borrow, and they are grown as
-        // the paired triple `grow_array` expects.
-        unsafe {
-            grow_array::<u8>(
-                bc.ator_tmp_view(),
-                bc.tmp_arr_mut_ptr(),
-                bc.tmp_arr_size_mut_ptr(),
-                times.len().wrapping_mul(size_of::<BakeTime>()),
-            )
-        },
+        bc.grow_tmp_arr(times.len().wrapping_mul(size_of::<BakeTime>())),
         "ufbxi_grow_array_size((&bc->ator_tmp), sizeof(**(&bc->tmp_arr)), (&bc->tmp_arr), (&bc->tmp_arr_size), (count * sizeof(ufbxi_bake_time)))"
     );
     // SAFETY: `times` carries the live writable input run, and the grow above
@@ -7092,15 +6904,8 @@ pub(crate) unsafe fn bake_node_imp(
 
     // C: `ufbxi_bake_time_list times_t, times_r, times_s;` — each is filled in
     // by the `ufbxi_finalize_bake_times` call below.
-    // SAFETY: `BakeTimeList` is a pointer/length pair, and an all-zero pattern
-    // (null pointer, zero count) is a valid inhabitant of it.
-    let (mut times_t, mut times_r, mut times_s): (BakeTimeList, BakeTimeList, BakeTimeList) = unsafe {
-        (
-            MaybeUninit::zeroed().assume_init(),
-            MaybeUninit::zeroed().assume_init(),
-            MaybeUninit::zeroed().assume_init(),
-        )
-    };
+    let (mut times_t, mut times_r, mut times_s): (BakeTimeList, BakeTimeList, BakeTimeList) =
+        crate::native::zeroed::zeroed();
 
     // Translation
     let mut resample_translation: bool = false;
@@ -7311,15 +7116,8 @@ pub(crate) unsafe fn bake_node_imp(
     };
 
     // C: `ufbx_baked_vec3_list keys_t; ufbx_baked_quat_list keys_r; ufbx_baked_vec3_list keys_s;`
-    // SAFETY: these lists are pointer/length pairs, and an all-zero pattern
-    // (null pointer, zero count) is a valid inhabitant of each.
-    let (mut keys_t, mut keys_r, mut keys_s): (List<BakedVec3>, List<BakedQuat>, List<BakedVec3>) = unsafe {
-        (
-            MaybeUninit::zeroed().assume_init(),
-            MaybeUninit::zeroed().assume_init(),
-            MaybeUninit::zeroed().assume_init(),
-        )
-    };
+    let (mut keys_t, mut keys_r, mut keys_s): (List<BakedVec3>, List<BakedQuat>, List<BakedVec3>) =
+        crate::native::zeroed::zeroed();
 
     keys_t.count = times_t.count;
     keys_t.data = bc.tmp_prop_view().push::<BakedVec3>(keys_t.count);
@@ -7654,14 +7452,11 @@ pub(crate) unsafe fn bake_anim_prop(
     }
 
     // C: `ufbxi_bake_time_list times;`
-    // SAFETY: `BakeTimeList` is a pointer/length pair, and an all-zero pattern
-    // (null pointer, zero count) is a valid inhabitant of it.
-    let mut times: BakeTimeList = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut times: BakeTimeList = crate::native::zeroed::zeroed();
     finalize_bake_times(bc, &mut times)?;
 
     // C: `ufbx_baked_vec3_list keys;`
-    // SAFETY: as for `times` — an all-zero pointer/length pair is valid.
-    let mut keys: List<BakedVec3> = unsafe { MaybeUninit::zeroed().assume_init() };
+    let mut keys: List<BakedVec3> = crate::native::zeroed::zeroed();
     keys.count = times.count;
     keys.data = bc.tmp_prop_view().push::<BakedVec3>(keys.count);
     ufbxi_check_err!(bc.error_view(), !keys.data.is_null(), "keys.data");
@@ -7991,9 +7786,7 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
 
         if has_weight_times {
             // C: `ufbxi_bake_time_list weight_times = { 0 };`
-            // SAFETY: `BakeTimeList` is a data pointer plus a count, for which
-            // all-zero is the valid empty list.
-            let mut weight_times: BakeTimeList = unsafe { MaybeUninit::zeroed().assume_init() };
+            let mut weight_times: BakeTimeList = crate::native::zeroed::zeroed();
             finalize_bake_times(bc, &mut weight_times)?;
 
             let count = weight_times.count;

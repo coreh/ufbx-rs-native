@@ -10,6 +10,7 @@
 //! inflate implementation. The Rust port does not support that override, so
 //! the guard collapses away (no cfg needed).
 #![allow(dead_code, unused_macros, unused_imports)]
+use crate::native::view::view_project_mut;
 use core::ffi::c_void;
 use core::mem::size_of;
 
@@ -254,6 +255,10 @@ pub(crate) struct HuffTree {
     pub end_of_block_bits: u32,
 }
 
+crate::native::zeroed::zeroable_struct! {
+    HuffTree { fast_sym, long_sym, sorted_to_sym, extra_shift_base, extra_mask, past_max_code, code_to_sorted, num_symbols, end_of_block_bits }
+}
+
 // ufbx.c:2014-2023 `ufbxi_trees`
 // C: anonymous union overlaying `struct { lit_length; dist; }` with
 // `ufbxi_huff_tree trees[2]` — BOTH members are read. Ported as the real
@@ -264,6 +269,10 @@ pub(crate) struct HuffTree {
 pub(crate) struct Trees {
     pub trees: [HuffTree; 2],
     pub fast_bits: u32,
+}
+
+crate::native::zeroed::zeroable_struct! {
+    Trees { trees, fast_bits }
 }
 
 impl Trees {
@@ -320,6 +329,10 @@ pub(crate) struct DeflateContext(
     core::cell::UnsafeCell<core::mem::MaybeUninit<InnerDeflateContext>>,
 );
 
+crate::native::zeroed::zeroable_struct! {
+    DeflateContext { 0: inner }
+}
+
 impl DeflateContext {
     #[inline(always)]
     pub(crate) fn get(&self) -> *mut InnerDeflateContext {
@@ -332,7 +345,7 @@ impl DeflateContext {
     // view's raw `s.get()` and survives the view's in-place retag (Miri-verified).
     #[inline(always)]
     pub(crate) fn stream_view(&self) -> &BitStreamView {
-        unsafe { &*(&raw mut (*self.get()).stream as *mut BitStreamView) }
+        view_project_mut!(self, stream)
     }
 
     // `out_end` — scalar value accessor.
@@ -1361,9 +1374,7 @@ fn init_dynamic_huff(dc: &DeflateContext, trees: &mut Trees) -> isize {
 
     // C: `ufbxi_huff_tree huff_code_length; // ufbxi_uninit` — zero-init,
     // `ufbxi_huff_build` writes everything that is later read.
-    // SAFETY: `HuffTree` is a plain POD of integer arrays, so an all-zero bit
-    // pattern is a valid value.
-    let mut huff_code_length: HuffTree = unsafe { core::mem::zeroed() }; // ufbxi_uninit
+    let mut huff_code_length: HuffTree = crate::native::zeroed::zeroed(); // ufbxi_uninit
     let mut err: isize; // ufbxi_uninit
 
     // Build the temporary "code length" Huffman tree used to encode the actual
@@ -2088,9 +2099,7 @@ pub(crate) unsafe fn inflate(
     let mut err: isize;
     // C: `ufbxi_deflate_context dc;` (uninitialized). C never reads a field
     // before writing it, so the zero-init is unobservable.
-    // SAFETY: `DeflateContext` wraps `MaybeUninit<InnerDeflateContext>`, whose
-    // all-zero bit pattern is a valid `MaybeUninit`.
-    let dc: DeflateContext = unsafe { core::mem::zeroed() };
+    let dc: DeflateContext = crate::native::zeroed::zeroed();
     // SAFETY: `dc.stream_view()` is `dc`'s own live bit-stream view, and `input`
     // is the borrow established above.
     unsafe { bit_stream_init(dc.stream_view(), input) };
@@ -2196,9 +2205,7 @@ pub(crate) unsafe fn inflate(
 
             // C: `ufbxi_trees tree_data;` — zero-init (see `dc` note above;
             // `ufbxi_init_dynamic_huff` writes everything that is later read).
-            // SAFETY: `Trees` is a POD of integer arrays, so an all-zero bit
-            // pattern is a valid value.
-            let mut tree_data: Trees = unsafe { core::mem::zeroed() }; // ufbxi_uninit
+            let mut tree_data: Trees = crate::native::zeroed::zeroed(); // ufbxi_uninit
             let trees: *mut Trees; // ufbxi_uninit
             if type_ == 1 {
                 // Static Huffman: Initialize the trees once and cache them in `retain`.

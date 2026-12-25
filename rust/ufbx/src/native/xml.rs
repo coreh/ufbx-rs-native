@@ -11,6 +11,7 @@
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
 #![cfg(feature = "geometry-cache")]
+use crate::native::view::view_project_mut;
 use core::ffi::{c_void, CStr};
 
 use crate::generated::Error;
@@ -67,9 +68,7 @@ impl View<XmlTag> {
     }
     #[inline(always)]
     pub(crate) fn name_view(&self) -> &View<String> {
-        // SAFETY: in-place projection of the `name` field; liveness and
-        // provenance carry over from this view's own mint.
-        unsafe { View::mint(&raw mut (*self.get()).name) }
+        view_project_mut!(self, name)
     }
     #[inline(always)]
     pub(crate) fn text(&self) -> String {
@@ -77,9 +76,7 @@ impl View<XmlTag> {
     }
     #[inline(always)]
     pub(crate) fn text_view(&self) -> &View<String> {
-        // SAFETY: in-place projection of the `text` field; liveness and
-        // provenance carry over from this view's own mint.
-        unsafe { View::mint(&raw mut (*self.get()).text) }
+        view_project_mut!(self, text)
     }
     #[inline(always)]
     pub(crate) fn attribs(&self) -> *mut XmlAttrib {
@@ -168,9 +165,7 @@ pub(crate) type XmlAttribView = View<XmlAttrib>;
 impl View<XmlAttrib> {
     #[inline(always)]
     pub(crate) fn name_view(&self) -> &View<String> {
-        // SAFETY: in-place projection of the `name` field; liveness and
-        // provenance carry over from this view's own mint.
-        unsafe { View::mint(&raw mut (*self.get()).name) }
+        view_project_mut!(self, name)
     }
     #[inline(always)]
     pub(crate) fn value(&self) -> String {
@@ -178,9 +173,7 @@ impl View<XmlAttrib> {
     }
     #[inline(always)]
     pub(crate) fn value_view(&self) -> &View<String> {
-        // SAFETY: in-place projection of the `value` field; liveness and
-        // provenance carry over from this view's own mint.
-        unsafe { View::mint(&raw mut (*self.get()).value) }
+        view_project_mut!(self, value)
     }
 }
 
@@ -226,6 +219,10 @@ pub(crate) struct InnerXmlContext {
 #[repr(transparent)]
 pub(crate) struct XmlContext(core::cell::UnsafeCell<core::mem::MaybeUninit<InnerXmlContext>>);
 
+crate::native::zeroed::zeroable_struct! {
+    XmlContext { 0: inner }
+}
+
 impl XmlContext {
     #[inline(always)]
     pub(crate) fn get(&self) -> *mut InnerXmlContext {
@@ -242,10 +239,7 @@ impl XmlContext {
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_result(&self) -> crate::native::buf::Buf {
-        // SAFETY: the `result` field is live, initialized context storage; the
-        // bitwise read moves the `Buf` out, leaving stale bits behind (no
-        // `Drop`), which the doc comment above makes the caller's obligation.
-        unsafe { core::ptr::read(&raw const (*self.get()).result) }
+        view_read!(self, result)
     }
 
     // `data` (`[u8; 4096]`) — whole-array raw-ptr getters (read/write buffer base).
@@ -272,15 +266,13 @@ impl XmlContext {
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn result_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).result as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, result)
     }
 
     // `tmp_stack` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_stack_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp_stack as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp_stack)
     }
 
     // `tok_cap` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -295,6 +287,23 @@ impl XmlContext {
         view_raw_mut!(self, tok)
     }
 
+    /// C: `ufbxi_grow_array(ator, &tok, &tok_cap, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_tok(&self, n: usize) -> bool {
+        // SAFETY: `tok`/`tok_cap` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<u8>(
+                AllocatorView::from_ptr(self.ator()),
+                self.tok_mut_ptr(),
+                self.tok_cap_mut_ptr(),
+                n,
+            )
+        }
+    }
+
     // `error` — raw-ptr getter (address of field for out-param/mutation sites).
     #[inline(always)]
     pub(crate) fn error_mut_ptr(&self) -> *mut Error {
@@ -305,9 +314,7 @@ impl XmlContext {
     // error-form check macros through the SAFE `fail_err`/`fail_err_no_stack`.
     #[inline(always)]
     pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
-        // SAFETY: the context-owned `error` field is interior-mutable arena memory;
-        // `&raw mut` keeps write provenance (never `&T`); borrow of `self` anchors `'a <= self`.
-        unsafe { crate::native::error::ErrorView::from_ptr(&raw mut (*self.get()).error) }
+        view_project_mut!(self, error)
     }
 
     #[inline(always)]
@@ -509,17 +516,7 @@ pub(crate) fn xml_push_token_char(xc: &XmlContext, c: u8) -> Result<(), Fail> {
     if xc.tok_len() == xc.tok_cap() || IS_REGRESSION {
         ufbxi_check_err!(
             xc.error_view(),
-            // SAFETY: growing xc's own paired `tok`/`tok_cap` growth state
-            // through its allocator, minted from the live `ator` xc parses
-            // through (xc construction invariant).
-            unsafe {
-                grow_array::<u8>(
-                    AllocatorView::from_ptr(xc.ator()),
-                    xc.tok_mut_ptr(),
-                    xc.tok_cap_mut_ptr(),
-                    xc.tok_len() + 1
-                )
-            },
+            xc.grow_tok(xc.tok_len() + 1),
             "ufbxi_grow_array_size((xc->ator), sizeof(**(&xc->tok)), (&xc->tok), (&xc->tok_cap), (xc->tok_len + 1))"
         );
     }
@@ -1062,6 +1059,10 @@ pub(crate) struct XmlLoadOpts {
     pub prefix_length: usize,
 }
 
+crate::native::zeroed::zeroable_struct! {
+    XmlLoadOpts { ator, read_fn, read_user, prefix, prefix_length }
+}
+
 // ufbx.c:7615-7649 `ufbxi_load_xml`
 ///
 /// # Safety
@@ -1076,10 +1077,7 @@ pub(crate) struct XmlLoadOpts {
 pub(crate) unsafe fn load_xml(opts: *mut XmlLoadOpts, error: *mut Error) -> *mut XmlDocument {
     // C: `ufbxi_xml_context xc = { UFBX_ERROR_NONE };` — the aggregate
     // initializer zeroes the whole (4 KiB) context.
-    // SAFETY: `XmlContext` wraps `MaybeUninit`, and all-zero is the state the C
-    // aggregate initializer leaves the context in (every field is a scalar,
-    // pointer, POD array or zeroable `Buf`).
-    let xc: XmlContext = unsafe { core::mem::zeroed() };
+    let xc: XmlContext = crate::native::zeroed::zeroed();
     // SAFETY: `opts` points at a live `XmlLoadOpts` the caller owns for the
     // duration of the call. Its allocator meets this function's non-null,
     // write-provenance, and lifetime contract, including remaining live until

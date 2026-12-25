@@ -18,6 +18,7 @@
 //! ~1500 later use sites (`AllSame`, `Cone_angle`, `d_X`, ...), hence the
 //! `non_upper_case_globals` allow.
 #![allow(dead_code, non_upper_case_globals)]
+use crate::native::view::view_project_mut;
 use core::ffi::{c_void, CStr};
 use core::ptr;
 
@@ -68,11 +69,11 @@ impl StringPoolView {
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_buf(&self) -> Buf {
-        unsafe { core::ptr::read(&raw const (*self.get()).buf) }
+        view_read!(self, buf)
     }
     #[inline(always)]
     pub(crate) fn buf_view(&self) -> &crate::native::buf::BufView {
-        unsafe { &*(&raw mut (*self.get()).buf as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, buf)
     }
 
     /// Publish the error sink used by string-pool failure paths.
@@ -110,7 +111,7 @@ impl StringPoolView {
     // `map` (Map) — typed VIEW handle (reinterpret-in-place); accessors on MapView.
     #[inline(always)]
     pub(crate) fn map_view(&self) -> &crate::native::hash::MapView {
-        unsafe { &*(&raw mut (*self.get()).map as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, map)
     }
     #[inline(always)]
     pub(crate) fn initial_size(&self) -> usize {
@@ -149,6 +150,23 @@ impl StringPoolView {
     #[inline(always)]
     pub(crate) fn temp_str_mut_ptr(&self) -> *mut *mut u8 {
         view_raw_mut!(self, temp_str)
+    }
+
+    /// C: `ufbxi_grow_array(ator, &temp_str, &temp_cap, n)` on this context's own slots.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn grow_temp_str(&self, n: usize) -> bool {
+        // SAFETY: `temp_str`/`temp_cap` are the paired buffer/capacity slots of this
+        // context, only ever grown here through the one allocator named below
+        // (and freed through it), starting from `(null, 0)`.
+        unsafe {
+            grow_array::<u8>(
+                AllocatorView::from_ptr(self.map_view().ator()),
+                self.temp_str_mut_ptr(),
+                self.temp_cap_mut_ptr(),
+                n,
+            )
+        }
     }
     #[inline(always)]
     pub(crate) fn temp_cap_mut_ptr(&self) -> *mut usize {
@@ -660,19 +678,7 @@ pub(crate) fn push_sanitized_string_entry(
     );
     ufbxi_check_err!(
         pool.error_view(),
-        // SAFETY: the growth targets are the pool's own `temp_str`/`temp_cap`
-        // buffer pair, grown through the pool's own `map.ator`, minted from
-        // that live slot — the pairing `grow_array` requires. The verbatim C
-        // condition text follows, so wrapping does not perturb the recorded
-        // error string.
-        unsafe {
-            grow_array::<u8>(
-                AllocatorView::from_ptr(pool.map_view().ator()),
-                pool.temp_str_mut_ptr(),
-                pool.temp_cap_mut_ptr(),
-                length + 64
-            )
-        },
+        pool.grow_temp_str(length + 64),
         "ufbxi_grow_array_size((pool->map.ator), sizeof(**(&pool->temp_str)), (&pool->temp_str), (&pool->temp_cap), (length + 64))"
     );
     // SAFETY: `grow_array` just ensured `temp_cap >= length + 64`, so
@@ -690,19 +696,7 @@ pub(crate) fn push_sanitized_string_entry(
         if pool.temp_cap() - dst_len < 16 {
             ufbxi_check_err!(
                 pool.error_view(),
-                // SAFETY: the growth targets are the pool's own
-                // `temp_str`/`temp_cap` buffer pair, grown through the pool's own
-                // `map.ator`, minted from that live slot — the pairing
-                // `grow_array` requires. The verbatim C condition text follows,
-                // so wrapping does not perturb the recorded error string.
-                unsafe {
-                    grow_array::<u8>(
-                        AllocatorView::from_ptr(pool.map_view().ator()),
-                        pool.temp_str_mut_ptr(),
-                        pool.temp_cap_mut_ptr(),
-                        dst_len + 16
-                    )
-                },
+                pool.grow_temp_str(dst_len + 16),
                 "ufbxi_grow_array_size((pool->map.ator), sizeof(**(&pool->temp_str)), (&pool->temp_str), (&pool->temp_cap), (dst_len + 16))"
             );
             dst = pool.temp_str();

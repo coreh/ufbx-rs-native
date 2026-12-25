@@ -16,6 +16,8 @@
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
 
+#[cfg(feature = "tessellation")]
+use crate::native::view::view_project_mut;
 use core::mem::size_of;
 
 #[cfg(feature = "tessellation")]
@@ -25,8 +27,8 @@ use crate::generated::LineCurve;
 use crate::generated::{CurvePoint, SurfacePoint};
 #[cfg(feature = "tessellation")]
 use crate::generated::{
-    ElementType, Face, LineSegment, Material, Mesh, MeshPart, NurbsCurve, NurbsSurface,
-    NurbsTopology, RawTessellateCurveOpts, RawTessellateSurfaceOpts, Vec2, Vec3,
+    ElementType, Face, LineSegment, Material, Mesh, NurbsCurve, NurbsSurface, NurbsTopology,
+    RawTessellateCurveOpts, RawTessellateSurfaceOpts, Vec2, Vec3,
 };
 use crate::native::allocator::LINE_CURVE_IMP_MAGIC;
 #[cfg(feature = "tessellation")]
@@ -298,7 +300,7 @@ impl TessellateCurveContext {
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_result(&self) -> crate::native::buf::Buf {
-        unsafe { core::ptr::read(&raw const (*self.get()).result) }
+        view_read!(self, result)
     }
 
     #[inline(always)]
@@ -308,14 +310,13 @@ impl TessellateCurveContext {
 
     #[inline(always)]
     pub(crate) fn opts_view(&self) -> &TessellateCurveOptsView {
-        unsafe { &*(&raw mut (*self.get()).opts as *mut TessellateCurveOptsView) }
+        view_project_mut!(self, opts)
     }
 
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn result_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).result as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, result)
     }
 
     // `line` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -333,19 +334,13 @@ impl TessellateCurveContext {
     // `ator_result` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_result_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_result as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_result)
     }
 
     // `ator_tmp` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_tmp_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_tmp as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_tmp)
     }
 
     // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -364,9 +359,7 @@ impl TessellateCurveContext {
     // error-form check macros through the SAFE `fail_err`/`fail_err_no_stack`.
     #[inline(always)]
     pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
-        // SAFETY: the context-owned `error` field is interior-mutable arena memory;
-        // `&raw mut` keeps write provenance (never `&T`); borrow of `self` anchors `'a <= self`.
-        unsafe { crate::native::error::ErrorView::from_ptr(&raw mut (*self.get()).error) }
+        view_project_mut!(self, error)
     }
 
     // `imp` — scalar value accessor.
@@ -438,7 +431,7 @@ impl TessellateSurfaceContext {
     /// struct assignment; the source field still holds the stale bits (no
     /// `Drop`), so the caller must overwrite it or treat it as moved-from.
     pub(crate) fn take_result(&self) -> crate::native::buf::Buf {
-        unsafe { core::ptr::read(&raw const (*self.get()).result) }
+        view_read!(self, result)
     }
 
     #[inline(always)]
@@ -448,21 +441,19 @@ impl TessellateSurfaceContext {
 
     #[inline(always)]
     pub(crate) fn opts_view(&self) -> &TessellateSurfaceOptsView {
-        unsafe { &*(&raw mut (*self.get()).opts as *mut TessellateSurfaceOptsView) }
+        view_project_mut!(self, opts)
     }
 
     // `result` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn result_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).result as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, result)
     }
 
     // `tmp` (Buf) — typed VIEW handle (reinterpret-in-place); accessors on BufView.
     #[inline(always)]
     pub(crate) fn tmp_view(&self) -> &crate::native::buf::BufView {
-        // SAFETY: reinterpret the Buf field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).tmp as *mut crate::native::buf::BufView) }
+        view_project_mut!(self, tmp)
     }
 
     // `mesh` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -474,8 +465,7 @@ impl TessellateSurfaceContext {
     // `position_map` (Map) — typed VIEW handle (reinterpret-in-place); accessors on MapView.
     #[inline(always)]
     pub(crate) fn position_map_view(&self) -> &crate::native::hash::MapView {
-        // SAFETY: reinterpret the Map field in place; interior-mutable, no validity asserted.
-        unsafe { &*(&raw mut (*self.get()).position_map as *mut crate::native::hash::MapView) }
+        view_project_mut!(self, position_map)
     }
 
     // `ator_result` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -487,10 +477,7 @@ impl TessellateSurfaceContext {
     // `ator_result` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_result_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_result as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_result)
     }
 
     // `ator_tmp` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -502,10 +489,7 @@ impl TessellateSurfaceContext {
     // `ator_tmp` (Allocator) — typed VIEW handle (reinterpret-in-place); accessors on AllocatorView.
     #[inline(always)]
     pub(crate) fn ator_tmp_view(&self) -> &crate::native::allocator::AllocatorView {
-        // SAFETY: reinterpret the owned Allocator field in place; interior-mutable, no validity asserted.
-        unsafe {
-            &*(&raw mut (*self.get()).ator_tmp as *mut crate::native::allocator::AllocatorView)
-        }
+        view_project_mut!(self, ator_tmp)
     }
 
     // `opts` — raw-ptr getter (address of field for out-param/mutation sites).
@@ -524,9 +508,7 @@ impl TessellateSurfaceContext {
     // error-form check macros through the SAFE `fail_err`/`fail_err_no_stack`.
     #[inline(always)]
     pub(crate) fn error_view(&self) -> &crate::native::error::ErrorView {
-        // SAFETY: the context-owned `error` field is interior-mutable arena memory;
-        // `&raw mut` keeps write provenance (never `&T`); borrow of `self` anchors `'a <= self`.
-        unsafe { crate::native::error::ErrorView::from_ptr(&raw mut (*self.get()).error) }
+        view_project_mut!(self, error)
     }
 
     // `imp` — scalar value accessor.
@@ -1291,19 +1273,11 @@ pub(crate) fn tessellate_nurbs_surface_imp(
     }
 
     if !tc.opts_view().skip_mesh_parts() {
-        // SAFETY: `data` is a one-element zeroed `tc->result` push (an
-        // all-zero `MeshPart` is valid: empty lists, zero counts); a null
-        // result is checked on the next line and fails the tessellation
-        // before the list can be read.
-        unsafe {
-            mesh_view.material_parts_view().set_count(1);
-            mesh_view
-                .material_parts_view()
-                .set_data(tc.result_view().push_zero::<MeshPart>(1) as *const MeshPart);
-        }
         ufbxi_check_err!(
             tc.error_view(),
-            !mesh_view.material_parts().data.is_null(),
+            mesh_view
+                .material_parts_view()
+                .push_zero(tc.result_view(), 1),
             "mesh->material_parts.data"
         );
     }

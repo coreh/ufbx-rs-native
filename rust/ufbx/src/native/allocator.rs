@@ -146,24 +146,6 @@ pub(crate) struct Allocator {
 pub(crate) type AllocatorView = crate::native::view::View<Allocator>;
 
 impl AllocatorView {
-    /// Mints a view over a NULLABLE allocator slot: `None` for the null C
-    /// stores in a never-initialized `ator` field, `Some` view otherwise.
-    ///
-    /// # Safety
-    /// A non-null `ptr` carries the `View::<Allocator>::from_ptr` obligations:
-    /// it must address a live, unmoved `Allocator` with write-capable
-    /// provenance for `'a`.
-    #[inline(always)]
-    pub(crate) unsafe fn from_ptr_opt<'a>(ptr: *mut Allocator) -> Option<&'a AllocatorView> {
-        if ptr.is_null() {
-            None
-        } else {
-            // SAFETY: non-null here, and the caller vouches for liveness and
-            // write-capable provenance (fn contract above).
-            Some(unsafe { AllocatorView::from_ptr(ptr) })
-        }
-    }
-
     #[inline(always)]
     pub(crate) fn error(&self) -> *mut Error {
         view_read!(self, error)
@@ -179,6 +161,14 @@ impl AllocatorView {
     #[inline(always)]
     pub(crate) fn max_size(&self) -> usize {
         view_read!(self, max_size)
+    }
+    #[inline(always)]
+    pub(crate) fn huge_size(&self) -> usize {
+        view_read!(self, huge_size)
+    }
+    #[inline(always)]
+    pub(crate) fn chunk_max(&self) -> usize {
+        view_read!(self, chunk_max)
     }
     #[inline(always)]
     pub(crate) fn num_allocs(&self) -> usize {
