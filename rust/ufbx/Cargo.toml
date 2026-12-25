@@ -4,7 +4,7 @@
 # ufbx-rust (c) bqqbarbhg, MIT OR PDDL-1.0 — same license as this crate.
 [package]
 name = "ufbx"
-version = "0.11.2"
+version = "0.12.0"
 edition = "2021"
 description = "Native Rust port of ufbx (drop-in for the ufbx FFI bindings)"
 license = "MIT OR PDDL-1.0"

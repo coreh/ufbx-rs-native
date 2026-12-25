@@ -22,7 +22,7 @@ checksum = "384e52fd8fbd4cbe3c317e8216260c21a0f9134de108cea8a4dd4e7e152c472d"
 
 [[package]]
 name = "ufbx"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "libc",
  "mint",
