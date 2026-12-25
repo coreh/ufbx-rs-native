@@ -1273,6 +1273,8 @@ pub(crate) enum AsciiScanState {
 /// as the parse helper this forwards to documents. Both are `(pointer, count)`
 /// runs the view type cannot carry.
 #[inline(never)]
+// C shape kept: the trailing early return reads as upstream writes it.
+#[allow(clippy::needless_bool)]
 pub(crate) unsafe fn ascii_array_task_imp(t: &View<AsciiArrayTask, Mut>) -> bool {
     // Temporary buffer for parsing between spans
     // C: uninitialized; only `buffer[0..buffer_len]` is ever read back (and the

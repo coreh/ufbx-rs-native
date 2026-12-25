@@ -5804,7 +5804,7 @@ pub(crate) unsafe fn read_geometry_cache_real(
                 if src_big_endian != dst_big_endian {
                     // C: swaps `v[0]<->v[7]`, `v[1]<->v[6]`, `v[2]<->v[5]`,
                     // `v[3]<->v[4]` for each of the `num_read` doubles.
-                    for v in src_bytes.chunks_exact_mut(size_of::<f64>()) {
+                    for v in src_bytes.as_chunks_mut::<{ size_of::<f64>() }>().0 {
                         v.swap(0, 7);
                         v.swap(1, 6);
                         v.swap(2, 5);
@@ -5815,9 +5815,9 @@ pub(crate) unsafe fn read_geometry_cache_real(
                 // native-endian bytes of the union arm, read back in order.
                 for (d, v) in buffer.dst[..num_read]
                     .iter_mut()
-                    .zip(src_bytes.chunks_exact(size_of::<f64>()))
+                    .zip(src_bytes.as_chunks::<{ size_of::<f64>() }>().0)
                 {
-                    *d = f64::from_ne_bytes(v.try_into().unwrap()) as Real;
+                    *d = f64::from_ne_bytes(*v) as Real;
                 }
             } else {
                 // SAFETY: the stream's `read_fn` fills the `f32_` union arm (a
@@ -5853,7 +5853,7 @@ pub(crate) unsafe fn read_geometry_cache_real(
                 if src_big_endian != dst_big_endian {
                     // C: swaps `v[0]<->v[3]`, `v[1]<->v[2]` for each of the
                     // `num_read` floats.
-                    for v in src_bytes.chunks_exact_mut(size_of::<f32>()) {
+                    for v in src_bytes.as_chunks_mut::<{ size_of::<f32>() }>().0 {
                         v.swap(0, 3);
                         v.swap(1, 2);
                     }
@@ -5862,9 +5862,9 @@ pub(crate) unsafe fn read_geometry_cache_real(
                 // native-endian bytes of the union arm, read back in order.
                 for (d, v) in buffer.dst[..num_read]
                     .iter_mut()
-                    .zip(src_bytes.chunks_exact(size_of::<f32>()))
+                    .zip(src_bytes.as_chunks::<{ size_of::<f32>() }>().0)
                 {
-                    *d = f32::from_ne_bytes(v.try_into().unwrap()) as Real;
+                    *d = f32::from_ne_bytes(*v) as Real;
                 }
             }
 
