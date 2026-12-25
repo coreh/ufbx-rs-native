@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Plot `unsafe fn` and `unsafe {` counts over the branch history.
+"""Plot `unsafe fn`, `unsafe {` and unsafe line counts over the branch history.
 
 Walks the first-parent history of a branch, counts unsafe markers in the Rust
-sources at every commit (via `git grep` against the commit's tree — no
-checkouts), and emits a CSV plus a dependency-free SVG line chart.
+sources at every commit (read from the commit's tree — no checkouts), and emits a CSV plus a dependency-free SVG line chart.
 
 Counting rules:
   * `unsafe fn`  — occurrences of `unsafe fn` / `unsafe extern "C" fn`
                    (fn-level obligations: caller must uphold a contract).
   * `unsafe {`   — occurrences of `unsafe {` blocks (op-level obligations:
                    body vouches locally).
+  * unsafe lines — source lines covered by at least one `unsafe {` block, from
+                   the opening `unsafe` to the closing brace. Blank and
+                   comment-only lines are skipped and nested blocks count once.
+                   Bodies of `unsafe fn` do not count by themselves. Unlike the
+                   block count, this does not go up when a long block is split.
   * `//` line comments are stripped before counting, so SAFETY prose that
     mentions `unsafe { }` is not counted. Block comments are not handled
     (the codebase convention is `//`).
@@ -35,12 +39,18 @@ import re
 import subprocess
 import sys
 
-UNSAFE_FN = re.compile(r'\bunsafe\s+(?:extern\s+"C"\s+)?fn\b')
+# The ABI string is optional: literals are blanked before matching.
+UNSAFE_FN = re.compile(r'\bunsafe\s+(?:extern\s+(?:"C"\s+)?)?fn\b')
 UNSAFE_BLOCK = re.compile(r"\bunsafe\s*\{")
-LINE_COMMENT = re.compile(r"//.*$")
+# Comments and literals, blanked before matching so their braces and any
+# `unsafe` in prose are ignored. A lifetime (`'a`) is not a char literal.
+LITERAL = re.compile(
+    r"""//[^\n]*|b?r(?P<h>#*)".*?"(?P=h)|b?"(?:\\.|[^"\\])*"|b?'(?:\\[^\n]+?|[^'\\\n])'""",
+    re.S,
+)
 
 DEFAULT_EXCLUDE = ("generated.rs", "generated_views.rs")
-CFG_TEST = re.compile(r"^#\[cfg\(test\)\]")
+CFG_TEST = re.compile(r"^#\[cfg\(test\)\]", re.M)
 
 
 def git(repo, *args, check=True):
@@ -52,57 +62,69 @@ def git(repo, *args, check=True):
     return r.stdout
 
 
-def test_cutoffs(repo, rev, pathspec):
-    # Per file: the first column-0 `#[cfg(test)]` line begins the test tail
-    # (crate convention: test modules close out the file). Lines at or past it
-    # are test code.
-    out = git(repo, "grep", "-n", "-I", "--no-color",
-              "-e", "^#\\[cfg(test)\\]", rev, "--", pathspec)
-    cutoffs = {}
-    for line in out.splitlines():
-        try:
-            _, path, lineno, _ = line.split(":", 3)
-            lineno = int(lineno)
-        except ValueError:
-            continue
-        if path not in cutoffs or lineno < cutoffs[path]:
-            cutoffs[path] = lineno
-    return cutoffs
+def read_blobs(repo, oids):
+    # Contents of many blobs through one `git cat-file --batch`.
+    r = subprocess.run(["git", "-C", repo, "cat-file", "--batch"],
+                       input="".join(o + "\n" for o in oids).encode(), capture_output=True)
+    if r.returncode != 0:
+        sys.exit(f"git cat-file failed: {r.stderr.decode().strip()}")
+    blobs, pos = {}, 0
+    for oid in oids:
+        end = r.stdout.index(b"\n", pos)
+        size = int(r.stdout[pos:end].split()[2])
+        blobs[oid] = r.stdout[end + 1:end + 1 + size].decode(errors="replace")
+        pos = end + 1 + size + 1
+    return blobs
 
 
-def count_at(repo, rev, pathspec, exclude, include_tests):
-    # One `git grep -n` per commit: pull every line containing `unsafe` out of
-    # the commit's tree, then classify in-process. -I skips binary blobs.
-    out = git(repo, "grep", "-n", "-I", "--no-color", "-e", "unsafe", rev, "--", pathspec)
-    cutoffs = {} if include_tests else test_cutoffs(repo, rev, pathspec)
-    n_fn = n_block = 0
-    for line in out.splitlines():
-        # Format: rev:path:lineno:content — split on the first three colons.
-        try:
-            _, path, lineno, content = line.split(":", 3)
-            lineno = int(lineno)
-        except ValueError:
+def count_text(text, include_tests):
+    # Returns (unsafe fns, unsafe blocks, unsafe lines) of one source file.
+    if not include_tests:
+        # Crate convention: test modules close out the file.
+        tail = CFG_TEST.search(text)
+        if tail:
+            text = text[:tail.start()]
+    text = LITERAL.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text)
+    lines = text.split("\n")
+    covered = set()
+    n_block = 0
+    for m in UNSAFE_BLOCK.finditer(text):
+        n_block += 1
+        depth, end = 1, m.end()
+        while depth and end < len(text):
+            depth += {"{": 1, "}": -1}.get(text[end], 0)
+            end += 1
+        first = text.count("\n", 0, m.start())
+        covered.update(range(first, first + text.count("\n", m.start(), end) + 1))
+    n_line = sum(1 for i in covered if lines[i].strip())
+    return len(UNSAFE_FN.findall(text)), n_block, n_line
+
+
+def count_at(repo, rev, pathspec, exclude, include_tests, cache):
+    # `cache` maps a blob id to its counts: most files do not change between two
+    # sampled commits.
+    oids = []
+    for line in git(repo, "ls-tree", "-r", rev, "--", pathspec).splitlines():
+        meta, path = line.split("\t", 1)
+        if not path.endswith(".rs") or os.path.basename(path) in exclude:
             continue
-        if os.path.basename(path) in exclude:
+        if not include_tests and ("/tests/" in path or path.startswith("tests/")):
             continue
-        if not include_tests:
-            if "/tests/" in path or path.startswith("tests/"):
-                continue
-            if lineno >= cutoffs.get(path, sys.maxsize):
-                continue
-        content = LINE_COMMENT.sub("", content)
-        n_fn += len(UNSAFE_FN.findall(content))
-        n_block += len(UNSAFE_BLOCK.findall(content))
-    return n_fn, n_block
+        oids.append(meta.split()[2])
+    missing = sorted(set(oids) - cache.keys())
+    if missing:
+        for oid, text in read_blobs(repo, missing).items():
+            cache[oid] = count_text(text, include_tests)
+    return tuple(sum(cache[oid][k] for oid in oids) for k in range(3))
 
 
 def svg_chart(rows, out_path, title):
-    # rows: list of (index, short_hash, date_iso, n_fn, n_block)
+    # rows: list of (index, short_hash, date_iso, n_fn, n_block, n_line)
     W, H = 1000, 520
     ML, MR, MT, MB = 64, 24, 44, 56  # margins
     pw, ph = W - ML - MR, H - MT - MB
     n = len(rows)
-    ymax = max(1, max(max(r[3], r[4]) for r in rows))
+    ymax = max(1, max(max(r[3:6]) for r in rows))
     # round the y ceiling up to a friendly step
     step = max(1, 10 ** (len(str(ymax)) - 1) // 2)
     ymax = ((ymax // step) + 1) * step
@@ -141,7 +163,7 @@ def svg_chart(rows, out_path, title):
             f'font-size="11" fill="#666">{rows[i][2]}</text>'
         )
 
-    fn_color, blk_color = "#c0392b", "#2c6fbb"
+    fn_color, blk_color, line_color = "#c0392b", "#2c6fbb", "#7f8c3a"
     last = rows[-1]
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}"
      viewBox="0 0 {W} {H}" font-family="system-ui, sans-serif">
@@ -153,10 +175,13 @@ def svg_chart(rows, out_path, title):
   {''.join(ticks)}
   {polyline(3, fn_color)}
   {polyline(4, blk_color)}
+  {polyline(5, line_color)}
   <rect x="{ML}" y="{MT - 10}" width="12" height="3" fill="{fn_color}"/>
   <text x="{ML + 18}" y="{MT - 5}" font-size="12" fill="#222">unsafe fn ({last[3]})</text>
   <rect x="{ML + 140}" y="{MT - 10}" width="12" height="3" fill="{blk_color}"/>
   <text x="{ML + 158}" y="{MT - 5}" font-size="12" fill="#222">unsafe {{ }} ({last[4]})</text>
+  <rect x="{ML + 290}" y="{MT - 10}" width="12" height="3" fill="{line_color}"/>
+  <text x="{ML + 308}" y="{MT - 5}" font-size="12" fill="#222">lines in unsafe {{ }} ({last[5]})</text>
 </svg>
 """
     with open(out_path, "w") as f:
@@ -191,17 +216,18 @@ def main():
         sampled.append(revs[-1])  # always include the tip
 
     rows = []
+    cache = {}
     t0 = datetime.datetime.now()
     for i, (short, date) in enumerate(sampled):
-        n_fn, n_block = count_at(repo, short, args.pathspec, exclude, args.include_tests)
-        rows.append((i, short, date, n_fn, n_block))
+        counts = count_at(repo, short, args.pathspec, exclude, args.include_tests, cache)
+        rows.append((i, short, date, *counts))
         if i % 50 == 0:
             el = (datetime.datetime.now() - t0).total_seconds()
             print(f"  {i}/{len(sampled)} ({el:.0f}s)", file=sys.stderr)
 
     csv_path = args.out + ".csv"
     with open(csv_path, "w") as f:
-        f.write("index,commit,date,unsafe_fn,unsafe_block\n")
+        f.write("index,commit,date,unsafe_fn,unsafe_block,unsafe_line\n")
         for r in rows:
             f.write(",".join(map(str, r)) + "\n")
 
