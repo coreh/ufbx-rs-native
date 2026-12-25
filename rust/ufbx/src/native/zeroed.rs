@@ -78,7 +78,7 @@ macro_rules! zeroable_flags {
         unsafe impl Zeroable for $ty {}
     )*};
 }
-zeroable_flags!(PropFlags, BakedKeyFlags);
+zeroable_flags!(PropFlags, BakedKeyFlags, TopoFlags);
 
 macro_rules! zeroable_fn {
     ($(($($arg:ident),*))*) => {$(
@@ -131,6 +131,13 @@ zeroable_struct! {
     Allocator { error, current_size, max_size, num_allocs, max_allocs, huge_size, chunk_max, ator, name }
     Buf { ator, chunks, pos, size, num_items, pushed_size, unordered, clearable }
     ElementInfo { fbx_id, name, props, dom_node }
+    MaterialMap { value_vec4, value_int, texture, has_value, texture_enabled, feature_disabled, value_components }
+    MaterialFbxMaps { diffuse_factor, diffuse_color, specular_factor, specular_color, specular_exponent, reflection_factor, reflection_color, transparency_factor, transparency_color, emission_factor, emission_color, ambient_factor, ambient_color, normal_map, bump, bump_factor, displacement_factor, displacement, vector_displacement_factor, vector_displacement }
+    MaterialPbrMaps { base_factor, base_color, roughness, metalness, diffuse_roughness, specular_factor, specular_color, specular_ior, specular_anisotropy, specular_rotation, transmission_factor, transmission_color, transmission_depth, transmission_scatter, transmission_scatter_anisotropy, transmission_dispersion, transmission_roughness, transmission_extra_roughness, transmission_priority, transmission_enable_in_aov, subsurface_factor, subsurface_color, subsurface_radius, subsurface_scale, subsurface_anisotropy, subsurface_tint_color, subsurface_type, sheen_factor, sheen_color, sheen_roughness, coat_factor, coat_color, coat_roughness, coat_ior, coat_anisotropy, coat_rotation, coat_normal, coat_affect_base_color, coat_affect_base_roughness, thin_film_factor, thin_film_thickness, thin_film_ior, emission_factor, emission_color, opacity, indirect_diffuse, indirect_specular, normal_map, tangent_map, displacement_map, matte_factor, matte_color, ambient_occlusion, glossiness, coat_glossiness, transmission_glossiness }
+    MaterialFeatures { pbr, metalness, diffuse, specular, emission, transmission, coat, sheen, opacity, ambient_occlusion, matte, unlit, ior, diffuse_roughness, transmission_roughness, thin_walled, caustics, exit_to_background, internal_reflections, double_sided, roughness_as_glossiness, coat_roughness_as_glossiness, transmission_roughness_as_glossiness }
+    MaterialFeatureInfo { enabled, is_explicit }
+    ShaderTextureInput { name, value_vec4, value_int, value_str, value_blob, texture, texture_output_index, texture_enabled, prop, texture_prop, texture_enabled_prop }
+    TopoEdge { index, next, prev, twin, face, edge, flags }
 }
 
 // SAFETY: the content is `MaybeUninit`, valid for any bytes.

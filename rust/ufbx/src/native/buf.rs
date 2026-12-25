@@ -427,12 +427,51 @@ impl BufView {
         (!data.is_null()).then(|| unsafe { Run::from_raw_parts(data, n) })
     }
 
+    /// [`Self::push_peek`] as a bounded run; `None` if the allocation failed.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_peek_run<T>(&self, src: &BufView, n: usize) -> Option<Run<'_, T>> {
+        let data = self.push_peek::<T>(src, n);
+        // SAFETY: a non-null result is `n` contiguous, writable, arena-stable
+        // slots.
+        (!data.is_null()).then(|| unsafe { Run::from_raw_parts(data, n) })
+    }
+
+    /// C: `ufbxi_push_copy(buf, T, n, data)` from a bounded run; `None` if the
+    /// allocation failed.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_copy_run<T, M: crate::native::view::Mode>(
+        &self,
+        src: Run<'_, T, M>,
+    ) -> Option<Run<'_, T>> {
+        // SAFETY: the run is `len` readable slots, and the push writes a separate
+        // fresh allocation.
+        let data = unsafe { self.push_copy_raw::<T>(src.len(), src.as_ptr()) };
+        // SAFETY: a non-null result is that many contiguous, writable,
+        // arena-stable slots.
+        (!data.is_null()).then(|| unsafe { Run::from_raw_parts(data, src.len()) })
+    }
+
     /// C: `ufbxi_pop(buf, T, n, NULL)`. The stack depth is asserted by
     /// [`pop_size`].
     #[inline(always)]
     pub(crate) fn pop_discard<T>(&self, n: usize) {
         // SAFETY: a null destination discards the items.
         unsafe { pop::<T>(self, n, core::ptr::null_mut()) }
+    }
+
+    /// C: `ufbxi_pop(b, T, 1, &value)` into a caller local: the popped value itself.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn pop_one<T: Copy>(&self) -> T {
+        let mut value = core::mem::MaybeUninit::<T>::uninit();
+        // SAFETY: `value` is one writable `T` slot, which the one-item pop fills
+        // from the buffer's top item (the same typed-stack convention as `pop_run`).
+        unsafe {
+            pop::<T>(self, 1, value.as_mut_ptr());
+            value.assume_init()
+        }
     }
 
     /// C: `ufbxi_pop(buf, T, n, dst)` with `n == dst.len()`. The stack depth is

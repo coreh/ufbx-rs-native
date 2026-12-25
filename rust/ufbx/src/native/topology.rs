@@ -1094,13 +1094,15 @@ pub(crate) fn topo_less_index_index(a: &View<TopoEdge, Const>, b: &View<TopoEdge
 }
 
 // ufbx.c:28798-28875 `ufbxi_compute_topology`
-// Stays `unsafe fn`: `Run` carries the output allocation and bounds, but the
-// mesh must still have face ranges that tile `0..num_indices`. That relation
-// ensures every topology slot is initialized before the first sort reads it.
+// Difference from C: the output is zero-filled first, so a mesh whose face ranges do
+// not tile `0..num_indices` sorts zeroed entries instead of uninitialized ones.
 #[inline(never)]
-pub(crate) unsafe fn compute_topology<M: Mode>(mesh: &View<Mesh, M>, topo: Run<'_, TopoEdge>) {
+pub(crate) fn compute_topology<M: Mode>(mesh: &View<Mesh, M>, topo: Run<'_, TopoEdge>) {
     let num_indices: usize = mesh.num_indices();
     assert_eq!(topo.len(), num_indices);
+    for te in topo.iter() {
+        te.set_zero();
+    }
 
     // Temporarily use `prev` and `next` for vertices
     let mut fi: u32 = 0;

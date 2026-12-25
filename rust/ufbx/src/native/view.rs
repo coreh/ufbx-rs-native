@@ -415,6 +415,40 @@ macro_rules! view_raw_const {
 }
 pub(crate) use view_raw_const;
 
+/// Getters and setters for the leaf fields of a crate-internal `Copy` struct
+/// (C: `p->field`): `name set_name: Type`, plus `(name_view)` for a field that
+/// is itself viewed. Not for pointer fields that a safe reader dereferences;
+/// their setters state an obligation and are written out.
+macro_rules! view_fields {
+    ($ty:ident { $($get:ident $set:ident $(($view:ident))? : $fty:ty),* $(,)? }) => {
+        #[allow(dead_code)]
+        impl<M: $crate::native::view::Mode> $crate::native::view::View<$ty, M> {
+            $(
+                #[inline(always)]
+                pub(crate) fn $get(&self) -> $fty {
+                    $crate::native::view::view_read_shared!(self, $get)
+                }
+                $(
+                    #[inline(always)]
+                    pub(crate) fn $view(&self) -> &$crate::native::view::View<$fty, M> {
+                        $crate::native::view::view_project!(self, $get)
+                    }
+                )?
+            )*
+        }
+        #[allow(dead_code)]
+        impl $crate::native::view::View<$ty> {
+            $(
+                #[inline(always)]
+                pub(crate) fn $set(&self, value: $fty) {
+                    $crate::native::view::view_write!(self, $get, value)
+                }
+            )*
+        }
+    };
+}
+pub(crate) use view_fields;
+
 /// Borrowed handle over a contiguous run of `T` slots.
 ///
 /// This is the typed carrier for C's recurring `(data, count)` pair. Its raw
@@ -442,6 +476,18 @@ impl<T, M: Mode> Clone for Run<'_, T, M> {
 
 #[cfg_attr(not(feature = "baking"), allow(dead_code))]
 impl<'a, T, M: Mode> Run<'a, T, M> {
+    /// Bounds-checked value read from an initialized run.
+    #[inline(always)]
+    pub(crate) fn copy_at(self, index: usize) -> T
+    where
+        T: Copy,
+    {
+        assert!(index < self.count);
+        // SAFETY: the run vouches that every slot is readable and written before it is
+        // read, and the assertion keeps this read in the run.
+        unsafe { *self.base.add(index) }
+    }
+
     /// Derive a run from a viewed `List<T>` field.
     ///
     /// Safe because the viewed-list invariant already vouches that its stored
@@ -578,6 +624,13 @@ impl<'a, T> Run<'a, T, Mut> {
         self.base
     }
 
+    /// The same run without write access: C's implicit `T*` to `const T*`.
+    #[inline(always)]
+    pub(crate) fn as_const(self) -> Run<'a, T, Const> {
+        // SAFETY: the same base and length this run already vouches for.
+        unsafe { Run::<T, Const>::from_const_raw_parts(self.as_ptr(), self.len()) }
+    }
+
     /// C: `memmove(data + dst, data + src, count * sizeof(T))`, bounds-checked.
     #[cfg_attr(not(feature = "triangulation"), allow(dead_code))]
     #[inline(always)]
@@ -587,6 +640,15 @@ impl<'a, T> Run<'a, T, Mut> {
         // SAFETY: both sub-runs were bounds-checked against this run's
         // allocated, write-capable slots; `ptr::copy` allows them to overlap.
         unsafe { core::ptr::copy(src.base, dst.base, count) };
+    }
+
+    /// C: `memcpy(data, src.data, count * sizeof(T))`; the lengths must match.
+    #[inline(always)]
+    pub(crate) fn copy_from<M: Mode>(self, src: Run<'_, T, M>) {
+        const { assert!(!core::mem::needs_drop::<T>()) };
+        assert!(self.count == src.count);
+        // SAFETY: both runs are `count` long, and `ptr::copy` allows overlap.
+        unsafe { core::ptr::copy(src.base, self.base, self.count) };
     }
 
     /// C: `memcpy(data, src, count * sizeof(T))`; the lengths must match.
@@ -644,19 +706,6 @@ impl<'a, T> Run<'a, T, Const> {
             _marker: PhantomData,
         }
     }
-
-    /// Bounds-checked value read from an initialized read-only run.
-    #[cfg_attr(not(feature = "subdivision"), allow(dead_code))]
-    #[inline(always)]
-    pub(crate) fn copy_at(self, index: usize) -> T
-    where
-        T: Copy,
-    {
-        assert!(index < self.count);
-        // SAFETY: the constructor vouches that every slot is initialized and
-        // readable, and the assertion keeps this read in the run.
-        unsafe { *self.base.add(index) }
-    }
 }
 
 /// Safe iterator over a contiguous run of `T`, yielding `&View<T, M>`.
@@ -711,5 +760,14 @@ impl<'a, T, M: Mode> Iterator for SliceViewIter<'a, T, M> {
         let elem = unsafe { self.base.add(self.idx) };
         self.idx += 1;
         Some(unsafe { View::<T, M>::mint(elem) })
+    }
+}
+
+impl<T, const N: usize> View<[T; N]> {
+    /// The fixed C array as a run of its elements: `field[ix]` on `T field[N]`.
+    #[inline(always)]
+    pub(crate) fn elems(&self) -> Run<'_, T> {
+        // SAFETY: the view vouches for all `N` contiguous elements.
+        unsafe { Run::from_raw_parts(self.get() as *mut T, N) }
     }
 }

@@ -4785,7 +4785,7 @@ pub(crate) unsafe fn catch_compute_topology<M: Mode>(
     // and remains live for the call. A loaded mesh's face ranges tile its
     // index run, so `compute_topology` initializes the prefix before sorting.
     let topo = unsafe { Run::from_raw_parts(indices, mesh.num_indices()) };
-    unsafe { crate::native::topology::compute_topology(mesh, topo) };
+    crate::native::topology::compute_topology(mesh, topo);
 }
 
 // ufbx.c:32593-32601 `ufbx_catch_topo_next_vertex_edge`
@@ -5036,7 +5036,7 @@ pub(crate) fn catch_get_weighted_face_normal<M: Mode>(
     }
 }
 
-fn generate_normal_mapping_run<M: Mode>(
+pub(crate) fn generate_normal_mapping_run<M: Mode>(
     mesh: &View<Mesh, M>,
     topo: Run<'_, TopoEdge, Const>,
     normal_indices: Run<'_, u32>,
@@ -5187,7 +5187,7 @@ pub(crate) unsafe fn generate_normal_mapping(
     }
 }
 
-fn compute_normals_run<M: Mode>(
+pub(crate) fn compute_normals_run<M: Mode>(
     mut panic: Option<&mut Panic>,
     mesh: &View<Mesh, M>,
     positions: &View<VertexVec3, M>,

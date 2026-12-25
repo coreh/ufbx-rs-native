@@ -25,8 +25,12 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+use crate::generated::Mesh;
+use crate::generated::Texture;
+use crate::native::element::ElementExtra;
 use crate::native::view::view_project_mut;
 use crate::native::zeroed::enum_from_raw;
+use crate::prelude::ListView;
 use core::ffi::c_void;
 use core::mem::size_of;
 
@@ -227,12 +231,13 @@ impl<M: Mode> View<ValueArray, M> {
     /// # Safety
     /// The array must be parsed into the result buffer
     /// (`UFBXI_ARRAY_FLAG_RESULT` in `ufbxi_is_array_node`), so that its payload
-    /// lives as long as the scene, and must not be written through another
+    /// lives as long as the scene, or into `uc->tmp` (`UFBXI_ARRAY_FLAG_TMP_BUF`)
+    /// when only scratch records keep the list. It must not be written through another
     /// path while the list is read as a slice.
     #[inline]
     pub(crate) unsafe fn result_list<T: ArrayElem>(&self) -> List<T> {
         let run = self.run::<T>();
-        // SAFETY: `run` covers initialized elements, live with the scene (fn
+        // SAFETY: `run` covers initialized elements, live long enough (fn
         // contract). Rebuilt from the stored pointer, which is write-capable.
         unsafe { List::from_raw_parts(self.data() as *const T, run.len()) }
     }
@@ -1154,6 +1159,15 @@ pub(crate) struct TmpConnection {
     pub dst_prop: String,
 }
 
+crate::native::view::view_fields! {
+    TmpConnection {
+        src set_src: u64,
+        dst set_dst: u64,
+        src_prop set_src_prop (src_prop_view): String,
+        dst_prop set_dst_prop (dst_prop_view): String,
+    }
+}
+
 // ufbx.c:6309-6314 `ufbxi_element_info`
 // No `Copy`: `Props` (generated) is not `Copy`.
 #[repr(C)]
@@ -1174,57 +1188,47 @@ pub(crate) struct TmpBonePose {
 
 // ufbx.c:6321-6326 `ufbxi_tmp_mesh_texture`
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub(crate) struct TmpMeshTexture {
     pub prop_name: String,
-    pub face_texture: *mut u32,
-    pub num_faces: usize,
+    // C: `face_texture`, `num_faces`
+    pub face_texture: List<u32>,
     pub all_same: bool,
+}
+
+crate::native::view::view_fields! {
+    TmpMeshTexture {
+        prop_name set_prop_name: String,
+        all_same set_all_same: bool,
+    }
 }
 
 impl View<TmpMeshTexture> {
     #[inline(always)]
-    pub(crate) fn set_prop_name(&self, value: String) {
-        view_write!(self, prop_name, value)
-    }
-    #[inline(always)]
-    pub(crate) fn set_face_texture(&self, value: *mut u32) {
-        view_write!(self, face_texture, value)
-    }
-    #[inline(always)]
-    pub(crate) fn set_num_faces(&self, value: usize) {
-        view_write!(self, num_faces, value)
-    }
-    #[inline(always)]
-    pub(crate) fn set_all_same(&self, value: bool) {
-        view_write!(self, all_same, value)
+    pub(crate) fn face_texture_view(&self) -> &ListView<u32> {
+        view_project_mut!(self, face_texture)
     }
 }
 
 // ufbx.c:6328-6331 `ufbxi_mesh_extra`
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub(crate) struct MeshExtra {
-    pub texture_arr: *mut TmpMeshTexture,
-    pub texture_count: usize,
+    // C: `texture_arr`, `texture_count`
+    pub textures: List<TmpMeshTexture>,
 }
 
-impl<M: Mode> View<MeshExtra, M> {
-    #[inline(always)]
-    pub(crate) fn texture_arr(&self) -> *mut TmpMeshTexture {
-        view_read_shared!(self, texture_arr)
-    }
+crate::native::zeroed::zeroable_struct! {
+    MeshExtra { textures }
 }
 
 impl View<MeshExtra> {
     #[inline(always)]
-    pub(crate) fn set_texture_arr(&self, value: *mut TmpMeshTexture) {
-        view_write!(self, texture_arr, value)
+    pub(crate) fn textures_view(&self) -> &ListView<TmpMeshTexture> {
+        view_project_mut!(self, textures)
     }
-    #[inline(always)]
-    pub(crate) fn set_texture_count(&self, value: usize) {
-        view_write!(self, texture_count, value)
-    }
+}
+
+impl ElementExtra for Mesh {
+    type Extra = MeshExtra;
 }
 
 // ufbx.c:6333-6337 `ufbxi_tmp_material_texture`
@@ -1238,13 +1242,31 @@ pub(crate) struct TmpMaterialTexture {
 
 // ufbx.c:6339-6345 `ufbxi_texture_extra`
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub(crate) struct TextureExtra {
-    pub blend_modes: *mut i32,
-    pub num_blend_modes: usize,
+    // C: `blend_modes`, `num_blend_modes`
+    pub blend_modes: List<i32>,
 
-    pub alphas: *mut Real,
-    pub num_alphas: usize,
+    // C: `alphas`, `num_alphas`
+    pub alphas: List<Real>,
+}
+
+crate::native::zeroed::zeroable_struct! {
+    TextureExtra { blend_modes, alphas }
+}
+
+impl View<TextureExtra> {
+    #[inline(always)]
+    pub(crate) fn blend_modes_view(&self) -> &ListView<i32> {
+        view_project_mut!(self, blend_modes)
+    }
+    #[inline(always)]
+    pub(crate) fn alphas_view(&self) -> &ListView<Real> {
+        view_project_mut!(self, alphas)
+    }
+}
+
+impl ElementExtra for Texture {
+    type Extra = TextureExtra;
 }
 
 // ufbx.c:6347-6352 `ufbxi_obj_attrib`
@@ -1883,8 +1905,8 @@ pub(crate) struct InnerContext {
     pub has_next_child: bool,
 
     // Shared consecutive and all-zero index buffers
-    pub zero_indices: *mut u32,
-    pub consecutive_indices: *mut u32,
+    pub zero_indices: List<u32>,
+    pub consecutive_indices: List<u32>,
 
     // Call progress function periodically
     pub progress_timer: isize,
@@ -1922,7 +1944,7 @@ pub(crate) struct InnerContext {
     pub inflate_retain: *mut InflateRetain,
 
     // Per-mesh consecutive indices used by `ufbxi_flip_winding()`.
-    pub tmp_mesh_consecutive_indices: *mut u32,
+    pub tmp_mesh_consecutive_indices: List<u32>,
 
     pub root_id: u64,
     pub num_elements: u32,
@@ -2871,6 +2893,10 @@ impl SceneMetadataView {
         view_write!(self, max_face_triangles, max_face_triangles)
     }
     #[inline(always)]
+    pub(crate) fn ktime_second(&self) -> i64 {
+        view_read!(self, ktime_second)
+    }
+    #[inline(always)]
     pub(crate) fn set_ktime_second(&self, ktime_second: i64) {
         view_write!(self, ktime_second, ktime_second)
     }
@@ -2947,8 +2973,8 @@ impl SceneMetadataView {
 
     // --- scene_props (Props): addr-of only / thumbnail (Thumbnail): sub-view ---
     #[inline(always)]
-    pub(crate) fn scene_props_ptr(&self) -> *const crate::generated::Props {
-        view_raw_const!(self, scene_props)
+    pub(crate) fn scene_props_view(&self) -> &PropsView {
+        view_project!(self, scene_props)
     }
     #[inline(always)]
     pub(crate) fn thumbnail_view(&self) -> &crate::native::read::ThumbnailView {
@@ -3586,6 +3612,20 @@ impl Context {
         unsafe { Run::from_raw_parts(self.tmp_arr(), self.tmp_arr_size()) }
     }
 
+    /// The first `n` slots of the shared scratch array viewed as `T`: C's
+    /// `(T*)uc->tmp_arr` after the matching `ufbxi_grow_array()`.
+    #[inline(always)]
+    pub(crate) fn tmp_arr_run_of<T: crate::native::zeroed::Zeroable>(
+        &self,
+        n: usize,
+    ) -> Run<'_, T> {
+        ufbx_assert!(n.wrapping_mul(size_of::<T>()) <= self.tmp_arr_size());
+        const { assert!(align_of::<T>() <= 8) };
+        // SAFETY: the scratch holds `tmp_arr_size` writable bytes from an 8-aligned
+        // allocation, which covers `n` slots of `T` (checked above).
+        unsafe { Run::from_raw_parts(self.tmp_arr() as *mut T, n) }
+    }
+
     /// C: `ufbxi_grow_array(ator, &tmp_arr, &tmp_arr_size, n)` on this context's own slots.
     #[inline(always)]
     #[must_use]
@@ -3764,12 +3804,6 @@ impl Context {
         view_write!(self, num_file_content, num_file_content)
     }
 
-    // `file_content` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn file_content(&self) -> *mut FileContent {
-        view_read!(self, file_content)
-    }
-
     #[inline(always)]
     pub(crate) fn set_file_content(&self, file_content: *mut FileContent) {
         view_write!(self, file_content, file_content)
@@ -3812,19 +3846,10 @@ impl Context {
         view_write!(self, root_id, root_id)
     }
 
-    // `tmp_mesh_consecutive_indices` — scalar value accessor.
+    // `tmp_mesh_consecutive_indices` — the shared index run with the count it was pushed with.
     #[inline(always)]
-    pub(crate) fn tmp_mesh_consecutive_indices(&self) -> *mut u32 {
-        view_read!(self, tmp_mesh_consecutive_indices)
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_tmp_mesh_consecutive_indices(&self, tmp_mesh_consecutive_indices: *mut u32) {
-        view_write!(
-            self,
-            tmp_mesh_consecutive_indices,
-            tmp_mesh_consecutive_indices
-        )
+    pub(crate) fn tmp_mesh_consecutive_indices_view(&self) -> &crate::prelude::ListView<u32> {
+        view_project_mut!(self, tmp_mesh_consecutive_indices)
     }
 
     // `inflate_retain` — scalar value accessor.
@@ -3996,26 +4021,16 @@ impl Context {
         view_write!(self, progress_timer, progress_timer)
     }
 
-    // `consecutive_indices` — scalar value accessor.
+    // `consecutive_indices` — the shared index run with the count it was pushed with.
     #[inline(always)]
-    pub(crate) fn consecutive_indices(&self) -> *mut u32 {
-        view_read!(self, consecutive_indices)
+    pub(crate) fn consecutive_indices_view(&self) -> &crate::prelude::ListView<u32> {
+        view_project_mut!(self, consecutive_indices)
     }
 
+    // `zero_indices` — the shared index run with the count it was pushed with.
     #[inline(always)]
-    pub(crate) fn set_consecutive_indices(&self, consecutive_indices: *mut u32) {
-        view_write!(self, consecutive_indices, consecutive_indices)
-    }
-
-    // `zero_indices` — scalar value accessor.
-    #[inline(always)]
-    pub(crate) fn zero_indices(&self) -> *mut u32 {
-        view_read!(self, zero_indices)
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_zero_indices(&self, zero_indices: *mut u32) {
-        view_write!(self, zero_indices, zero_indices)
+    pub(crate) fn zero_indices_view(&self) -> &crate::prelude::ListView<u32> {
+        view_project_mut!(self, zero_indices)
     }
 
     // `has_next_child` — scalar value accessor.
@@ -5106,8 +5121,26 @@ pub(crate) fn get_element_extra(uc: &Context, id: u32) -> *mut c_void {
 // ufbx.c:7900 `#define ufbxi_push_element_extra(uc, id, type) (type*)ufbxi_push_element_extra_size((uc), (id), sizeof(type))`
 #[inline(always)]
 #[must_use]
-pub(crate) fn push_element_extra<T>(uc: &Context, id: u32) -> *mut T {
-    push_element_extra_size(uc, id, size_of::<T>()) as *mut T
+pub(crate) fn push_element_extra<'a, T: ElementExtra>(
+    uc: &'a Context,
+    elem: &View<T>,
+) -> Option<&'a View<T::Extra>> {
+    let id = elem.header().element_id();
+    let extra = push_element_extra_size(uc, id, size_of::<T::Extra>()) as *mut T::Extra;
+    // SAFETY: a non-null record is stable zeroed `uc->tmp` memory, and every
+    // record of a `T` element has the type `T::Extra`.
+    (!extra.is_null()).then(|| unsafe { View::<T::Extra>::from_ptr(extra) })
+}
+
+// C: `(type*)ufbxi_get_element_extra(uc, elem->element_id)`
+#[inline(always)]
+pub(crate) fn element_extra<'a, T: ElementExtra>(
+    uc: &'a Context,
+    elem: &View<T>,
+) -> Option<&'a View<T::Extra>> {
+    let extra = get_element_extra(uc, elem.header().element_id()) as *mut T::Extra;
+    // SAFETY: as for `push_element_extra`, which made every such record.
+    (!extra.is_null()).then(|| unsafe { View::<T::Extra>::from_ptr(extra) })
 }
 
 // -- Parsing state machine
@@ -8408,7 +8441,8 @@ mod tests {
             // Out-of-range ids read as NULL.
             assert!(get_element_extra(uc_ptr, u32::MAX).is_null());
 
-            let b: *mut TmpBonePose = push_element_extra(uc_ptr, 6);
+            let b =
+                push_element_extra_size(uc_ptr, 6, size_of::<TmpBonePose>()) as *mut TmpBonePose;
             assert!(!b.is_null());
             assert_eq!((*b).bone_fbx_id, 0);
             assert_eq!(get_element_extra(uc_ptr, 6), b as *mut c_void);

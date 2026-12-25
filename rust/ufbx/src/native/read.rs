@@ -87,6 +87,8 @@
 // A full `c-abi` + `dev` build requires every ported item to be reachable;
 // reduced feature sets legitimately leave gated helpers unused.
 #![cfg_attr(not(all(feature = "c-abi", feature = "dev")), allow(dead_code))]
+use crate::native::element::ElementExtra;
+use crate::native::view::view_fields;
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::mem::MaybeUninit;
@@ -1601,6 +1603,21 @@ pub(crate) struct NodeExtra {
     pub scale_helper_id: u32,
 }
 
+crate::native::zeroed::zeroable_struct! {
+    NodeExtra { geometry_helper_id, scale_helper_id }
+}
+
+view_fields! {
+    NodeExtra {
+        geometry_helper_id set_geometry_helper_id: u32,
+        scale_helper_id set_scale_helper_id: u32,
+    }
+}
+
+impl ElementExtra for UfbxNode {
+    type Extra = NodeExtra;
+}
+
 // ufbx.c:12516-12550 `ufbxi_setup_geometry_transform_helper`
 #[inline(never)]
 pub(crate) fn setup_geometry_transform_helper(
@@ -1688,10 +1705,11 @@ pub(crate) fn setup_geometry_transform_helper(
         connect_oo(uc, geo_fbx_id, node_fbx_id)?;
         uc.set_has_geometry_transform_nodes(true);
 
-        let extra: *mut NodeExtra = push_element_extra(uc, node.element().element_id());
-        ufbxi_check!(uc, !extra.is_null(), "extra");
-        // SAFETY: `extra` is the fresh non-null extra-data slot checked above.
-        unsafe { (*extra).geometry_helper_id = geo_node.element().element_id() };
+        let extra: Option<&View<NodeExtra>> = push_element_extra(uc, node);
+        ufbxi_check!(uc, extra.is_some(), "extra");
+        extra
+            .unwrap()
+            .set_geometry_helper_id(geo_node.element().element_id());
     }
 
     Ok(())
@@ -1787,10 +1805,11 @@ pub(crate) fn setup_scale_helper(
     connect_oo(uc, scale_fbx_id, node_fbx_id)?;
     uc.set_has_scale_helper_nodes(true);
 
-    let extra: *mut NodeExtra = push_element_extra(uc, node.element().element_id());
-    ufbxi_check!(uc, !extra.is_null(), "extra");
-    // SAFETY: `extra` is the fresh non-null extra-data slot checked above.
-    unsafe { (*extra).scale_helper_id = scale_node.element().element_id() };
+    let extra: Option<&View<NodeExtra>> = push_element_extra(uc, node);
+    ufbxi_check!(uc, extra.is_some(), "extra");
+    extra
+        .unwrap()
+        .set_scale_helper_id(scale_node.element().element_id());
 
     let max_props: usize = SCALE_HELPER_PROPS.len();
     let helper_props: *mut Prop = uc.result_view().push::<Prop>(max_props);
@@ -4534,9 +4553,10 @@ pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -
                     ufbxi_check!(uc, tex.is_some(), "tex");
                     let tex = tex.unwrap();
                     if let Some(arr) = arr {
-                        // The `'i'` payload is a run of `size` `u32`s.
-                        tex.set_face_texture(arr.data() as *mut u32);
-                        tex.set_num_faces(arr.size());
+                        tex.face_texture_view().set(
+                            // SAFETY: `TextureId` is a TMP_BUF array.
+                            unsafe { arr.result_list::<u32>() },
+                        );
                     }
                     tex.set_prop_name(prop_name);
                     tex.set_all_same(mapping == sp::AllSame.as_ptr());
@@ -4680,19 +4700,17 @@ pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -
     sort_color_sets(uc, Run::from_list(mesh.color_sets_view()))?;
 
     if num_textures > 0 {
-        // `element.element_id` is the mesh's own id — the element
-        // `push_element_extra` attaches to.
-        let extra: *mut MeshExtra = push_element_extra(uc, mesh.element().element_id());
-        ufbxi_check!(uc, !extra.is_null(), "extra");
-        // SAFETY: `extra` is the fresh non-null extra checked above — uc's own
-        // element-extra storage, reached through `*mut` (write-capable for `Mut`).
-        let extra: &View<MeshExtra> = unsafe { View::<MeshExtra>::from_ptr(extra) };
-        extra.set_texture_count(num_textures);
-        extra.set_texture_arr(
-            uc.tmp_view()
-                .push_pop::<TmpMeshTexture>(uc.tmp_mesh_textures_view(), num_textures),
+        let extra: Option<&View<MeshExtra>> = push_element_extra(uc, mesh);
+        ufbxi_check!(uc, extra.is_some(), "extra");
+        ufbxi_check!(
+            uc,
+            extra.unwrap().textures_view().push_pop(
+                uc.tmp_view(),
+                uc.tmp_mesh_textures_view(),
+                num_textures
+            ),
+            "extra->texture_arr"
         );
-        ufbxi_check!(uc, !extra.texture_arr().is_null(), "extra->texture_arr");
     }
 
     // Subdivision
@@ -6118,28 +6136,23 @@ pub(crate) fn read_layered_texture(
     texture.set_absolute_filename(EMPTY_STRING.0);
     texture.set_relative_filename(EMPTY_STRING.0);
 
-    let extra: *mut TextureExtra =
-        push_element_extra::<TextureExtra>(uc, texture.element().element_id());
-    ufbxi_check!(uc, !extra.is_null(), "extra");
+    let extra: Option<&View<TextureExtra>> = push_element_extra(uc, texture);
+    ufbxi_check!(uc, extra.is_some(), "extra");
 
     let alphas: Option<&View<ValueArray>> = find_array(node, sp::Alphas.as_ptr(), b'r');
     if let Some(alphas) = alphas {
-        // SAFETY: `extra` is the fresh non-null extra checked above; the
-        // `'r'` payload is a run of `size` reals.
-        unsafe {
-            (*extra).alphas = alphas.data() as *mut Real;
-            (*extra).num_alphas = alphas.size();
-        }
+        extra.unwrap().alphas_view().set(
+            // SAFETY: `Alphas` is a TMP_BUF array.
+            unsafe { alphas.result_list::<Real>() },
+        );
     }
 
     let blend_modes: Option<&View<ValueArray>> = find_array(node, sp::BlendModes.as_ptr(), b'i');
     if let Some(blend_modes) = blend_modes {
-        // SAFETY: `extra` is the fresh non-null extra; the `'i'` payload is a
-        // run of `size` `i32`s.
-        unsafe {
-            (*extra).blend_modes = blend_modes.data() as *mut i32;
-            (*extra).num_blend_modes = blend_modes.size();
-        }
+        extra.unwrap().blend_modes_view().set(
+            // SAFETY: `BlendModes` is a TMP_BUF array.
+            unsafe { blend_modes.result_list::<i32>() },
+        );
     }
 
     Ok(())

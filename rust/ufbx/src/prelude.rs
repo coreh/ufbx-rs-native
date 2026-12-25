@@ -612,6 +612,39 @@ impl<T> ListView<T> {
         self.set(unsafe { List::from_raw_parts(data, if data.is_null() { 0 } else { n }) });
         !data.is_null()
     }
+    /// C: `list.data = ufbxi_push_pop(buf, src, T, n); list.count = n;`
+    /// Returns C's following `list.data != NULL`; on failure the list is empty.
+    /// The popped items are trusted to be written, like the slots of a [`Run`].
+    ///
+    /// [`Run`]: crate::native::view::Run
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_pop(
+        &self,
+        buf: &crate::native::buf::BufView,
+        src: &crate::native::buf::BufView,
+        n: usize,
+    ) -> bool {
+        let data: *mut T = buf.push_pop(src, n);
+        // SAFETY: a non-null `data` is the `n`-long run just moved over.
+        self.set(unsafe { List::from_raw_parts(data, if data.is_null() { 0 } else { n }) });
+        !data.is_null()
+    }
+    /// C: `list.data = data; list.count = n;` for a run of already written slots.
+    /// Publishes them under the same trust as reading the run.
+    #[inline(always)]
+    pub(crate) fn set_run(&self, run: crate::native::view::Run<'_, T>) {
+        // SAFETY: the run is `len` stable slots, written per its own discipline.
+        self.set(unsafe { List::from_raw_parts(run.as_mut_ptr(), run.len()) });
+    }
+    /// C: `list.data = src.data + begin; list.count = count;`
+    #[inline(always)]
+    pub(crate) fn set_sub_list(&self, src: &ListView<T>, begin: usize, count: usize) {
+        assert!(begin <= src.count() && count <= src.count() - begin);
+        // SAFETY: a part of a valid run is a valid run; `wrapping_add` stays in
+        // bounds by the assertion and keeps a null empty list null.
+        self.set(unsafe { List::from_raw_parts(src.data().wrapping_add(begin) as *mut T, count) });
+    }
     /// C: `list.count = n;` where `n` does not grow the list.
     #[inline(always)]
     pub(crate) fn truncate(&self, n: usize) {
@@ -691,6 +724,70 @@ impl<T, M: crate::native::view::Mode> crate::native::view::View<RefList<T>, M> {
 }
 
 impl<T> RefListView<T> {
+    /// `list.data = src.data + begin; list.count = count` — a window of another list.
+    #[inline(always)]
+    pub(crate) fn set_sub_list(&self, src: &RefListView<T>, begin: usize, count: usize) {
+        assert!(begin <= src.count() && count <= src.count() - begin);
+        // SAFETY: the window was just checked to lie inside `src`, whose pointees
+        // this list may share under the same arena lifetime.
+        unsafe {
+            self.set_data(src.data().wrapping_add(begin));
+            self.set_count(count);
+        }
+    }
+
+    /// The list as a run of its pointer slots: C's `ufbxi_for_ptr_list` base.
+    #[inline(always)]
+    pub(crate) fn as_run(&self) -> crate::native::view::Run<'_, Ref<T>> {
+        // SAFETY: the list's own `data`/`count` pair, bounded and live by the view's
+        // contract; a null `data` only occurs with a zero count.
+        unsafe {
+            crate::native::view::Run::from_raw_parts(self.data() as *mut Ref<T>, self.count())
+        }
+    }
+
+    /// C: `list.data = ufbxi_push_pop(buf, src, T*, n); list.count = n;`
+    /// Returns C's following `list.data != NULL`; on failure the list is empty.
+    /// The popped items must have been pushed as [`Ref`]s and are trusted to be
+    /// written, like the slots of a [`Run`](crate::native::view::Run).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_pop(
+        &self,
+        buf: &crate::native::buf::BufView,
+        src: &crate::native::buf::BufView,
+        n: usize,
+    ) -> bool {
+        let data: *mut Ref<T> = buf.push_pop(src, n);
+        // SAFETY: a non-null `data` is the `n`-long run just moved over.
+        unsafe {
+            self.set_data(data);
+            self.set_count(if data.is_null() { 0 } else { n });
+        }
+        !data.is_null()
+    }
+    /// C: `list.data = ufbxi_push_copy(buf, T*, n, src); list.count = n;`
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_copy(&self, buf: &crate::native::buf::BufView, src: &[Ref<T>]) -> bool {
+        let data: *mut Ref<T> = buf.push_copy_slice(src);
+        // SAFETY: a non-null `data` is the `src.len()`-long copy just pushed.
+        unsafe {
+            self.set_data(data);
+            self.set_count(if data.is_null() { 0 } else { src.len() });
+        }
+        !data.is_null()
+    }
+    /// C: `list.data = data; list.count = n;` for a run of already written slots.
+    /// Publishes them under the same trust as reading the run.
+    #[inline(always)]
+    pub(crate) fn set_run(&self, run: crate::native::view::Run<'_, Ref<T>>) {
+        // SAFETY: the run is `len` stable slots, written per its own discipline.
+        unsafe {
+            self.set_data(run.as_ptr());
+            self.set_count(run.len());
+        }
+    }
     /// Bounds-checked write of the stored reference (C: `list.data[index] = p;`).
     #[inline(always)]
     pub(crate) fn set_ref_at(&self, index: usize, value: Ref<T>) {
@@ -820,6 +917,13 @@ impl<M: crate::native::view::Mode> crate::native::view::View<String, M> {
         // bytes that stay live and unwritten while this view borrow lasts
         // (interned pool strings are never moved or rewritten; ufbx.c:4905).
         unsafe { slice_from_ptr(self.data(), self.length()) }
+    }
+    /// C: `{ str.data + begin, length }` — a window that shares the string's storage.
+    #[inline(always)]
+    pub(crate) fn substr(&self, begin: usize, length: usize) -> String {
+        assert!(begin <= self.length() && length <= self.length() - begin);
+        // SAFETY: the window was just checked to lie inside this string.
+        unsafe { String::new_c(self.data().wrapping_add(begin), length) }
     }
 }
 
