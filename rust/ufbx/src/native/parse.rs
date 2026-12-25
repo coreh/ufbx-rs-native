@@ -3351,6 +3351,15 @@ impl Context {
         view_raw_mut!(self, tmp_arr)
     }
 
+    /// `tmp_arr` with its capacity, as scratch for the sorts.
+    #[inline(always)]
+    pub(crate) fn tmp_arr_run(&self) -> Run<'_, u8> {
+        // SAFETY: `grow_tmp_arr` keeps `tmp_arr` pointing at `tmp_arr_size`
+        // writable bytes, starting from `(null, 0)`. It is only regrown between
+        // uses of the scratch.
+        unsafe { Run::from_raw_parts(self.tmp_arr(), self.tmp_arr_size()) }
+    }
+
     /// C: `ufbxi_grow_array(ator, &tmp_arr, &tmp_arr_size, n)` on this context's own slots.
     #[inline(always)]
     #[must_use]
@@ -6220,12 +6229,9 @@ fn retain_dom_node_rec(
         // NodeView mint invariant); it is reached through `*mut`, so its
         // provenance is write-capable as `Mut` requires.
         let arr: &View<ValueArray> = unsafe { View::<ValueArray>::from_ptr(node_view.array()) };
-        let val: *mut DomValue = uc.result_view().push_zero(1);
-        ufbxi_check!(uc, !val.is_null(), "val");
-        // SAFETY: `val` is the freshly pushed, non-null `DomValue` in `uc`'s
-        // result buffer — arena-stable, write-capable memory that outlives this
-        // call.
-        let val: &View<DomValue> = unsafe { View::<DomValue>::from_ptr(val) };
+        let val = uc.result_view().push_zero_one::<DomValue>();
+        ufbxi_check!(uc, val.is_some(), "val");
+        let val = val.unwrap();
 
         // C: `dst->values.data = val; dst->values.count = 1;`
         // SAFETY: `val` is the single non-null `DomValue` just pushed (zeroed)
@@ -6277,13 +6283,9 @@ fn retain_dom_node_rec(
             if mask == 0 {
                 break;
             }
-            let val: *mut DomValue = uc.tmp_stack_view().push_zero(1);
-            ufbxi_check!(uc, !val.is_null(), "val");
-            // SAFETY: `val` is the freshly pushed, non-null `DomValue` slot on
-            // `uc`'s temp stack, which only appends, so it stays alive, unmoved
-            // and write-capable for the rest of this iteration; the next
-            // iteration pushes and mints its own.
-            let val: &View<DomValue> = unsafe { View::<DomValue>::from_ptr(val) };
+            let val = uc.tmp_stack_view().push_zero_one::<DomValue>();
+            ufbxi_check!(uc, val.is_some(), "val");
+            let val = val.unwrap();
             // C writes only `val->value_str.data`; the slot is zero-initialized,
             // so publishing the whole descriptor with the zero length it already
             // has stores the same bytes.

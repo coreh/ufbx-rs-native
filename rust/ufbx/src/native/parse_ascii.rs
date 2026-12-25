@@ -50,8 +50,8 @@ use crate::native::float_parse::{
 use crate::native::hash::hash_string_check_ascii;
 use crate::native::parse::{
     array_type_size, is_array_node, is_raw_string, normalize_array_type, report_progress,
-    update_parse_state, ArrayInfo, AsciiTokenView, AsciiView, Context, Node, NodeView, ParseState,
-    Value, ValueArray, ValueType, ARRAY_FLAG_ACCURATE_F32, ARRAY_FLAG_PAD_BEGIN, ARRAY_FLAG_RESULT,
+    update_parse_state, ArrayInfo, AsciiTokenView, AsciiView, Context, Node, ParseState, Value,
+    ValueArray, ValueType, ARRAY_FLAG_ACCURATE_F32, ARRAY_FLAG_PAD_BEGIN, ARRAY_FLAG_RESULT,
     ARRAY_FLAG_TMP_BUF, MAX_NODE_DEPTH, MAX_NON_ARRAY_VALUES,
 };
 use crate::native::platform::{
@@ -64,7 +64,7 @@ use crate::native::string_pool::{
 use crate::native::thread::{thread_pool_create_task, thread_pool_run_task, Task};
 use crate::native::view::{view_read, view_write, Const, Mut, Run, View};
 use crate::native::warnings::ufbxi_warnf;
-use crate::prelude::{slice_from_ptr, Real, String, StringView};
+use crate::prelude::{slice_from_ptr, Real, String};
 
 // ufbx.c:9403 `#define UFBXI_ASCII_END '\0'`
 pub(crate) const ASCII_END: u8 = b'\0';
@@ -1738,12 +1738,9 @@ fn ascii_parse_node_rec(
 
     // Push the parsed node into the `tmp_stack` buffer, the nodes will be popped by
     // calling code after its done parsing all of it's children.
-    let node: *mut Node = uc.tmp_stack_view().push_zero::<Node>(1);
-    ufbxi_check!(uc, !node.is_null(), "node");
-    // SAFETY: `node` is the freshly pushed, non-null `Node` slot in `uc`'s own
-    // temp stack, which only appends, so the slot stays alive, unmoved and
-    // write-capable for the rest of this call.
-    let node: &NodeView = unsafe { NodeView::from_ptr(node) };
+    let node = uc.tmp_stack_view().push_zero_one::<Node>();
+    ufbxi_check!(uc, node.is_some(), "node");
+    let node = node.unwrap();
     // `name`/`name_len` are a run/length pair `name_bytes()` reads together, so
     // they are published as one raw write rather than through split setters.
     // SAFETY: `node.get()` is that live slot; writes exactly its two name fields.
@@ -1877,12 +1874,9 @@ fn ascii_parse_node_rec(
             if arr_type != 0 {
                 if arr_type == b's' || arr_type == b'S' || arr_type == b'C' {
                     let raw: bool = arr_type == b's';
-                    let v: *mut String = uc.tmp_stack_view().push::<String>(1);
-                    ufbxi_check!(uc, !v.is_null(), "v");
-                    // SAFETY: `v` is the freshly pushed, non-null `String` slot in
-                    // `uc`'s temp stack, alive, unmoved and write-capable for the
-                    // rest of this branch.
-                    let v: &StringView = unsafe { StringView::from_ptr(v) };
+                    let v = uc.tmp_stack_view().push_one::<String>();
+                    ufbxi_check!(uc, v.is_some(), "v");
+                    let v = v.unwrap();
                     if arr_type == b'C' {
                         let buf: &BufView = if uc.opts_view().retain_dom() {
                             uc.result_view()

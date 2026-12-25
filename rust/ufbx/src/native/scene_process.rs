@@ -239,9 +239,9 @@ use crate::native::parse::{
 use crate::native::parse::{is_quat_equal, is_vec3_equal};
 use crate::native::platform::{
     add_ptr, f64_to_i64, macro_lower_bound_eq, macro_stable_sort, macro_stable_sort_ptr_views,
-    macro_stable_sort_views, math, max32, max_sz, min32, min_sz, pack_version, stable_sort,
+    macro_stable_sort_views, math, max32, max_sz, min32, min_sz, pack_version, stable_sort_run,
     to_size, ufbx_assert, ufbxi_dev_assert, ufbxi_ignore, ufbxi_regression_assert,
-    ufbxi_string_literal, ufbxi_unreachable, unstable_sort, NO_INDEX,
+    ufbxi_string_literal, ufbxi_unreachable, unstable_sort_run, NO_INDEX,
 };
 use crate::native::read::{
     deduplicate_properties, find_fbx_id, fix_index, init_synthetic_vec3_prop, mesh_part_add_face,
@@ -2887,12 +2887,9 @@ pub(crate) fn fetch_textures<M: Mode>(
             continue;
         }
         if conn.src_view().type_() == ElementType::Texture {
-            let tex: *mut MaterialTexture = uc.tmp_stack_view().push(1);
-            ufbxi_check!(uc, !tex.is_null(), "tex");
-            // SAFETY: `tex` is non-null (checked), points at the freshly pushed
-            // `MaterialTexture` slot, and carries the tmp stack's write-capable
-            // provenance. A `Mut` view permits progressive field initialization.
-            let tex: &View<MaterialTexture> = unsafe { View::<MaterialTexture>::from_ptr(tex) };
+            let tex = uc.tmp_stack_view().push_one::<MaterialTexture>();
+            ufbxi_check!(uc, tex.is_some(), "tex");
+            let tex = tex.unwrap();
             // C: `tex->shader_prop = tex->material_prop = conn->dst_prop;`
             tex.set_material_prop(conn.dst_prop());
             tex.set_shader_prop(tex.material_prop());
@@ -3248,18 +3245,14 @@ pub(crate) fn sort_anim_props(uc: &Context, aprops: Run<'_, AnimProp>) -> Result
 
 // ufbx.c:19387-19392 `ufbxi_material_texture_less`
 #[inline(never)]
-pub(crate) unsafe extern "C" fn material_texture_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn material_texture_less(
+    a: &View<MaterialTexture, Const>,
+    b: &View<MaterialTexture, Const>,
 ) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const MaterialTexture = va as *const MaterialTexture;
-    let b: *const MaterialTexture = vb as *const MaterialTexture;
-    // SAFETY: `va`/`vb` are the two `ufbx_material_texture` elements the sort
-    // hands this C-callback comparator (the sort is instantiated over that type),
-    // and both `material_prop`s are interned string-pool spans.
-    unsafe { str_less((*a).material_prop.as_bytes(), (*b).material_prop.as_bytes()) }
+    str_less(
+        a.material_prop_view().bytes(),
+        b.material_prop_view().bytes(),
+    )
 }
 
 // ufbx.c:19394-19399 `ufbxi_sort_material_textures`
@@ -3275,47 +3268,15 @@ pub(crate) fn sort_material_textures(
                     .wrapping_mul(size_of::<MaterialTexture>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_material_texture)))"
     );
-    // SAFETY: `textures` carries an initialized `MaterialTexture` run and
-    // `tmp_arr` was just grown to its byte size, so both runs hold the element
-    // count passed here; `material_texture_less` is the matching comparator
-    // and ignores its `user` argument.
-    unsafe {
-        stable_sort(
-            size_of::<MaterialTexture>(),
-            32,
-            textures.as_mut_ptr() as *mut c_void,
-            uc.tmp_arr() as *mut c_void,
-            textures.len(),
-            material_texture_less,
-            ptr::null_mut(),
-        )
-    };
+    stable_sort_run(32, textures, uc.tmp_arr_run(), material_texture_less);
     Ok(())
 }
 
 // ufbx.c:19401-19406 `ufbxi_bone_pose_less`
 #[inline(never)]
-pub(crate) unsafe extern "C" fn bone_pose_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const BonePose = va as *const BonePose;
-    let b: *const BonePose = vb as *const BonePose;
-    // SAFETY: `va`/`vb` are the two `ufbx_bone_pose` elements the sort hands this
-    // C-callback comparator (the sort is instantiated over that type), and each
-    // `bone_node` ref names a live scene node.
-    unsafe {
-        ptr::read(&raw const (*a).bone_node)
-            .view::<Mut>()
-            .element()
-            .typed_id()
-            < ptr::read(&raw const (*b).bone_node)
-                .view::<Mut>()
-                .element()
-                .typed_id()
-    }
+pub(crate) fn bone_pose_less(a: &View<BonePose, Const>, b: &View<BonePose, Const>) -> bool {
+    a.bone_node().view::<Mut>().element().typed_id()
+        < b.bone_node().view::<Mut>().element().typed_id()
 }
 
 // ufbx.c:19408-19414 `ufbxi_find_anim_prop_start`
@@ -3346,7 +3307,6 @@ pub(crate) fn find_anim_prop_start<M: Mode>(
 // ufbx.c:19416-19422 `ufbxi_sort_bone_poses`
 #[inline(never)]
 pub(crate) fn sort_bone_poses(uc: &Context, pose: &View<Pose>) -> Result<(), Fail> {
-    let count: usize = pose.bone_poses_view().count();
     ufbxi_check!(
         uc,
         uc.grow_tmp_arr(pose.bone_poses_view()
@@ -3354,21 +3314,12 @@ pub(crate) fn sort_bone_poses(uc: &Context, pose: &View<Pose>) -> Result<(), Fai
                     .wrapping_mul(size_of::<BonePose>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (pose->bone_poses.count * sizeof(ufbx_bone_pose)))"
     );
-    // SAFETY: `bone_poses` is the pose's own `count`-element array and `tmp_arr`
-    // was just grown to `count * size_of::<BonePose>()` bytes, so both runs hold
-    // `count` items of the element size passed here; `bone_pose_less` is the
-    // matching comparator and ignores its `user` argument.
-    unsafe {
-        stable_sort(
-            size_of::<BonePose>(),
-            16,
-            pose.bone_poses_view().data() as *mut c_void,
-            uc.tmp_arr() as *mut c_void,
-            count,
-            bone_pose_less,
-            ptr::null_mut(),
-        )
-    };
+    stable_sort_run(
+        16,
+        Run::from_list(pose.bone_poses_view()),
+        uc.tmp_arr_run(),
+        bone_pose_less,
+    );
     Ok(())
 }
 
@@ -3417,17 +3368,11 @@ pub(crate) unsafe fn sort_skin_weights(
 
 // ufbx.c:19437-19442 `ufbxi_blend_keyframe_less`
 #[inline(never)]
-pub(crate) unsafe extern "C" fn blend_keyframe_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn blend_keyframe_less(
+    a: &View<BlendKeyframe, Const>,
+    b: &View<BlendKeyframe, Const>,
 ) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const BlendKeyframe = va as *const BlendKeyframe;
-    let b: *const BlendKeyframe = vb as *const BlendKeyframe;
-    // SAFETY: `va`/`vb` are the two `ufbx_blend_keyframe` elements the sort hands
-    // this C-callback comparator (the sort is instantiated over that type).
-    unsafe { (*a).target_weight < (*b).target_weight }
+    a.target_weight() < b.target_weight()
 }
 
 // ufbx.c:19444-19449 `ufbxi_sort_blend_keyframes`
@@ -3443,21 +3388,7 @@ pub(crate) fn sort_blend_keyframes(
                     .wrapping_mul(size_of::<BlendKeyframe>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_blend_keyframe)))"
     );
-    // SAFETY: `keyframes` carries an initialized `BlendKeyframe` run and
-    // `tmp_arr` was just grown to its byte size, so both runs hold the element
-    // count passed here; `blend_keyframe_less` is the matching comparator and
-    // ignores its `user` argument.
-    unsafe {
-        stable_sort(
-            size_of::<BlendKeyframe>(),
-            32,
-            keyframes.as_mut_ptr() as *mut c_void,
-            uc.tmp_arr() as *mut c_void,
-            keyframes.len(),
-            blend_keyframe_less,
-            ptr::null_mut(),
-        )
-    };
+    stable_sort_run(32, keyframes, uc.tmp_arr_run(), blend_keyframe_less);
     Ok(())
 }
 
@@ -5680,12 +5611,9 @@ pub(crate) fn finalize_shader_texture<'a>(
         return Ok(());
     }
 
-    let shader: *mut ShaderTexture = uc.result_view().push_zero(1);
-    ufbxi_check!(uc, !shader.is_null(), "shader");
-    // SAFETY: `shader` is the fresh non-null push above — a live, arena-owned
-    // `ufbx_shader_texture` in uc's result buffer, which only appends, so the
-    // slot stays alive, unmoved and write-capable for the rest of this call.
-    let shader: &ShaderTextureView = unsafe { ShaderTextureView::from_ptr(shader) };
+    let shader = uc.result_view().push_zero_one::<ShaderTexture>();
+    ufbxi_check!(uc, shader.is_some(), "shader");
+    let shader = shader.unwrap();
 
     // SAFETY: `type_` passed the range check above, so the transmute is of a
     // valid `ufbx_shader_texture_type` discriminant.
@@ -6059,13 +5987,10 @@ pub(crate) fn insert_texture_file(uc: &Context, texture: &TextureView) -> Result
         entry = unsafe { uc.texture_file_map_view().insert(hash, &key) };
         ufbxi_check!(uc, !entry.is_null(), "entry");
 
-        let file: *mut TextureFile = uc.tmp_view().push_zero(1);
-        ufbxi_check!(uc, !file.is_null(), "file");
-
-        // SAFETY: `file` is the fresh non-null one-element push above — a live,
-        // arena-owned `ufbx_texture_file` in uc's `tmp` buffer, which only
-        // appends, so the slot stays alive, unmoved and write-capable.
-        let file_view: &TextureFileView = unsafe { TextureFileView::from_ptr(file) };
+        let file_view = uc.tmp_view().push_zero_one::<TextureFile>();
+        ufbxi_check!(uc, file_view.is_some(), "file");
+        let file_view = file_view.unwrap();
+        let file = file_view.get();
         // The insert grew the map, so its size is at least one.
         file_view.set_index(uc.texture_file_map_view().size() - 1);
 
@@ -6160,53 +6085,35 @@ pub(crate) struct OrderedTexture {
 
 // ufbx.c:20906-20911 `ufbxi_ordered_texture_less_texture`
 #[inline(never)]
-pub(crate) unsafe extern "C" fn ordered_texture_less_texture(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn ordered_texture_less_texture(
+    a: &View<OrderedTexture, Const>,
+    b: &View<OrderedTexture, Const>,
 ) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const OrderedTexture = va as *const OrderedTexture;
-    let b: *const OrderedTexture = vb as *const OrderedTexture;
-    // SAFETY: the sort hands its comparator two pointers to live, initialized
-    // elements of the `OrderedTexture` run it was given (C-callback contract),
-    // which is what `va`/`vb` are cast back to.
-    unsafe { (*a).texture < (*b).texture }
+    a.copied().texture < b.copied().texture
 }
 
 // ufbx.c:20913-20918 `ufbxi_ordered_texture_less_order`
 #[inline(never)]
-pub(crate) unsafe extern "C" fn ordered_texture_less_order(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn ordered_texture_less_order(
+    a: &View<OrderedTexture, Const>,
+    b: &View<OrderedTexture, Const>,
 ) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const OrderedTexture = va as *const OrderedTexture;
-    let b: *const OrderedTexture = vb as *const OrderedTexture;
-    // SAFETY: the sort hands its comparator two pointers to live, initialized
-    // elements of the `OrderedTexture` run it was given (C-callback contract),
-    // which is what `va`/`vb` are cast back to.
-    unsafe { (*a).order < (*b).order }
+    a.copied().order < b.copied().order
 }
 
 // ufbx.c:20920-20949 `ufbxi_deduplicate_textures`
 //
-// # Safety
-//
-// `uc.tmp_stack_view()` must be ordered and hold at least `count` initialized
-// `OrderedTexture` items at its top. `dst_buf` must be distinct from that
-// source buffer so the transfer cannot interleave their header updates.
+// C returns the array and its length through `p_dst`/`p_dst_count`; here they
+// are one run.
 #[inline(never)]
-unsafe fn deduplicate_textures(
+fn deduplicate_textures<'a>(
     uc: &Context,
-    dst_buf: &BufView,
-    p_dst: &mut MaybeUninit<*mut OrderedTexture>,
-    p_dst_count: &mut usize,
+    dst_buf: &'a BufView,
     count: usize,
-) -> Result<(), Fail> {
-    let textures: *mut OrderedTexture = dst_buf.push_pop(uc.tmp_stack_view(), count);
-    ufbxi_check!(uc, !textures.is_null(), "textures");
+) -> Result<Run<'a, OrderedTexture>, Fail> {
+    let textures = dst_buf.push_pop_run::<OrderedTexture>(uc.tmp_stack_view(), count);
+    ufbxi_check!(uc, textures.is_some(), "textures");
+    let textures = textures.unwrap();
 
     ufbxi_check!(
         uc,
@@ -6214,61 +6121,27 @@ unsafe fn deduplicate_textures(
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_ordered_texture)))"
     );
 
-    // SAFETY: `textures` is the fresh non-null `count`-element run popped above
-    // and `tmp_arr` was just grown to `count * size_of::<OrderedTexture>()`
-    // bytes, so the two disjoint runs the sort needs are in place; the comparator
-    // matches the element size passed alongside.
-    unsafe {
-        stable_sort(
-            size_of::<OrderedTexture>(),
-            16,
-            textures as *mut c_void,
-            uc.tmp_arr() as *mut c_void,
-            count,
-            ordered_texture_less_texture,
-            ptr::null_mut(),
-        )
-    };
+    stable_sort_run(16, textures, uc.tmp_arr_run(), ordered_texture_less_texture);
 
     // Remove adjacent duplicates
     let mut dst_ix: usize = 0;
     for src_ix in 0..count {
-        // SAFETY: `src_ix < count` and the `src_ix > 0` guard short-circuits ahead
-        // of the reads, so both indices are in bounds of the `count`-element
-        // `textures` run.
         if src_ix > 0
-            && unsafe { (*textures.add(src_ix - 1)).texture == (*textures.add(src_ix)).texture }
+            && textures.at(src_ix - 1).copied().texture == textures.at(src_ix).copied().texture
         {
             continue;
         } else {
             if src_ix != dst_ix {
-                // SAFETY: `dst_ix <= src_ix < count`, so both indices are in
-                // bounds of the `textures` run.
-                unsafe { *textures.add(dst_ix) = *textures.add(src_ix) };
+                textures.write_at(dst_ix, textures.at(src_ix).copied());
             }
             dst_ix += 1;
         }
     }
 
-    let new_count: usize = dst_ix;
-    // SAFETY: `new_count <= count`, so the run and the `tmp_arr` scratch grown
-    // above both cover the sort; the comparator matches the element size.
-    unsafe {
-        stable_sort(
-            size_of::<OrderedTexture>(),
-            16,
-            textures as *mut c_void,
-            uc.tmp_arr() as *mut c_void,
-            new_count,
-            ordered_texture_less_order,
-            ptr::null_mut(),
-        )
-    };
+    let textures = textures.subrun(0, dst_ix);
+    stable_sort_run(16, textures, uc.tmp_arr_run(), ordered_texture_less_order);
 
-    *p_dst_count = new_count;
-    p_dst.write(textures);
-
-    Ok(())
+    Ok(textures)
 }
 
 // ufbx.c:20951-20955 `ufbxi_file_texture_fetch_state`
@@ -6404,19 +6277,9 @@ pub(crate) fn fetch_file_textures(uc: &Context) -> Result<(), Fail> {
                 }
 
                 // Deduplicate the direct dependencies first
-                // C: `ufbxi_ordered_texture *deps;` — `ufbxi_deduplicate_textures`
-                // writes it before the first read (no `// ufbxi_uninit` marker
-                // upstream), so the port keeps it genuinely uninitialized.
-                let mut deps: MaybeUninit<*mut OrderedTexture> = MaybeUninit::uninit();
-                let input_count: usize = num_deps;
-                deduplicate_textures(
-                    uc,
-                    uc.tmp_parse_view(),
-                    &mut deps,
-                    &mut num_deps,
-                    input_count,
-                )?;
-                let deps: *mut OrderedTexture = deps.assume_init();
+                let deps = deduplicate_textures(uc, uc.tmp_parse_view(), num_deps)?;
+                let num_deps = deps.len();
+                let deps: *mut OrderedTexture = deps.as_mut_ptr();
 
                 if num_deps == 1 {
                     // If we have only a single dependency (that is not the same one) we can just copy the pointer
@@ -6452,16 +6315,9 @@ pub(crate) fn fetch_file_textures(uc: &Context) -> Result<(), Fail> {
                     }
 
                     // Deduplicate the file textures
-                    let mut files: MaybeUninit<*mut OrderedTexture> = MaybeUninit::uninit();
-                    let input_count: usize = num_files;
-                    deduplicate_textures(
-                        uc,
-                        uc.tmp_parse_view(),
-                        &mut files,
-                        &mut num_files,
-                        input_count,
-                    )?;
-                    let files: *mut OrderedTexture = files.assume_init();
+                    let files = deduplicate_textures(uc, uc.tmp_parse_view(), num_files)?;
+                    let num_files = files.len();
+                    let files: *mut OrderedTexture = files.as_mut_ptr();
 
                     (*texture).file_textures.count = num_files;
                     (*texture).file_textures.data =
@@ -7520,23 +7376,14 @@ pub(crate) fn resolve_filenames(
 
 // ufbx.c:21535-21540 `ufbxi_file_content_less`
 #[inline(never)]
-pub(crate) unsafe extern "C" fn file_content_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn file_content_less(
+    a: &View<FileContent, Const>,
+    b: &View<FileContent, Const>,
 ) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const FileContent = va as *const FileContent;
-    let b: *const FileContent = vb as *const FileContent;
-    // SAFETY: as the sort comparator for a `ufbxi_file_content` array, `va`/`vb`
-    // address live, initialized elements of it (`stable_sort` contract), and both
-    // `absolute_filename`s are interned pool strings.
-    unsafe {
-        str_less(
-            (*a).absolute_filename.as_bytes(),
-            (*b).absolute_filename.as_bytes(),
-        )
-    }
+    str_less(
+        a.absolute_filename_view().bytes(),
+        b.absolute_filename_view().bytes(),
+    )
 }
 
 // ufbx.c:21542-21547 `ufbxi_sort_file_contents`
@@ -7547,20 +7394,7 @@ pub(crate) fn sort_file_contents(uc: &Context, content: Run<'_, FileContent>) ->
         uc.grow_tmp_arr(content.len().wrapping_mul(size_of::<FileContent>())),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_file_content)))"
     );
-    // SAFETY: `content` carries a live, initialized `FileContent` run and the
-    // grow sized `uc`'s tmp array to the run's byte size; `file_content_less`
-    // is the matching comparator and takes no user data.
-    unsafe {
-        stable_sort(
-            size_of::<FileContent>(),
-            32,
-            content.as_mut_ptr() as *mut c_void,
-            uc.tmp_arr() as *mut c_void,
-            content.len(),
-            file_content_less,
-            ptr::null_mut(),
-        )
-    };
+    stable_sort_run(32, content, uc.tmp_arr_run(), file_content_less);
     Ok(())
 }
 
@@ -7765,32 +7599,20 @@ pub(crate) fn validate_indices(
 }
 
 // ufbx.c:21631-21642 `ufbxi_material_part_usage_less`
-pub(crate) unsafe extern "C" fn material_part_usage_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn material_part_usage_less(
+    parts: Run<'_, MeshPart>,
+    a: &View<u32, Const>,
+    b: &View<u32, Const>,
 ) -> bool {
-    let parts: *mut MeshPart = user as *mut MeshPart;
-    // SAFETY: as the comparator for the mesh's material-part usage order, `va`/`vb`
-    // address live, initialized `u32` elements of that order array
-    // (`unstable_sort` contract).
-    let (a, b) = unsafe { (*(va as *const u32), *(vb as *const u32)) };
-    // SAFETY: `user` is the mesh's own `material_parts` run, passed as the sort's
-    // user data, and the order array holds exactly the indices `0..num_parts` of
-    // that run.
-    let (pa, pb) = unsafe { (parts.add(a as usize), parts.add(b as usize)) };
-    // SAFETY: `pa`/`pb` address live, initialized parts of the run (see above).
-    unsafe {
-        if (*pa).face_indices.count == 0 || (*pb).face_indices.count == 0 {
-            if (*pa).face_indices.count == (*pb).face_indices.count {
-                return a < b;
-            }
-            return (*pa).face_indices.count > (*pb).face_indices.count;
+    let (a, b) = (a.copied(), b.copied());
+    let (pa, pb) = (parts.at(a as usize), parts.at(b as usize));
+    if pa.face_indices_view().count() == 0 || pb.face_indices_view().count() == 0 {
+        if pa.face_indices_view().count() == pb.face_indices_view().count() {
+            return a < b;
         }
+        return pa.face_indices_view().count() > pb.face_indices_view().count();
     }
-    // SAFETY: `pa`/`pb` are live parts and neither `face_indices` run is empty
-    // (checked above), so element `0` of each is live and initialized.
-    unsafe { *(*pa).face_indices.data.add(0) < *(*pb).face_indices.data.add(0) }
+    pa.face_indices_view().copy_at(0) < pb.face_indices_view().copy_at(0)
 }
 
 // ufbx.c:21644-21704 `ufbxi_finalize_mesh_material`
@@ -7910,18 +7732,9 @@ pub(crate) fn finalize_mesh_material(
             // `u32`s, so `i < num_parts` stays inside it.
             unsafe { *(usage_order.data() as *mut u32).add(i) = i as u32 };
         }
-        // SAFETY: the usage-order run holds `num_parts` `u32`s (see above),
-        // `material_part_usage_less` is the matching comparator, and it reads its
-        // user data as the `num_parts`-long `parts` run passed here.
-        unsafe {
-            unstable_sort(
-                usage_order.data() as *mut c_void,
-                num_parts,
-                size_of::<u32>(),
-                material_part_usage_less,
-                parts as *mut c_void,
-            )
-        };
+        unstable_sort_run(Run::from_list(usage_order), |a, b| {
+            material_part_usage_less(Run::from_list(mesh.material_parts_view()), a, b)
+        });
     }
 
     Ok(())
@@ -9649,15 +9462,9 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
                         prev_material = material_id;
                         prev_texture = texture_id;
 
-                        let mat_tex: *mut TmpMaterialTexture =
-                            uc.tmp_stack_view().push::<TmpMaterialTexture>(1);
-                        ufbxi_check!(uc, !mat_tex.is_null(), "mat_tex");
-                        // SAFETY: `mat_tex` is the non-null one-element push just
-                        // made into `uc`'s tmp stack, so it heads a live
-                        // `ufbxi_tmp_material_texture` with write-capable arena
-                        // provenance.
-                        let mat_tex: &View<TmpMaterialTexture> =
-                            unsafe { View::<TmpMaterialTexture>::from_ptr(mat_tex) };
+                        let mat_tex = uc.tmp_stack_view().push_one::<TmpMaterialTexture>();
+                        ufbxi_check!(uc, mat_tex.is_some(), "mat_tex");
+                        let mat_tex = mat_tex.unwrap();
                         mat_tex.set_material_id(material_id);
                         mat_tex.set_texture_id(texture_id);
                         // SAFETY: `tex` is live (see above).
@@ -9673,26 +9480,19 @@ pub(crate) unsafe fn finalize_scene<'a>(uc: &'a Context) -> Result<(), Fail> {
             // Push a sentinel material texture to the end so we don't need to
             // duplicate the material texture flushing code twice.
             {
-                let mat_tex: *mut TmpMaterialTexture =
-                    uc.tmp_stack_view().push::<TmpMaterialTexture>(1);
-                ufbxi_check!(uc, !mat_tex.is_null(), "mat_tex");
-                // SAFETY: `mat_tex` is the non-null one-element push just made into
-                // `uc`'s tmp stack, so it heads a live `ufbxi_tmp_material_texture`
-                // with write-capable arena provenance.
-                let mat_tex: &View<TmpMaterialTexture> =
-                    unsafe { View::<TmpMaterialTexture>::from_ptr(mat_tex) };
+                let mat_tex = uc.tmp_stack_view().push_one::<TmpMaterialTexture>();
+                ufbxi_check!(uc, mat_tex.is_some(), "mat_tex");
+                let mat_tex = mat_tex.unwrap();
                 mat_tex.set_material_id(-1);
                 mat_tex.set_texture_id(-1);
                 mat_tex.set_prop_name(EMPTY_STRING.0);
             }
 
-            let mat_texs: *mut TmpMaterialTexture = uc
+            let mat_texs = uc
                 .tmp_view()
-                .push_pop::<TmpMaterialTexture>(uc.tmp_stack_view(), num_material_textures + 1);
-            ufbxi_check!(uc, !mat_texs.is_null(), "mat_texs");
-            // SAFETY: `mat_texs` is the non-null popped run holding the
-            // `num_material_textures` entries pushed above plus the sentinel.
-            let mat_texs = unsafe { Run::from_raw_parts(mat_texs, num_material_textures + 1) };
+                .push_pop_run::<TmpMaterialTexture>(uc.tmp_stack_view(), num_material_textures + 1);
+            ufbxi_check!(uc, mat_texs.is_some(), "mat_texs");
+            let mat_texs = mat_texs.unwrap();
             sort_tmp_material_textures(uc, mat_texs.subrun(0, num_material_textures))?;
 
             // C: `ufbxi_tmp_material_texture mat_tex = mat_texs[i];` over the

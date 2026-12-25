@@ -209,6 +209,19 @@ impl<T> View<T, Mut> {
     }
 }
 
+impl<T, M: Mode> View<T, M> {
+    /// Copy the whole element out, like C's `T x = *ptr;`.
+    #[inline(always)]
+    pub(crate) fn copied(&self) -> T
+    where
+        T: Copy,
+    {
+        // SAFETY: the mint vouches for a live element whose fields are
+        // initialized before they are read.
+        unsafe { *(self as *const Self as *const T) }
+    }
+}
+
 impl<T> View<T, Const> {
     /// Reinterpret a raw pointer as a read-only view reference. Legal for any
     /// readable provenance, including a `*const T` cast from a caller's `&T`.
@@ -539,6 +552,17 @@ impl<'a, T> Run<'a, T, Mut> {
     #[inline(always)]
     pub(crate) fn as_mut_ptr(self) -> *mut T {
         self.base
+    }
+
+    /// C: `memmove(data + dst, data + src, count * sizeof(T))`, bounds-checked.
+    #[cfg_attr(not(feature = "triangulation"), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn copy_within(self, src: usize, dst: usize, count: usize) {
+        let src = self.subrun(src, count);
+        let dst = self.subrun(dst, count);
+        // SAFETY: both sub-runs were bounds-checked against this run's
+        // allocated, write-capable slots; `ptr::copy` allows them to overlap.
+        unsafe { core::ptr::copy(src.base, dst.base, count) };
     }
 
     /// Bounds-checked initialization or replacement of one slot.

@@ -63,6 +63,8 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::mem::MaybeUninit;
 
+use crate::native::view::{Const, Run, View};
+
 // -- Asserts (see PORTING.md "Asserts": three distinct gates, do NOT collapse)
 
 // ufbx.h:102-109 `ufbx_assert`.
@@ -1277,6 +1279,85 @@ pub(crate) unsafe fn unstable_sort(
         } else {
             break;
         }
+    }
+}
+
+// The comparator C reaches through a `ufbxi_less_fn` and its `void *user`: `L` is
+// a typed comparison and `user` points at it.
+unsafe extern "C" fn less_views<T, L>(user: *mut c_void, a: *const c_void, b: *const c_void) -> bool
+where
+    L: Fn(&View<T, Const>, &View<T, Const>) -> bool,
+{
+    // SAFETY: only `stable_sort_run` / `unstable_sort_run` install this fn. They
+    // pass `user = &L`, which outlives the sort, and the sorts call back with
+    // pointers to elements of the `T` run or its scratch copy that nothing
+    // writes during the call. As for every view, reading a field relies on the
+    // run having been initialized.
+    unsafe {
+        (*(user as *const L))(
+            View::<T, Const>::from_ptr(a as *const T),
+            View::<T, Const>::from_ptr(b as *const T),
+        )
+    }
+}
+
+/// [`stable_sort`] over a typed run with a typed comparison. `tmp` is the
+/// caller's scratch; it must cover `run.len()` elements of `T`.
+#[inline(always)]
+pub(crate) fn stable_sort_run<T, U, L>(
+    linear_size: usize,
+    run: Run<'_, T>,
+    tmp: Run<'_, U>,
+    less: L,
+) where
+    L: Fn(&View<T, Const>, &View<T, Const>) -> bool,
+{
+    const { assert!(!core::mem::needs_drop::<T>()) };
+    if run.len() == 0 {
+        return;
+    }
+    let run_size = run.len() * size_of::<T>();
+    let run_addr = run.as_mut_ptr() as usize;
+    let tmp_addr = tmp.as_mut_ptr() as usize;
+    assert!(tmp.len() * size_of::<U>() >= run_size);
+    assert!(tmp_addr % core::mem::align_of::<T>() == 0);
+    assert!(tmp_addr + run_size <= run_addr || run_addr + run_size <= tmp_addr);
+    // SAFETY: both runs are allocated and writable by construction, and the
+    // assertions check that the scratch is large enough, aligned for `T` and
+    // disjoint. `less_views::<T, L>` is paired with the `L` it expects.
+    unsafe {
+        stable_sort(
+            size_of::<T>(),
+            linear_size,
+            run.as_mut_ptr() as *mut c_void,
+            tmp.as_mut_ptr() as *mut c_void,
+            run.len(),
+            less_views::<T, L>,
+            &raw const less as *mut c_void,
+        );
+    }
+}
+
+/// [`unstable_sort`] over a typed run with a typed comparison.
+#[inline(always)]
+pub(crate) fn unstable_sort_run<T, L>(run: Run<'_, T>, less: L)
+where
+    L: Fn(&View<T, Const>, &View<T, Const>) -> bool,
+{
+    const { assert!(!core::mem::needs_drop::<T>()) };
+    if run.len() == 0 {
+        return;
+    }
+    // SAFETY: the run is allocated and writable by construction, and
+    // `less_views::<T, L>` is paired with the `L` it expects.
+    unsafe {
+        unstable_sort(
+            run.as_mut_ptr() as *mut c_void,
+            run.len(),
+            size_of::<T>(),
+            less_views::<T, L>,
+            &raw const less as *mut c_void,
+        );
     }
 }
 

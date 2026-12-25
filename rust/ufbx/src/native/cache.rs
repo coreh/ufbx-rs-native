@@ -39,8 +39,9 @@ use crate::native::parse::{
     finish_imp, is_transform_identity, r#match, Context, InnerContext, Refcount,
 };
 use crate::native::platform::{
-    add_ptr, macro_lower_bound_eq, min32, min64, min_sz, read_f32, read_u32, stable_sort, to_size,
-    ufbx_assert, ufbxi_dev_assert, ufbxi_regression_assert, unstable_sort, MAX_SKIP_SIZE,
+    add_ptr, macro_lower_bound_eq, min32, min64, min_sz, read_f32, read_u32, stable_sort_run,
+    to_size, ufbx_assert, ufbxi_dev_assert, ufbxi_regression_assert, unstable_sort_run,
+    MAX_SKIP_SIZE,
 };
 use crate::native::read::open_file;
 use crate::native::scene_process::{
@@ -142,6 +143,14 @@ pub(crate) struct CacheTmpChannel {
 pub(crate) type CacheTmpChannelView = crate::native::view::View<CacheTmpChannel>;
 
 #[cfg(feature = "geometry-cache")]
+impl<M: Mode> View<CacheTmpChannel, M> {
+    #[inline(always)]
+    pub(crate) fn name_view(&self) -> &View<String, M> {
+        view_project!(self, name)
+    }
+}
+
+#[cfg(feature = "geometry-cache")]
 impl CacheTmpChannelView {
     #[inline(always)]
     pub(crate) fn try_load(&self) -> bool {
@@ -174,10 +183,6 @@ impl CacheTmpChannelView {
     #[inline(always)]
     pub(crate) fn end_time(&self) -> u32 {
         view_read!(self, end_time)
-    }
-    #[inline(always)]
-    pub(crate) fn name_view(&self) -> &StringView {
-        view_project!(self, name)
     }
     #[inline(always)]
     pub(crate) fn interpretation_view(&self) -> &StringView {
@@ -599,6 +604,15 @@ impl CacheContext {
     #[inline(always)]
     pub(crate) fn tmp_arr_mut_ptr(&self) -> *mut *mut u8 {
         view_raw_mut!(self, tmp_arr)
+    }
+
+    /// `tmp_arr` with its capacity, as scratch for the sorts.
+    #[inline(always)]
+    pub(crate) fn tmp_arr_run(&self) -> Run<'_, u8> {
+        // SAFETY: `grow_tmp_arr` keeps `tmp_arr` pointing at `tmp_arr_size`
+        // writable bytes, starting from `(null, 0)`. It is only regrown between
+        // uses of the scratch.
+        unsafe { Run::from_raw_parts(self.tmp_arr(), self.tmp_arr_size()) }
     }
 
     /// C: `ufbxi_grow_array(ator, &tmp_arr, &tmp_arr_size, n)` on this context's own slots.
@@ -1380,19 +1394,11 @@ pub(crate) fn cache_load_pc2(cc: &CacheContext) -> Result<(), Fail> {
 // ufbx.c:24378-24383 `ufbxi_tmp_channel_less`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn tmp_channel_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn tmp_channel_less(
+    a: &View<CacheTmpChannel, Const>,
+    b: &View<CacheTmpChannel, Const>,
 ) -> bool {
-    let _ = user;
-    let a: *const CacheTmpChannel = va as *const CacheTmpChannel;
-    let b: *const CacheTmpChannel = vb as *const CacheTmpChannel;
-    // SAFETY: the sort's comparator contract is that `va`/`vb` address live
-    // elements of the array being sorted, which `cache_sort_tmp_channels`
-    // instantiates with `CacheTmpChannel`; `str_less` in turn requires two
-    // valid `String` runs, which those elements' `name` fields are.
-    unsafe { str_less((*a).name.as_bytes(), (*b).name.as_bytes()) }
+    str_less(a.name_view().bytes(), b.name_view().bytes())
 }
 
 // ufbx.c:24385-24390 `ufbxi_cache_sort_tmp_channels`
@@ -1412,20 +1418,7 @@ pub(crate) fn cache_sort_tmp_channels(
         cc.grow_tmp_arr(channels.len().wrapping_mul(size_of::<CacheTmpChannel>())),
         "ufbxi_grow_array_size((cc->ator_tmp), sizeof(**(&cc->tmp_arr)), (&cc->tmp_arr), (&cc->tmp_arr_size), (count * sizeof(ufbxi_cache_tmp_channel)))"
     );
-    // SAFETY: `channels` carries a live `CacheTmpChannel` run; the scratch
-    // buffer is `cc.tmp_arr`, just grown to the run's byte size, and the
-    // element size / comparator match that type.
-    unsafe {
-        stable_sort(
-            size_of::<CacheTmpChannel>(),
-            16,
-            channels.as_mut_ptr() as *mut c_void,
-            cc.tmp_arr() as *mut c_void,
-            channels.len(),
-            tmp_channel_less,
-            core::ptr::null_mut(),
-        );
-    }
+    stable_sort_run(16, channels, cc.tmp_arr_run(), tmp_channel_less);
     Ok(())
 }
 
@@ -1888,23 +1881,10 @@ pub(crate) fn cache_load_frame_files(cc: &CacheContext) -> Result<(), Fail> {
 // ufbx.c:24629-24639 `ufbxi_cmp_cache_frame_less`
 #[cfg(feature = "geometry-cache")]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn cmp_cache_frame_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn cmp_cache_frame_less(
+    a: &View<CacheFrame, Const>,
+    b: &View<CacheFrame, Const>,
 ) -> bool {
-    let _ = user;
-    // SAFETY: the sort's comparator contract is that `va`/`vb` address live
-    // elements of the array being sorted, which `cache_sort_frames` instantiates
-    // with `CacheFrame`; the comparator only reads them and the sort performs no
-    // write for its duration, so the frozen `Const` tag holds. The `str_equal` /
-    // `str_less` calls in turn require valid `String` runs, which those
-    // elements' interned `channel` fields are.
-    let a: &View<CacheFrame, Const> =
-        unsafe { View::<CacheFrame, Const>::from_ptr(va as *const CacheFrame) };
-    // SAFETY: as `a`.
-    let b: &View<CacheFrame, Const> =
-        unsafe { View::<CacheFrame, Const>::from_ptr(vb as *const CacheFrame) };
     if a.channel_view().data() != b.channel_view().data() {
         // Channel names should be interned
         ufbxi_regression_assert!(!str_equal(
@@ -1933,20 +1913,7 @@ pub(crate) fn cache_sort_frames(
         cc.grow_tmp_arr(frames.len().wrapping_mul(size_of::<CacheFrame>())),
         "ufbxi_grow_array_size((cc->ator_tmp), sizeof(**(&cc->tmp_arr)), (&cc->tmp_arr), (&cc->tmp_arr_size), (count * sizeof(ufbx_cache_frame)))"
     );
-    // SAFETY: `frames` carries a live `CacheFrame` run; the scratch buffer is
-    // `cc.tmp_arr`, just grown to the run's byte size, and the element size /
-    // comparator match that type.
-    unsafe {
-        stable_sort(
-            size_of::<CacheFrame>(),
-            16,
-            frames.as_mut_ptr() as *mut c_void,
-            cc.tmp_arr() as *mut c_void,
-            frames.len(),
-            cmp_cache_frame_less,
-            core::ptr::null_mut(),
-        );
-    }
+    stable_sort_run(16, frames, cc.tmp_arr_run(), cmp_cache_frame_less);
     Ok(())
 }
 
@@ -2008,13 +1975,9 @@ pub(crate) fn cache_setup_channels(cc: &CacheContext) -> Result<(), Fail> {
             (frame, end)
         };
 
-        let chan: *mut CacheChannel = cc.tmp_stack_view().push_zero(1);
-        ufbxi_check_err!(cc.error_view(), !chan.is_null(), "chan");
-        // SAFETY: `chan` is the fresh non-null push result — a live,
-        // arena-owned `ufbx_cache_channel` in cc's tmp stack, which only
-        // appends, so the slot stays alive, unmoved and write-capable for this
-        // iteration.
-        let chan: &CacheChannelView = unsafe { CacheChannelView::from_ptr(chan) };
+        let chan = cc.tmp_stack_view().push_zero_one::<CacheChannel>();
+        ufbxi_check_err!(cc.error_view(), chan.is_some(), "chan");
+        let chan = chan.unwrap();
 
         // SAFETY: `frame` heads the group's `end - begin` contiguous frames of
         // the cache's materialized run (bounds-checked above), so its interned
@@ -2542,31 +2505,34 @@ impl<M: Mode> View<GeometryCache, M> {
     }
 }
 
-impl ExternalFileView {
+impl<M: Mode> View<ExternalFile, M> {
     #[inline(always)]
     pub(crate) fn type_(&self) -> ExternalFileType {
-        view_read!(self, type_)
+        view_read_shared!(self, type_)
     }
     #[inline(always)]
     pub(crate) fn filename(&self) -> String {
-        view_read!(self, filename)
+        view_read_shared!(self, filename)
     }
     #[inline(always)]
-    pub(crate) fn filename_view(&self) -> &View<String> {
+    pub(crate) fn filename_view(&self) -> &View<String, M> {
         view_project!(self, filename)
     }
     #[inline(always)]
-    pub(crate) fn absolute_filename_view(&self) -> &View<String> {
+    pub(crate) fn absolute_filename_view(&self) -> &View<String, M> {
         view_project!(self, absolute_filename)
     }
     #[inline(always)]
     pub(crate) fn index(&self) -> usize {
-        view_read!(self, index)
+        view_read_shared!(self, index)
     }
     #[inline(always)]
     pub(crate) fn data(&self) -> *mut c_void {
-        view_read!(self, data)
+        view_read_shared!(self, data)
     }
+}
+
+impl ExternalFileView {
     #[inline(always)]
     pub(crate) fn set_type(&self, type_: ExternalFileType) {
         view_write!(self, type_, type_)
@@ -2590,21 +2556,10 @@ impl ExternalFileView {
 }
 
 // ufbx.c:24890-24899 `ufbxi_less_external_file`
-pub(crate) unsafe extern "C" fn less_external_file(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn less_external_file(
+    a: &View<ExternalFile, Const>,
+    b: &View<ExternalFile, Const>,
 ) -> bool {
-    let _ = user;
-    // SAFETY: the sort's comparator contract makes `va`/`vb` live elements of
-    // the initialized `ExternalFile` run being sorted; its construction
-    // invariant makes both filenames interned strings.
-    let (a, b) = unsafe {
-        (
-            ExternalFileView::from_ptr(va as *mut ExternalFile),
-            ExternalFileView::from_ptr(vb as *mut ExternalFile),
-        )
-    };
     if a.type_() != b.type_() {
         return a.type_() < b.type_();
     }
@@ -2780,23 +2735,12 @@ pub(crate) fn load_external_files(uc: &Context) -> Result<(), Fail> {
     // Sort and load the external files
     // Pops the `num_files` entries pushed above from uc's tmp stack into
     // uc's own tmp buffer.
-    let files_ptr: *mut ExternalFile = uc.tmp_view().push_pop(uc.tmp_stack_view(), num_files);
-    ufbxi_check!(uc, !files_ptr.is_null(), "files");
-    // SAFETY: `files_ptr` is the fresh non-null `num_files`-element push-pop
-    // result. Every record was initialized above from interned filenames, so
-    // its `ExternalFileView` invariant also holds throughout this run.
-    let files = unsafe { Run::from_raw_parts(files_ptr, num_files) };
-    // SAFETY: sorts the fresh non-null run in place with the matching
-    // element size.
-    unsafe {
-        unstable_sort(
-            files.as_mut_ptr() as *mut c_void,
-            files.len(),
-            size_of::<ExternalFile>(),
-            less_external_file,
-            core::ptr::null_mut(),
-        );
-    }
+    let files = uc
+        .tmp_view()
+        .push_pop_run::<ExternalFile>(uc.tmp_stack_view(), num_files);
+    ufbxi_check!(uc, files.is_some(), "files");
+    let files = files.unwrap();
+    unstable_sort_run(files, less_external_file);
 
     let mut prev_type: ExternalFileType = ExternalFileType::GeometryCache;
     let mut prev_name: *const u8 = core::ptr::null();

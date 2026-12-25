@@ -533,6 +533,13 @@ bind). The goal is not a zero unsafe count — it is that every residual
     → `check(list_view.push_zero(buf, n))` / `push_copy` / `push_dup`.
   - `ufbxi_grow_array(ator, &ctx->arr, &ctx->cap, n)` → the context's
     `grow_<slot>(n)` method, which owns the pointer/capacity pairing.
+  - `T *p = ufbxi_push(buf, T, n); check(p)` → `buf.push_run::<T>(n)`
+    (`push_zero_run`, `push_pop_run`; `push_one`/`push_zero_one` for `n == 1`),
+    which returns `None` on failure and otherwise a bounded `Run` or a `&View`.
+  - `ufbxi_stable_sort(sizeof(T), m, data, uc->tmp_arr, n, &less, NULL)` →
+    `stable_sort_run(m, run, uc.tmp_arr_run(), less)`, and `unstable_sort_run`.
+    Comparators are plain `fn(&View<T, Const>, &View<T, Const>) -> bool`; what
+    C passes through `void *user` is captured by a closure.
   - A nested-struct accessor on a context view → `view_project_mut!`.
 - **Never assign through a getter.** `view.list().count = n` compiles and
   writes to a temporary copy. Use the setter or the `_view()` projection.

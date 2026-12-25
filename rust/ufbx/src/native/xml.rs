@@ -847,12 +847,9 @@ unsafe fn xml_parse_tag_rec(
             }
 
             if has_text {
-                let tag: *mut XmlTag = xc.tmp_stack_view().push_zero(1);
-                ufbxi_check_err!(xc.error_view(), !tag.is_null(), "tag");
-                // SAFETY: `tag` is the fresh, checked-non-null single-element
-                // push above, so it addresses xc's own tmp-stack allocation
-                // (write-capable provenance).
-                let tag: &XmlTagView = unsafe { XmlTagView::from_ptr(tag) };
+                let tag = xc.tmp_stack_view().push_zero_one::<XmlTag>();
+                ufbxi_check_err!(xc.error_view(), tag.is_some(), "tag");
+                let tag = tag.unwrap();
                 tag.name_view().set(EMPTY_STRING.0);
 
                 xml_publish_token_string(xc, tag.text_view(), XmlTokenStringSlot::TagText)?;
@@ -894,12 +891,9 @@ unsafe fn xml_parse_tag_rec(
                 }
             }
 
-            let tag: *mut XmlTag = xc.tmp_stack_view().push_zero(1);
-            ufbxi_check_err!(xc.error_view(), !tag.is_null(), "tag");
-            // SAFETY: `tag` is the fresh, checked-non-null push above, so it
-            // addresses xc's own tmp-stack allocation (write-capable
-            // provenance).
-            let tag: &XmlTagView = unsafe { XmlTagView::from_ptr(tag) };
+            let tag = xc.tmp_stack_view().push_zero_one::<XmlTag>();
+            ufbxi_check_err!(xc.error_view(), tag.is_some(), "tag");
+            let tag = tag.unwrap();
             xml_skip_until_string(xc, Some(tag.text_view()), b"]]>\0")?;
             tag.name_view().set(EMPTY_STRING.0);
         } else if xml_accept(xc, b'-') {
@@ -920,11 +914,9 @@ unsafe fn xml_parse_tag_rec(
         return Ok(());
     }
 
-    let tag: *mut XmlTag = xc.tmp_stack_view().push_zero(1);
-    ufbxi_check_err!(xc.error_view(), !tag.is_null(), "tag");
-    // SAFETY: `tag` is the fresh, checked-non-null push above, so it addresses
-    // xc's own tmp-stack allocation (write-capable provenance).
-    let tag: &XmlTagView = unsafe { XmlTagView::from_ptr(tag) };
+    let tag = xc.tmp_stack_view().push_zero_one::<XmlTag>();
+    ufbxi_check_err!(xc.error_view(), tag.is_some(), "tag");
+    let tag = tag.unwrap();
     xml_read_until(xc, Some(tag.name_view()), XML_CTYPE_NAME_END)?;
     tag.text_view().set(EMPTY_STRING.0);
 
@@ -942,12 +934,9 @@ unsafe fn xml_parse_tag_rec(
             has_children = true;
             break;
         } else {
-            let attrib: *mut XmlAttrib = xc.tmp_stack_view().push_zero(1);
-            ufbxi_check_err!(xc.error_view(), !attrib.is_null(), "attrib");
-            // SAFETY: `attrib` is the fresh, checked-non-null push above, so it
-            // addresses xc's own tmp-stack allocation (write-capable
-            // provenance).
-            let attrib: &XmlAttribView = unsafe { XmlAttribView::from_ptr(attrib) };
+            let attrib = xc.tmp_stack_view().push_zero_one::<XmlAttrib>();
+            ufbxi_check_err!(xc.error_view(), attrib.is_some(), "attrib");
+            let attrib = attrib.unwrap();
             xml_read_until(xc, Some(attrib.name_view()), XML_CTYPE_NAME_END)?;
             xml_skip_while(xc, XML_CTYPE_WHITESPACE);
             if !xml_accept(xc, b'=') {
@@ -1008,11 +997,9 @@ unsafe fn xml_parse_tag_rec(
 // ufbx.c:7581-7605 `ufbxi_xml_parse_root`
 #[inline(never)]
 pub(crate) fn xml_parse_root(xc: &XmlContext) -> Result<(), Fail> {
-    let tag: *mut XmlTag = xc.result_view().push_zero(1);
-    ufbxi_check_err!(xc.error_view(), !tag.is_null(), "tag");
-    // SAFETY: `tag` is a fresh non-null single-element push, so it addresses
-    // xc's own result allocation (write-capable provenance).
-    let tag: &XmlTagView = unsafe { XmlTagView::from_ptr(tag) };
+    let tag = xc.result_view().push_zero_one::<XmlTag>();
+    ufbxi_check_err!(xc.error_view(), tag.is_some(), "tag");
+    let tag = tag.unwrap();
     tag.name_view().set(EMPTY_STRING.0);
     tag.text_view().set(EMPTY_STRING.0);
 

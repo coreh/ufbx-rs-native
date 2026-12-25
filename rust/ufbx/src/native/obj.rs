@@ -1410,10 +1410,10 @@ pub(crate) fn obj_setup_attrib(
     let tmp_indices_read =
         unsafe { Run::<u64, Const>::from_const_raw_parts(tmp_indices.as_ptr(), num_indices) };
 
-    let dst_indices: *mut u32 = uc.result_view().push::<u32>(num_indices);
-    ufbxi_check!(uc, !dst_indices.is_null(), "dst_indices");
-    // SAFETY: `dst_indices` is the checked fresh `num_indices`-slot result run.
-    let dst_indices_write = unsafe { Run::<u32>::from_raw_parts(dst_indices, num_indices) };
+    let dst_indices_write = uc.result_view().push_run::<u32>(num_indices);
+    ufbxi_check!(uc, dst_indices_write.is_some(), "dst_indices");
+    let dst_indices_write = dst_indices_write.unwrap();
+    let dst_indices = dst_indices_write.as_mut_ptr();
 
     // `data` is the value run the caller popped for this attribute and
     // `dst_indices` the fresh non-null `num_indices` run pushed above.
@@ -1491,13 +1491,11 @@ pub(crate) fn obj_pop_meshes(uc: &Context) -> Result<(), Fail> {
     let num_meshes: usize = uc.obj().tmp_meshes_view().num_items();
     // Moves the obj parser's whole `tmp_meshes` run (its own item count) onto
     // uc's tmp arena.
-    let meshes: *mut ObjMesh = uc
+    let meshes = uc
         .tmp_view()
-        .push_pop::<ObjMesh>(uc.obj().tmp_meshes_view(), num_meshes);
-    ufbxi_check!(uc, !meshes.is_null(), "meshes");
-    // SAFETY: `meshes` is the checked `num_meshes`-item run popped into uc's
-    // stable tmp arena, fully initialized with write-capable provenance.
-    let meshes: Run<'_, ObjMesh> = unsafe { Run::from_raw_parts(meshes, num_meshes) };
+        .push_pop_run::<ObjMesh>(uc.obj().tmp_meshes_view(), num_meshes);
+    ufbxi_check!(uc, meshes.is_some(), "meshes");
+    let meshes = meshes.unwrap();
 
     if uc.obj().has_vertex_color() {
         obj_pad_colors(
@@ -2060,12 +2058,9 @@ pub(crate) unsafe fn obj_parse_prop(
         return Ok(());
     }
 
-    let prop: *mut Prop = uc.obj().tmp_props_view().push_zero::<Prop>(1);
-    ufbxi_check!(uc, !prop.is_null(), "prop");
-    // SAFETY: `prop` is the fresh non-null zeroed push result on the obj
-    // parser's own `tmp_props` arena (write-capable provenance), so every
-    // access through the anchored view below lands in that arena.
-    let prop: &View<Prop> = unsafe { View::<Prop>::from_ptr(prop) };
+    let prop = uc.obj().tmp_props_view().push_zero_one::<Prop>();
+    ufbxi_check!(uc, prop.is_some(), "prop");
+    let prop = prop.unwrap();
     prop.set_name(name);
 
     // Interns the prop's own `name` field into uc's string pool.

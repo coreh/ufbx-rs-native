@@ -78,7 +78,7 @@ use crate::native::cache::{load_external_files, scale_units, transform_to_axes};
 #[cfg(not(feature = "skinning-eval"))]
 use crate::native::error::ufbxi_report_err_msg;
 use crate::native::error::{
-    fix_error_type, set_err_info, strcmp, strlen, ufbxi_check, ufbxi_check_err,
+    c_strcmp, fix_error_type, set_err_info, strcmp, strlen, ufbxi_check, ufbxi_check_err,
     ufbxi_check_err_msg, ufbxi_check_msg, ufbxi_fail_err_msg, ufbxi_fail_msg, ufbxi_fmt_err_info,
     utf8_valid_length, Fail, EMPTY_CHAR,
 };
@@ -97,8 +97,7 @@ use crate::native::parse::{find_prop, is_vec3_zero};
 #[cfg(feature = "skinning-eval")]
 use crate::native::platform::max_sz;
 use crate::native::platform::{
-    add_ptr, f64_to_i64, math, ufbx_assert, ufbxi_dev_assert, ufbxi_ignore, unstable_sort,
-    PATH_SEPARATOR,
+    add_ptr, f64_to_i64, math, ufbx_assert, ufbxi_dev_assert, unstable_sort_run, PATH_SEPARATOR,
 };
 #[cfg(feature = "baking")]
 use crate::native::platform::{macro_stable_sort, ufbxi_unreachable};
@@ -255,20 +254,11 @@ pub(crate) fn evaluate_skinning(
         }
 
         let num_vertices: usize = mesh.num_vertices();
-        let result_pos: *mut Vec3 = buf_result.push::<Vec3>(num_vertices.wrapping_add(1));
-        ufbxi_check_err!(error, !result_pos.is_null(), "result_pos");
+        let result_storage = buf_result.push_run::<Vec3>(num_vertices.wrapping_add(1));
+        ufbxi_check_err!(error, result_storage.is_some(), "result_pos");
+        let result_storage = result_storage.unwrap();
 
-        // C: `result_pos[0] = ufbx_zero_vec3; result_pos++;` — one vouch for the
-        // pushed run, then the sentinel write and the sub-run the C's
-        // post-increment leaves (the same shape as the `normal_data` pushes
-        // below).
-        // SAFETY: valid mesh counts satisfy the C allocation invariant
-        // `num_vertices < SIZE_MAX`; the checked non-null result is therefore a
-        // contiguous, still-uninitialized `num_vertices + 1`-slot run of
-        // write-capable result-buffer memory — which `from_raw_parts` admits —
-        // live and unmoved for this mesh's evaluation.
-        let result_storage =
-            unsafe { Run::<Vec3>::from_raw_parts(result_pos, num_vertices.wrapping_add(1)) };
+        // C: `result_pos[0] = ufbx_zero_vec3; result_pos++;`
         result_storage.write_at(0, ZERO_VEC3);
         // The `num_vertices` result slots past the sentinel; the capability
         // forms no exclusive slice over arena memory.
@@ -316,16 +306,11 @@ pub(crate) fn evaluate_skinning(
                 {
                     // TODO: Is this right at all?
                     let num_normals: usize = mesh.skinned_normal().values().count;
-                    let normal_data: *mut Vec3 =
-                        buf_result.push::<Vec3>(num_normals.wrapping_add(1));
-                    ufbxi_check_err!(error, !normal_data.is_null(), "normal_data");
+                    let normal_storage = buf_result.push_run::<Vec3>(num_normals.wrapping_add(1));
+                    ufbxi_check_err!(error, normal_storage.is_some(), "normal_data");
+                    let normal_storage = normal_storage.unwrap();
+
                     // C: `normal_data[0] = ufbx_zero_vec3; normal_data++;`
-                    // SAFETY: valid attribute counts satisfy the C allocation
-                    // invariant `num_normals < SIZE_MAX`; the checked non-null
-                    // result therefore has `num_normals + 1` writable slots.
-                    let normal_storage = unsafe {
-                        Run::<Vec3>::from_raw_parts(normal_data, num_normals.wrapping_add(1))
-                    };
                     normal_storage.write_at(0, ZERO_VEC3);
                     let normal_data = normal_storage.subrun(1, num_normals).as_mut_ptr();
 
@@ -456,15 +441,11 @@ pub(crate) fn evaluate_skinning(
                 mesh.skinned_normal().set_unique_per_vertex(true);
             }
 
-            let normal_data: *mut Vec3 = buf_result.push::<Vec3>(num_normals.wrapping_add(1));
-            ufbxi_check_err!(error, !normal_data.is_null(), "normal_data");
+            let normal_storage = buf_result.push_run::<Vec3>(num_normals.wrapping_add(1));
+            ufbxi_check_err!(error, normal_storage.is_some(), "normal_data");
+            let normal_storage = normal_storage.unwrap();
 
             // C: `normal_data[0] = ufbx_zero_vec3; normal_data++;`
-            // SAFETY: valid attribute counts satisfy the C allocation invariant
-            // `num_normals < SIZE_MAX`; the checked non-null result therefore
-            // has `num_normals + 1` writable slots.
-            let normal_storage =
-                unsafe { Run::<Vec3>::from_raw_parts(normal_data, num_normals.wrapping_add(1)) };
             normal_storage.write_at(0, ZERO_VEC3);
             let normal_data = normal_storage.subrun(1, num_normals).as_mut_ptr();
 
@@ -963,13 +944,10 @@ pub(crate) unsafe fn load_imp(uc: &Context) -> Result<(), Fail> {
 
     // Fake DOM root if necessary
     if uc.opts_view().retain_dom() && uc.scene_view().dom_root().is_none() {
-        let dom_root: *mut DomNode = uc.result_view().push_zero::<DomNode>(1);
-        ufbxi_check!(uc, !dom_root.is_null(), "dom_root");
-        // SAFETY: `dom_root` is the non-null (checked just above) zeroed
-        // `ufbx_dom_node` pushed into `uc`'s result buffer — a live,
-        // write-capable arena allocation that outlives this frame.
-        let dom_root_view: &View<DomNode, Mut> =
-            unsafe { View::<DomNode, Mut>::from_ptr(dom_root) };
+        let dom_root_view = uc.result_view().push_zero_one::<DomNode>();
+        ufbxi_check!(uc, dom_root_view.is_some(), "dom_root");
+        let dom_root_view = dom_root_view.unwrap();
+        let dom_root = dom_root_view.get();
         dom_root_view.name_view().set(EMPTY_STRING.0);
         // SAFETY: `dom_root` is that same non-null result-buffer node, which
         // lives as long as the scene the `Ref` is stored into.
@@ -3643,16 +3621,13 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // `keyframes` is that channel's own list, whose byte copy still
         // describes the source scene's keyframe run.
         let count = chan.keyframes_view().count();
-        let keys: *mut BlendKeyframe = ec.result_view().push::<BlendKeyframe>(count);
-        ufbxi_check_err!(ec.error_view(), !keys.is_null(), "keys");
-        // C: `for (size_t i = 0; i < chan->keyframes.count; i++)` — one vouch
-        // for the pushed run, then a safe walk.
-        // SAFETY: `keys` is the contiguous `keyframes.count`-element allocation
-        // just pushed (non-null, checked above), reached through `*mut` —
-        // write-capable provenance for `Mut`; `from_raw_parts` admits such a
-        // still-uninitialized run, and the loop below initializes every slot
-        // before reading it.
-        let keys_run = unsafe { SliceViewIter::<BlendKeyframe>::from_raw_parts(keys, count) };
+        let keys_run = ec.result_view().push_run::<BlendKeyframe>(count);
+        ufbxi_check_err!(ec.error_view(), keys_run.is_some(), "keys");
+        let keys_run = keys_run.unwrap();
+        let keys = keys_run.as_mut_ptr();
+        let keys_run = keys_run.iter();
+
+        // C: `for (size_t i = 0; i < chan->keyframes.count; i++)`
         for (i, key) in keys_run.enumerate() {
             // C: `keys[i] = chan->keyframes.data[i];` (struct assignment)
             // Slot `i` is read through the source list's bounds-checked accessor.
@@ -3734,17 +3709,13 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // `textures` is that material's own list, whose byte copy still
         // describes the source scene's material-texture run.
         let count = material.textures_view().count();
-        let textures: *mut MaterialTexture = ec.result_view().push::<MaterialTexture>(count);
-        ufbxi_check_err!(ec.error_view(), !textures.is_null(), "textures");
-        // C: `for (size_t i = 0; i < material->textures.count; i++)` — one vouch
-        // for the pushed run, then a safe walk.
-        // SAFETY: `textures` is the contiguous `textures.count`-element
-        // allocation just pushed (non-null, checked above), reached through
-        // `*mut` — write-capable provenance for `Mut`; `from_raw_parts` admits
-        // such a still-uninitialized run, and the loop below initializes every
-        // slot before reading it.
-        let textures_run =
-            unsafe { SliceViewIter::<MaterialTexture>::from_raw_parts(textures, count) };
+        let textures_run = ec.result_view().push_run::<MaterialTexture>(count);
+        ufbxi_check_err!(ec.error_view(), textures_run.is_some(), "textures");
+        let textures_run = textures_run.unwrap();
+        let textures = textures_run.as_mut_ptr();
+        let textures_run = textures_run.iter();
+
+        // C: `for (size_t i = 0; i < material->textures.count; i++)`
         for (i, texture) in textures_run.enumerate() {
             // C: `textures[i] = material->textures.data[i];` (struct assignment)
             // Slot `i` is read through the source list's bounds-checked accessor.
@@ -3781,16 +3752,13 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // `layers` is that texture's own list, whose byte copy still describes
         // the source scene's texture-layer run.
         let count = texture.layers_view().count();
-        let layers: *mut TextureLayer = ec.result_view().push::<TextureLayer>(count);
-        ufbxi_check_err!(ec.error_view(), !layers.is_null(), "layers");
-        // C: `for (size_t i = 0; i < texture->layers.count; i++)` — one vouch
-        // for the pushed run, then a safe walk.
-        // SAFETY: `layers` is the contiguous `layers.count`-element allocation
-        // just pushed (non-null, checked above), reached through `*mut` —
-        // write-capable provenance for `Mut`; `from_raw_parts` admits such a
-        // still-uninitialized run, and the loop below initializes every slot
-        // before reading it.
-        let layers_run = unsafe { SliceViewIter::<TextureLayer>::from_raw_parts(layers, count) };
+        let layers_run = ec.result_view().push_run::<TextureLayer>(count);
+        ufbxi_check_err!(ec.error_view(), layers_run.is_some(), "layers");
+        let layers_run = layers_run.unwrap();
+        let layers = layers_run.as_mut_ptr();
+        let layers_run = layers_run.iter();
+
+        // C: `for (size_t i = 0; i < texture->layers.count; i++)`
         for (i, layer) in layers_run.enumerate() {
             // C: `layers[i] = texture->layers.data[i];` (struct assignment)
             // Slot `i` is read through the source list's bounds-checked accessor.
@@ -4052,16 +4020,13 @@ pub(crate) unsafe fn evaluate_imp(ec: &EvalContext) -> Result<(), Fail> {
         // `bone_poses` is that pose's own list, whose byte copy still describes
         // the source scene's bone-pose run.
         let count = pose.bone_poses_view().count();
-        let bones: *mut BonePose = ec.result_view().push::<BonePose>(count);
-        ufbxi_check_err!(ec.error_view(), !bones.is_null(), "bones");
-        // C: `for (size_t i = 0; i < pose->bone_poses.count; i++)` — one vouch
-        // for the pushed run, then a safe walk.
-        // SAFETY: `bones` is the contiguous `bone_poses.count`-element allocation
-        // just pushed (non-null, checked above), reached through `*mut` —
-        // write-capable provenance for `Mut`; `from_raw_parts` admits such a
-        // still-uninitialized run, and the loop below initializes every slot
-        // before reading it.
-        let bones_run = unsafe { SliceViewIter::<BonePose>::from_raw_parts(bones, count) };
+        let bones_run = ec.result_view().push_run::<BonePose>(count);
+        ufbxi_check_err!(ec.error_view(), bones_run.is_some(), "bones");
+        let bones_run = bones_run.unwrap();
+        let bones = bones_run.as_mut_ptr();
+        let bones_run = bones_run.iter();
+
+        // C: `for (size_t i = 0; i < pose->bone_poses.count; i++)`
         for (i, bone) in bones_run.enumerate() {
             // C: `bones[i] = pose->bone_poses.data[i];` (struct assignment)
             // Slot `i` is read through the source list's bounds-checked accessor.
@@ -4712,21 +4677,10 @@ pub(crate) fn push_anim_string(ac: &CreateAnimContext, str_: &StringView) -> Res
 }
 
 // ufbx.c:26616-26622 `ufbxi_prop_override_prop_name_less`
-pub(crate) unsafe extern "C" fn prop_override_prop_name_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn prop_override_prop_name_less(
+    a: &View<PropOverride, Const>,
+    b: &View<PropOverride, Const>,
 ) -> bool {
-    ufbxi_ignore!(user);
-    // SAFETY: the sort comparator contract guarantees `va` and `vb` each point
-    // to a live `ufbx_prop_override` element of the array being sorted, and the
-    // sort writes nothing through the array while a comparison runs, so the
-    // elements are frozen for these borrows — the `Const` mint contract.
-    let a: &View<PropOverride, Const> =
-        unsafe { View::<PropOverride, Const>::from_ptr(va as *const PropOverride) };
-    // SAFETY: as above, for `vb`.
-    let b: &View<PropOverride, Const> =
-        unsafe { View::<PropOverride, Const>::from_ptr(vb as *const PropOverride) };
     if a._internal_key() != b._internal_key() {
         return a._internal_key() < b._internal_key();
     }
@@ -4734,45 +4688,25 @@ pub(crate) unsafe extern "C" fn prop_override_prop_name_less(
 }
 
 // ufbx.c:26624-26631 `ufbxi_prop_override_less`
-pub(crate) unsafe extern "C" fn prop_override_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn prop_override_less(
+    a: &View<PropOverride, Const>,
+    b: &View<PropOverride, Const>,
 ) -> bool {
-    ufbxi_ignore!(user);
-    // SAFETY: the sort comparator contract guarantees `va` and `vb` each point
-    // to a live `ufbx_prop_override` element of the array being sorted, and the
-    // sort writes nothing through the array while a comparison runs, so the
-    // elements are frozen for these borrows — the `Const` mint contract.
-    let a: &View<PropOverride, Const> =
-        unsafe { View::<PropOverride, Const>::from_ptr(va as *const PropOverride) };
-    // SAFETY: as above, for `vb`.
-    let b: &View<PropOverride, Const> =
-        unsafe { View::<PropOverride, Const>::from_ptr(vb as *const PropOverride) };
     if a.element_id() != b.element_id() {
         return a.element_id() < b.element_id();
     }
     if a._internal_key() != b._internal_key() {
         return a._internal_key() < b._internal_key();
     }
-    // SAFETY: at the one call site (the post-interning sort in
-    // `create_anim_imp`) every `prop_name` is a STRINGS-table entry or a
-    // NUL-terminated `push_anim_string` copy, so `strcmp` stays inside both.
-    unsafe { strcmp(a.prop_name().data, b.prop_name().data) < 0 }
+    c_strcmp(a.prop_name_view().bytes(), b.prop_name_view().bytes()) < 0
 }
 
 // ufbx.c:26633-26638 `ufbxi_transform_override_less`
-pub(crate) unsafe extern "C" fn transform_override_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn transform_override_less(
+    a: &View<TransformOverride, Const>,
+    b: &View<TransformOverride, Const>,
 ) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const TransformOverride = va as *const TransformOverride;
-    let b: *const TransformOverride = vb as *const TransformOverride;
-    // SAFETY: the sort comparator contract guarantees `va` and `vb` each point
-    // to a live `ufbx_transform_override` element of the array being sorted.
-    unsafe { (*a).node_id < (*b).node_id }
+    a.copied().node_id < b.copied().node_id
 }
 
 // ufbx.c:26640-26756 `ufbxi_create_anim_imp`
@@ -4957,20 +4891,10 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
             dst.set_internal_key(get_name_key(dst.prop_name_view().bytes()));
         }
 
-        // Sort `anim->prop_overrides` first by `prop_name` only so we can deduplicate and
-        // convert them to global strings in `ufbxi_strings[]` if possible.
-        // SAFETY: the run is the fresh non-null push of `prop_overrides.count`
-        // elements addressed from its own list base; the comparator takes no
-        // user data, so the null `user` is what it expects.
-        unsafe {
-            unstable_sort(
-                anim.prop_overrides_view().data() as *mut PropOverride as *mut c_void,
-                anim.prop_overrides_view().count(),
-                size_of::<PropOverride>(),
-                prop_override_prop_name_less,
-                ptr::null_mut(),
-            );
-        }
+        unstable_sort_run(
+            Run::from_list(anim.prop_overrides_view()),
+            prop_override_prop_name_less,
+        );
 
         // C: `const ufbx_string *global_str = ufbxi_strings, *global_end = global_str + ufbxi_arraycount(ufbxi_strings);`
         // The C cursor pair becomes an index pair over the table viewed as
@@ -5030,18 +4954,10 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
             prev_name = over.prop_name();
         }
 
-        // Sort `anim->prop_overrides` to the actual order expected by evaluation.
-        // SAFETY: as for the first sort — the same fresh run, addressed from
-        // its own list base, with a user-data-free comparator.
-        unsafe {
-            unstable_sort(
-                anim.prop_overrides_view().data() as *mut PropOverride as *mut c_void,
-                anim.prop_overrides_view().count(),
-                size_of::<PropOverride>(),
-                prop_override_less,
-                ptr::null_mut(),
-            );
-        }
+        unstable_sort_run(
+            Run::from_list(anim.prop_overrides_view()),
+            prop_override_less,
+        );
 
         for i in 1..prop_overrides.count {
             // C: `const ufbx_prop_override *prev/next = &anim->prop_overrides.data[i - 1 / i];`
@@ -5080,17 +4996,10 @@ pub(crate) fn create_anim_imp(ac: &CreateAnimContext) -> Result<FinishedImp<Anim
             List::from_raw_parts(data, count)
         };
         anim.transform_overrides_view().set(transform_overrides);
-        // SAFETY: sorting the fresh non-null run just checked, over its own
-        // count and from its own list base; the comparator takes no user data.
-        unsafe {
-            unstable_sort(
-                anim.transform_overrides_view().data() as *mut TransformOverride as *mut c_void,
-                anim.transform_overrides_view().count(),
-                size_of::<TransformOverride>(),
-                transform_override_less,
-                ptr::null_mut(),
-            );
-        }
+        unstable_sort_run(
+            Run::from_list(anim.transform_overrides_view()),
+            transform_override_less,
+        );
     }
 
     ac.set_imp(ac.result_view().push::<AnimImp>(1));
@@ -5857,21 +5766,7 @@ impl<M: Mode> View<BakeProp, M> {
 
 // ufbx.c:26820-26829 `ufbxi_bake_prop_less`
 #[cfg(feature = "baking")]
-pub(crate) unsafe extern "C" fn bake_prop_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> bool {
-    ufbxi_ignore!(user);
-    // SAFETY: the sort comparator contract guarantees `va` and `vb` each point
-    // to a live `ufbxi_bake_prop` element of the array being sorted, and the
-    // sort writes nothing through the array while a comparison runs, so the
-    // elements are frozen for these borrows — the `Const` mint contract.
-    let a: &View<BakeProp, Const> =
-        unsafe { View::<BakeProp, Const>::from_ptr(va as *const BakeProp) };
-    // SAFETY: as above, for `vb`.
-    let b: &View<BakeProp, Const> =
-        unsafe { View::<BakeProp, Const>::from_ptr(vb as *const BakeProp) };
+pub(crate) fn bake_prop_less(a: &View<BakeProp, Const>, b: &View<BakeProp, Const>) -> bool {
     if a.sort_id() != b.sort_id() {
         return a.sort_id() < b.sort_id();
     }
@@ -5880,8 +5775,7 @@ pub(crate) unsafe extern "C" fn bake_prop_less(
     }
     // C compares the two `prop_name` pointers themselves before `strcmp`.
     if a.prop_name() != b.prop_name() {
-        // SAFETY: both `prop_name`s are pooled NUL-terminated strings, so
-        // `strcmp` stays inside them.
+        // SAFETY: both names are interned NUL-terminated strings.
         return unsafe { strcmp(a.prop_name(), b.prop_name()) } < 0;
     }
     false
@@ -6156,16 +6050,11 @@ pub(crate) fn finalize_bake_times(bc: &BakeContext, p_dst: &mut BakeTimeList) ->
     }
 
     let mut num_times: usize = bc.tmp_times_view().num_items();
-    let times_ptr: *mut BakeTime = bc
+    let times = bc
         .tmp_prop_view()
-        .push_pop::<BakeTime>(bc.tmp_times_view(), num_times);
-    ufbxi_check_err!(bc.error_view(), !times_ptr.is_null(), "times");
-
-    // SAFETY: `times_ptr` is the non-null (checked), initialized `num_times`
-    // element run just popped into `bc.tmp_prop`; that buffer keeps it stable
-    // for the rest of this function. The run retains its full allocation
-    // length while the passes below shrink the logical `num_times` prefix.
-    let times: Run<'_, BakeTime> = unsafe { Run::from_raw_parts(times_ptr, num_times) };
+        .push_pop_run::<BakeTime>(bc.tmp_times_view(), num_times);
+    ufbxi_check_err!(bc.error_view(), times.is_some(), "times");
+    let times = times.unwrap();
     sort_bake_times(bc, times)?;
 
     // Deduplicate times
@@ -7250,13 +7139,10 @@ pub(crate) unsafe fn bake_node_imp(
         }
     }
 
-    let baked_node: *mut BakedNode = bc.tmp_nodes_view().push_zero::<BakedNode>(1);
-    ufbxi_check_err!(bc.error_view(), !baked_node.is_null(), "baked_node");
-
-    // SAFETY: `baked_node` is the non-null (checked) zeroed `ufbx_baked_node`
-    // just pushed onto `bc.tmp_nodes`, arena memory with write-capable
-    // provenance that stays put for the bake.
-    let baked_node_view: &View<BakedNode> = unsafe { View::<BakedNode>::from_ptr(baked_node) };
+    let baked_node_view = bc.tmp_nodes_view().push_zero_one::<BakedNode>();
+    ufbxi_check_err!(bc.error_view(), baked_node_view.is_some(), "baked_node");
+    let baked_node_view = baked_node_view.unwrap();
+    let baked_node = baked_node_view.get();
 
     baked_node_view.set_element_id(node.element().element_id());
     baked_node_view.set_typed_id(node.element().typed_id());
@@ -7616,33 +7502,18 @@ pub(crate) unsafe fn bake_element(
 // ufbx.c:27675-27680 `ufbxi_baked_node_less`
 #[cfg(feature = "baking")]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn baked_node_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const BakedNode = va as *const BakedNode;
-    let b: *const BakedNode = vb as *const BakedNode;
-    // SAFETY: the sort comparator contract guarantees `va` and `vb` each point
-    // to a live `ufbx_baked_node` element of the array being sorted.
-    unsafe { (*a).typed_id < (*b).typed_id }
+pub(crate) fn baked_node_less(a: &View<BakedNode, Const>, b: &View<BakedNode, Const>) -> bool {
+    a.typed_id() < b.typed_id()
 }
 
 // ufbx.c:27682-27687 `ufbxi_baked_element_less`
 #[cfg(feature = "baking")]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn baked_element_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn baked_element_less(
+    a: &View<BakedElement, Const>,
+    b: &View<BakedElement, Const>,
 ) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const BakedElement = va as *const BakedElement;
-    let b: *const BakedElement = vb as *const BakedElement;
-    // SAFETY: the sort comparator contract guarantees `va` and `vb` each point
-    // to a live `ufbx_baked_element` element of the array being sorted.
-    unsafe { (*a).element_id < (*b).element_id }
+    a.element_id() < b.element_id()
 }
 
 // ufbx.c:27689-27793 `ufbxi_bake_anim`
@@ -7725,28 +7596,13 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
     // Pops bc's bake-prop stack into bc's tmp buf; `num_props` is that stack's
     // own item count, so the pop is exact, and the sort is then over exactly
     // the popped run.
-    let props_ptr: *mut BakeProp = bc
+    let props = bc
         .tmp_view()
-        .push_pop::<BakeProp>(bc.tmp_bake_props_view(), num_props);
-    ufbxi_check_err!(bc.error_view(), !props_ptr.is_null(), "props");
+        .push_pop_run::<BakeProp>(bc.tmp_bake_props_view(), num_props);
+    ufbxi_check_err!(bc.error_view(), props.is_some(), "props");
+    let props = props.unwrap();
 
-    // SAFETY: `props_ptr` is the fresh non-null `num_props`-element run just
-    // checked, allocated in `bc.tmp` and stable for the remainder of the bake.
-    // Each slot was initialized while collecting the bake properties above.
-    let props: Run<'_, BakeProp> = unsafe { Run::from_raw_parts(props_ptr, num_props) };
-
-    // SAFETY: `bake_prop_less` compares two slots of `props` and takes no user
-    // data, so the null `user` is what it expects. `Mut` mode supplies the
-    // write-capable base required by the in-place sort.
-    unsafe {
-        unstable_sort(
-            props.as_mut_ptr() as *mut c_void,
-            props.len(),
-            size_of::<BakeProp>(),
-            bake_prop_less,
-            ptr::null_mut(),
-        );
-    }
+    unstable_sort_run(props, bake_prop_less);
 
     // Pre-bake layer weight times
     if !bc.opts_view().ignore_layer_weight_animation() {
@@ -7846,19 +7702,10 @@ pub(crate) fn bake_anim(bc: &BakeContext) -> Result<(), Fail> {
         bc.bake_view()
             .elements_view()
             .set(List::from_raw_parts(elements, num_elements));
-        unstable_sort(
-            bc.bake_view().nodes_view().data() as *mut c_void,
-            bc.bake_view().nodes_view().count(),
-            size_of::<BakedNode>(),
-            baked_node_less,
-            ptr::null_mut(),
-        );
-        unstable_sort(
-            bc.bake_view().elements_view().data() as *mut c_void,
-            bc.bake_view().elements_view().count(),
-            size_of::<BakedElement>(),
+        unstable_sort_run(Run::from_list(bc.bake_view().nodes_view()), baked_node_less);
+        unstable_sort_run(
+            Run::from_list(bc.bake_view().elements_view()),
             baked_element_less,
-            ptr::null_mut(),
         );
     }
 

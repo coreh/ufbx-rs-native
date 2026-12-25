@@ -131,8 +131,8 @@ use crate::native::parse::{
 };
 use crate::native::platform::{
     add_ptr, f64_to_i64, macro_stable_sort, macro_stable_sort_views, math, max_real, max_sz, min32,
-    min_real, min_sz, pack_version, stable_sort, to_size, ufbx_assert, ufbxi_ignore,
-    ufbxi_maybe_null, ufbxi_unreachable, unstable_sort, FACE_GROUP_HASH_BITS, NO_INDEX,
+    min_real, min_sz, pack_version, stable_sort_run, to_size, ufbx_assert, ufbxi_ignore,
+    ufbxi_maybe_null, ufbxi_unreachable, unstable_sort_run, FACE_GROUP_HASH_BITS, NO_INDEX,
 };
 use crate::native::string_pool as sp;
 use crate::native::string_pool::{push_string_place_blob, push_string_place_str};
@@ -2410,15 +2410,10 @@ pub(crate) unsafe fn read_vertex_element(
             }?;
         } else if mapping == sp::ByVertex.as_ptr() || mapping == sp::ByVertice.as_ptr() {
             // Indexed by vertex: Follow through the position index mapping to get the final indices.
-            let new_index_data: *mut u32 = uc.result_view().push::<u32>(mesh.num_indices());
-            ufbxi_check!(uc, !new_index_data.is_null(), "new_index_data");
-            // SAFETY: the non-null `mesh.num_indices()`-element allocation just
-            // pushed on uc's own result buf — one contiguous, write-capable run
-            // that stays alive and unmoved for the loop below (`fix_index`
-            // pushes only warnings, and an arena push never moves a live run).
-            // Its slots are still uninitialized, which the run tolerates.
-            let new_index_run: Run<'_, u32, Mut> =
-                unsafe { Run::<u32, Mut>::from_raw_parts(new_index_data, mesh.num_indices()) };
+            let new_index_run = uc.result_view().push_run::<u32>(mesh.num_indices());
+            ufbxi_check!(uc, new_index_run.is_some(), "new_index_data");
+            let new_index_run = new_index_run.unwrap();
+            let new_index_data = new_index_run.as_mut_ptr();
 
             // `vertex_indices` is the mesh's own initialized list; the loop
             // reads it through the bounded list accessor and writes only the
@@ -2839,32 +2834,14 @@ pub(crate) unsafe fn get_truncated_int_array(
 
 // ufbx.c:13003-13008 `ufbxi_uv_set_less`
 #[inline(never)]
-pub(crate) unsafe extern "C" fn uv_set_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const UvSet = va as *const UvSet;
-    let b: *const UvSet = vb as *const UvSet;
-    // SAFETY: the sort passes two live elements of the `ufbx_uv_set` run it was
-    // handed (the comparator contract this fn is registered under).
-    unsafe { (*a).index < (*b).index }
+pub(crate) fn uv_set_less(a: &View<UvSet, Const>, b: &View<UvSet, Const>) -> bool {
+    a.index() < b.index()
 }
 
 // ufbx.c:13010-13015 `ufbxi_color_set_less`
 #[inline(never)]
-pub(crate) unsafe extern "C" fn color_set_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const ColorSet = va as *const ColorSet;
-    let b: *const ColorSet = vb as *const ColorSet;
-    // SAFETY: the sort passes two live elements of the `ufbx_color_set` run it
-    // was handed (the comparator contract this fn is registered under).
-    unsafe { (*a).index < (*b).index }
+pub(crate) fn color_set_less(a: &View<ColorSet, Const>, b: &View<ColorSet, Const>) -> bool {
+    a.index() < b.index()
 }
 
 // ufbx.c:13017-13022 `ufbxi_sort_uv_sets`
@@ -2875,20 +2852,7 @@ pub(crate) fn sort_uv_sets(uc: &Context, sets: Run<'_, UvSet>) -> Result<(), Fai
         uc.grow_tmp_arr(sets.len() * size_of::<UvSet>()),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_uv_set)))"
     );
-    // SAFETY: `sets` carries a live `UvSet` run and `uc.tmp_arr()` was just
-    // grown to the run's byte size, so both the input run and merge buffer are
-    // in bounds; `uv_set_less` is the comparator for that element type.
-    unsafe {
-        stable_sort(
-            size_of::<UvSet>(),
-            32,
-            sets.as_mut_ptr() as *mut c_void,
-            uc.tmp_arr() as *mut c_void,
-            sets.len(),
-            uv_set_less,
-            core::ptr::null_mut(),
-        )
-    };
+    stable_sort_run(32, sets, uc.tmp_arr_run(), uv_set_less);
     Ok(())
 }
 
@@ -2900,20 +2864,7 @@ pub(crate) fn sort_color_sets(uc: &Context, sets: Run<'_, ColorSet>) -> Result<(
         uc.grow_tmp_arr(sets.len() * size_of::<ColorSet>()),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbx_color_set)))"
     );
-    // SAFETY: `sets` carries a live `ColorSet` run and `uc.tmp_arr()` was just
-    // grown to the run's byte size, so both the input run and merge buffer are
-    // in bounds; `color_set_less` is the comparator for that element type.
-    unsafe {
-        stable_sort(
-            size_of::<ColorSet>(),
-            32,
-            sets.as_mut_ptr() as *mut c_void,
-            uc.tmp_arr() as *mut c_void,
-            sets.len(),
-            color_set_less,
-            core::ptr::null_mut(),
-        )
-    };
+    stable_sort_run(32, sets, uc.tmp_arr_run(), color_set_less);
     Ok(())
 }
 
@@ -2928,18 +2879,11 @@ pub(crate) struct BlendOffset {
 
 // ufbx.c:13037-13042 `ufbxi_blend_offset_less`
 #[inline(never)]
-pub(crate) unsafe extern "C" fn blend_offset_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn blend_offset_less(
+    a: &View<BlendOffset, Const>,
+    b: &View<BlendOffset, Const>,
 ) -> bool {
-    ufbxi_ignore!(user);
-    let a: *const BlendOffset = va as *const BlendOffset;
-    let b: *const BlendOffset = vb as *const BlendOffset;
-    // SAFETY: `stable_sort` invokes this `LessFn` with `va`/`vb` pointing at two
-    // live elements of the `BlendOffset` run it was handed (see
-    // `sort_blend_offsets`, whose stride is `size_of::<BlendOffset>()`).
-    unsafe { (*a).vertex < (*b).vertex }
+    a.copied().vertex < b.copied().vertex
 }
 
 // ufbx.c:13044-13049 `ufbxi_sort_blend_offsets`
@@ -2950,20 +2894,7 @@ pub(crate) fn sort_blend_offsets(uc: &Context, offsets: Run<'_, BlendOffset>) ->
         uc.grow_tmp_arr(offsets.len() * size_of::<BlendOffset>()),
         "ufbxi_grow_array_size((&uc->ator_tmp), sizeof(**(&uc->tmp_arr)), (&uc->tmp_arr), (&uc->tmp_arr_size), (count * sizeof(ufbxi_blend_offset)))"
     );
-    // SAFETY: `offsets` carries a live `BlendOffset` run and `uc.tmp_arr()` was
-    // just grown to the run's byte size, so both the input run and merge
-    // buffer are in bounds; `blend_offset_less` is its comparator.
-    unsafe {
-        stable_sort(
-            size_of::<BlendOffset>(),
-            16,
-            offsets.as_mut_ptr() as *mut c_void,
-            uc.tmp_arr() as *mut c_void,
-            offsets.len(),
-            blend_offset_less,
-            core::ptr::null_mut(),
-        )
-    };
+    stable_sort_run(16, offsets, uc.tmp_arr_run(), blend_offset_less);
     Ok(())
 }
 
@@ -3064,16 +2995,9 @@ pub(crate) fn read_shape(
     }
 
     if !sorted {
-        let offsets: *mut BlendOffset = uc.tmp_stack_view().push::<BlendOffset>(num_offsets);
-        ufbxi_check!(uc, !offsets.is_null(), "offsets");
-        // SAFETY: `offsets` is the non-null `num_offsets`-element allocation
-        // just pushed on uc's own `tmp_stack` — one contiguous, write-capable
-        // run that stays alive and unmoved until the pop below (nothing pushes
-        // or pops that buf in between; `sort_blend_offsets` only grows
-        // `uc->tmp_arr`). Its slots are still uninitialized, which the run
-        // tolerates.
-        let offset_run: Run<'_, BlendOffset, Mut> =
-            unsafe { Run::<BlendOffset, Mut>::from_raw_parts(offsets, num_offsets) };
+        let offset_run = uc.tmp_stack_view().push_run::<BlendOffset>(num_offsets);
+        ufbxi_check!(uc, offset_run.is_some(), "offsets");
+        let offset_run = offset_run.unwrap();
 
         for i in 0..num_offsets {
             // The `shape` lists were published above over the parse-tree
@@ -3511,20 +3435,8 @@ crate::native::zeroed::zeroable_struct! {
 }
 
 // ufbx.c:13287-13292 `ufbxi_less_int32`
-pub(crate) unsafe extern "C" fn less_int32(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> bool {
-    ufbxi_ignore!(user);
-    // SAFETY: `unstable_sort` invokes this `LessFn` with `va`/`vb` pointing at
-    // two live elements of the run it was handed — the `uint32_t` id run in
-    // `assign_face_groups`, whose stride is `size_of::<u32>()`; C-parity reads
-    // each element as `int32_t`, which has the same size and alignment.
-    let a: i32 = unsafe { *(va as *const i32) };
-    // SAFETY: as `va` above.
-    let b: i32 = unsafe { *(vb as *const i32) };
-    a < b
+pub(crate) fn less_int32(a: &View<u32, Const>, b: &View<u32, Const>) -> bool {
+    (a.copied() as i32) < (b.copied() as i32)
 }
 
 // ufbx.c:13294 `ufbx_static_assert(mesh_mat_point_faces, ...)`
@@ -3643,18 +3555,10 @@ pub(crate) fn assign_face_groups(
         }
     }
 
-    // Sort and deduplicate remaining IDs
-    // SAFETY: `ids` spans `num_faces >= num_ids` live `u32`s and `less_int32`
-    // compares elements of exactly that stride.
-    unsafe {
-        unstable_sort(
-            ids as *mut c_void,
-            num_ids as usize,
-            size_of::<u32>(),
-            less_int32,
-            core::ptr::null_mut(),
-        )
-    };
+    // SAFETY: the loop above initialized `ids[0..num_ids]`, a prefix of the
+    // `num_faces`-long run pushed for it.
+    let sorted_ids = unsafe { Run::from_raw_parts(ids, num_ids as usize) };
+    unstable_sort_run(sorted_ids, less_int32);
 
     // The written prefix of `ids`, as per-element scalar handles.
     // SAFETY: the loop above initialized `ids[0..num_ids]` and the sort left
@@ -3682,13 +3586,14 @@ pub(crate) fn assign_face_groups(
     }
 
     // Allocate group info structs
-    let groups: *mut FaceGroup = buf.push_zero::<FaceGroup>(num_groups);
-    ufbxi_check_err!(error, !groups.is_null(), "groups");
+    let group_views = buf.push_zero_run::<FaceGroup>(num_groups);
+    ufbxi_check_err!(error, group_views.is_some(), "groups");
+    let group_views = group_views.unwrap();
+    let groups = group_views.as_mut_ptr();
+    let group_views = group_views.iter();
+
     // C: `for (size_t i = 0; i < num_groups; i++)` — `num_groups <= num_ids <=
     // num_faces`, so the zip stops at `num_groups`.
-    // SAFETY: `groups` is the non-null contiguous `num_groups`-long
-    // `ufbx_face_group` run just pushed into `buf`, live for this call.
-    let group_views = unsafe { SliceViewIter::<FaceGroup>::from_raw_parts(groups, num_groups) };
     for (group, id) in group_views.zip(id_slots.iter()) {
         group.set_id(id.get() as i32);
         group.name_view().set(EMPTY_STRING.0);
@@ -4741,14 +4646,11 @@ pub(crate) fn read_mesh(uc: &Context, node: &NodeView, info: &ElementInfoView) -
                     let arr: Option<&View<ValueArray>> =
                         find_array(n, sp::TextureId.as_ptr(), b'i');
 
-                    let tex: *mut TmpMeshTexture =
-                        uc.tmp_mesh_textures_view().push_zero::<TmpMeshTexture>(1);
-                    ufbxi_check!(uc, !tex.is_null(), "tex");
-                    // SAFETY: `tex` is the fresh non-null single-element push
-                    // checked above, zero-filled on uc's own `tmp_mesh_textures`
-                    // buf and reached through `*mut` (write-capable for `Mut`).
-                    let tex: &View<TmpMeshTexture> =
-                        unsafe { View::<TmpMeshTexture>::from_ptr(tex) };
+                    let tex = uc
+                        .tmp_mesh_textures_view()
+                        .push_zero_one::<TmpMeshTexture>();
+                    ufbxi_check!(uc, tex.is_some(), "tex");
+                    let tex = tex.unwrap();
                     if let Some(arr) = arr {
                         // The `'i'` payload is a run of `size` `u32`s.
                         tex.set_face_texture(arr.data() as *mut u32);
@@ -5188,13 +5090,10 @@ pub(crate) fn read_line(uc: &Context, node: &NodeView, info: &ElementInfoView) -
             }
 
             let mut prev_end: usize = 0;
-            let segment_data: *mut LineSegment = uc.result_view().push::<LineSegment>(num_segments);
-            ufbxi_check!(uc, !segment_data.is_null(), "line->segments.data");
-            // SAFETY: the non-null push above allocated `num_segments`
-            // contiguous, write-capable `LineSegment` slots in uc's stable
-            // result arena. The slots may be initialized through `Mut` views.
-            let segments: Run<'_, LineSegment> =
-                unsafe { Run::from_raw_parts(segment_data, num_segments) };
+            let segments = uc.result_view().push_run::<LineSegment>(num_segments);
+            ufbxi_check!(uc, segments.is_some(), "line->segments.data");
+            let segments = segments.unwrap();
+            let segment_data = segments.as_mut_ptr();
             let mut num_segments_written: usize = 0;
 
             for i in 0..num_point_indices {
@@ -8146,13 +8045,10 @@ pub(crate) unsafe fn read_take_anim_channel(
         find_val1::<usize>(node, sp::KeyCount.as_ptr()),
         "ufbxi_find_val1(node, ufbxi_KeyCount, \"Z\", &num_keys)"
     );
-    let keyframes_data: *mut Keyframe = uc.result_view().push::<Keyframe>(num_keys);
-    ufbxi_check!(uc, !keyframes_data.is_null(), "curve->keyframes.data");
-    // SAFETY: `keyframes_data` is the non-null, contiguous `num_keys`-slot run
-    // just pushed on the result buffer. It is allocated and write-capable, and
-    // remains live and unmoved while this function initializes it and for the
-    // lifetime of the published curve list.
-    let keyframes = unsafe { Run::<Keyframe, Mut>::from_raw_parts(keyframes_data, num_keys) };
+    let keyframes = uc.result_view().push_run::<Keyframe>(num_keys);
+    ufbxi_check!(uc, keyframes.is_some(), "curve->keyframes.data");
+    let keyframes = keyframes.unwrap();
+    let keyframes_data = keyframes.as_mut_ptr();
 
     let mut slope_left: f32 = 0.0f32;
     let mut weight_left: f32 = 0.333333f32;
@@ -9872,13 +9768,9 @@ pub(crate) fn read_legacy_mesh(
     // Optional UV values are stored pretty much like a modern vertex element
     let uv_info = find_child(node, sp::GeometryUVInfo.as_ptr());
     if let Some(uv_info) = uv_info {
-        let set: *mut UvSet = uc.result_view().push_zero::<UvSet>(1);
-        ufbxi_check!(uc, !set.is_null(), "set");
-        // SAFETY: `set` is the fresh zeroed `ufbx_uv_set` pushed into uc's own
-        // `result` buf above, checked non-null — live and unmoved for the rest
-        // of the load, and reached through `*mut` (write-capable provenance for
-        // `Mut`).
-        let set: &View<UvSet> = unsafe { View::<UvSet>::from_ptr(set) };
+        let set = uc.result_view().push_zero_one::<UvSet>();
+        ufbxi_check!(uc, set.is_some(), "set");
+        let set = set.unwrap();
         set.set_index(0);
         set.name_view().set(EMPTY_STRING.0);
         let attrib: &View<VertexAttrib> = set.vertex_uv().attrib_view();
@@ -10662,15 +10554,13 @@ pub(crate) fn resolve_relative_filename<M: Mode>(
     }
 
     let result_cap: usize = prefix_length + src_length + 1;
-    let result: *mut u8 = uc.tmp_stack_view().push::<u8>(result_cap);
-    ufbxi_check!(uc, !result.is_null(), "result");
+    let out = uc.tmp_stack_view().push_run::<u8>(result_cap);
+    ufbxi_check!(uc, out.is_some(), "result");
+    let out = out.unwrap();
+    let result = out.as_mut_ptr();
+
     // C: `char *ptr = result;` — the walking write cursor is carried as
     // `out_ix`, an offset into the scratch run, so `ptr == result + out_ix`.
-    // SAFETY: `result` is the non-null `result_cap`-byte allocation just pushed
-    // on uc's own tmp stack — one contiguous, write-capable run that stays
-    // alive and unmoved until the pop below (nothing pushes or pops that buf in
-    // between). Its bytes are still uninitialized, which the run tolerates.
-    let out: Run<'_, u8, Mut> = unsafe { Run::<u8, Mut>::from_raw_parts(result, result_cap) };
     let mut out_ix: usize = 0;
 
     // Copy prefix and suffix converting separators in the process
@@ -10901,12 +10791,10 @@ pub(crate) fn finalize_mesh(
     }
 
     if mesh.uv_sets().count == 0 && mesh.vertex_uv().exists() {
-        let uv_set: *mut UvSet = buf.push_zero::<UvSet>(1);
-        ufbxi_check_err!(error, !uv_set.is_null(), "uv_set");
-
-        // SAFETY: `uv_set` is the fresh non-null single-element run pushed
-        // above, owned by `buf` — write-capable provenance.
-        let uv_set_view: &View<UvSet> = unsafe { View::<UvSet>::from_ptr(uv_set) };
+        let uv_set_view = buf.push_zero_one::<UvSet>();
+        ufbxi_check_err!(error, uv_set_view.is_some(), "uv_set");
+        let uv_set_view = uv_set_view.unwrap();
+        let uv_set = uv_set_view.get();
         // SAFETY: `name_raw()` addresses the fresh set's own `ufbx_string`; each
         // attribute lens addresses its own field, and the bitwise copies mirror
         // C's struct assignment of non-`Copy` attribute structs read from the
@@ -10937,12 +10825,10 @@ pub(crate) fn finalize_mesh(
     }
 
     if mesh.color_sets().count == 0 && mesh.vertex_color().exists() {
-        let color_set: *mut ColorSet = buf.push_zero::<ColorSet>(1);
-        ufbxi_check_err!(error, !color_set.is_null(), "color_set");
-
-        // SAFETY: `color_set` is the fresh non-null single-element run pushed
-        // above, owned by `buf` — write-capable provenance.
-        let color_set_view: &View<ColorSet> = unsafe { View::<ColorSet>::from_ptr(color_set) };
+        let color_set_view = buf.push_zero_one::<ColorSet>();
+        ufbxi_check_err!(error, color_set_view.is_some(), "color_set");
+        let color_set_view = color_set_view.unwrap();
+        let color_set = color_set_view.get();
         // SAFETY: `name_raw()` addresses the fresh set's own `ufbx_string` and
         // the attribute lens its own field; the bitwise copy mirrors C's struct
         // assignment of a non-`Copy` attribute struct read from the mesh's own

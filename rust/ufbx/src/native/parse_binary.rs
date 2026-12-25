@@ -37,8 +37,8 @@ use crate::native::io::{
 };
 use crate::native::parse::{
     array_type_size, get_read_offset, is_array_node, is_raw_string, normalize_array_type,
-    update_parse_state, ArrayInfo, Context, InnerContext, Node, NodeView, ParseState, Value,
-    ValueArray, ValueNum, ValueType, ARRAY_FLAG_PAD_BEGIN, ARRAY_FLAG_RESULT, ARRAY_FLAG_TMP_BUF,
+    update_parse_state, ArrayInfo, Context, InnerContext, Node, ParseState, Value, ValueArray,
+    ValueNum, ValueType, ARRAY_FLAG_PAD_BEGIN, ARRAY_FLAG_RESULT, ARRAY_FLAG_TMP_BUF,
     MAX_NODE_DEPTH, MAX_NON_ARRAY_VALUES,
 };
 use crate::native::platform::{
@@ -953,12 +953,9 @@ fn binary_parse_node_rec(
 
     // Push the parsed node into the `tmp_stack` buffer, the nodes will be popped by
     // calling code after its done parsing all of it's children.
-    let node: *mut Node = uc.tmp_stack_view().push_zero::<Node>(1);
-    ufbxi_check!(uc, !node.is_null(), "node");
-    // SAFETY: `node` is the freshly pushed, non-null `Node` slot in `uc`'s own
-    // temp stack, which only appends, so the slot stays alive, unmoved and
-    // write-capable for the rest of this call.
-    let node: &NodeView = unsafe { NodeView::from_ptr(node) };
+    let node = uc.tmp_stack_view().push_zero_one::<Node>();
+    ufbxi_check!(uc, node.is_some(), "node");
+    let node = node.unwrap();
 
     // Parse and intern the name to the string pool.
     let mut name: *const u8 = read_bytes(uc, name_len as usize);
@@ -1371,15 +1368,13 @@ fn binary_parse_node_rec(
     } else {
         // Parse up to UFBXI_MAX_NON_ARRAY_VALUES as plain values
         num_values = min32(num_values, MAX_NON_ARRAY_VALUES as u32);
-        let vals: *mut Value = tmp_buf.push::<Value>(num_values as usize);
-        ufbxi_check!(uc, !vals.is_null(), "vals");
+        let vals_run = tmp_buf.push_run::<Value>(num_values as usize);
+        ufbxi_check!(uc, vals_run.is_some(), "vals");
+        let vals_run = vals_run.unwrap();
+        let vals = vals_run.as_mut_ptr();
+
         // The one destination run this branch fills: C's `vals[i]`, indexed by
         // the same `i` the loop below walks.
-        // SAFETY: `vals` is the non-null run of `num_values` `Value` slots just
-        // pushed into `tmp_buf` (checked above); the buf only ever appends
-        // fresh chunks, so the run stays alive and unmoved for the loop — the
-        // same stability C relies on when it holds `vals` across its pushes.
-        let vals_run = unsafe { Run::<Value>::from_raw_parts(vals, num_values as usize) };
         node.set_content_vals(vals);
 
         let mut type_mask: u32 = 0;

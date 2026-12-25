@@ -35,7 +35,7 @@ use crate::native::error::{ufbxi_fmt_err_info, ufbxi_report_err_msg};
 use crate::native::parse::{finish_imp, FinishedImp, ImpHandle, MeshImp, Refcount, SceneImp};
 #[cfg(feature = "subdivision")]
 use crate::native::platform::{
-    max_sz, min_sz, ufbx_assert, ufbxi_dev_assert, ufbxi_unreachable, unstable_sort, NO_INDEX,
+    max_sz, min_sz, ufbx_assert, ufbxi_dev_assert, ufbxi_unreachable, unstable_sort_run, NO_INDEX,
 };
 #[cfg(feature = "subdivision")]
 use crate::native::read::{finalize_mesh, patch_mesh_reals, ref_ptr, update_face_groups};
@@ -813,25 +813,15 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vec4(
 // ufbx.c:29037-29044 `ufbxi_subdivision_weight_less`
 #[cfg(feature = "subdivision")]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn subdivision_weight_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn subdivision_weight_less(
+    a: &View<SubdivisionWeight, Const>,
+    b: &View<SubdivisionWeight, Const>,
 ) -> bool {
-    let _ = user;
-    // SAFETY: the sort comparator contract guarantees `va` and `vb` each point
-    // to a live `SubdivisionWeight` element; `ptr::read` copies each out by value.
-    let (a, b) = unsafe {
-        (
-            core::ptr::read(va as *const SubdivisionWeight),
-            core::ptr::read(vb as *const SubdivisionWeight),
-        )
-    };
-    ufbxi_dev_assert!(a.index != b.index);
-    if a.weight != b.weight {
-        return a.weight > b.weight;
+    ufbxi_dev_assert!(a.index() != b.index());
+    if a.weight() != b.weight() {
+        return a.weight() > b.weight();
     }
-    a.index < b.index
+    a.index() < b.index()
 }
 
 // ufbx.c:29046-29103 `ufbxi_subdivide_sum_vertex_weights`
@@ -937,18 +927,10 @@ pub(crate) unsafe extern "C" fn subdivide_sum_vertex_weights(
         i += 1;
     }
 
-    // SAFETY: `tmp_weights` holds `num_weights` live `SubdivisionWeight` entries
-    // of the passed element size; `subdivision_weight_less` is a matching
-    // comparator and the `null` user pointer is unused by it.
-    unsafe {
-        unstable_sort(
-            tmp_weights_write.as_mut_ptr() as *mut c_void,
-            num_weights,
-            size_of::<SubdivisionWeight>(),
-            subdivision_weight_less,
-            core::ptr::null_mut(),
-        );
-    }
+    unstable_sort_run(
+        tmp_weights_write.subrun(0, num_weights),
+        subdivision_weight_less,
+    );
 
     if sc.max_vertex_weights() != usize::MAX {
         num_weights = min_sz(sc.max_vertex_weights(), num_weights);
@@ -1202,13 +1184,14 @@ pub(crate) fn subdivide_layer(
 
     let mut num_vertex_values: usize = 0;
 
-    let vertex_indices: *mut u32 = sc.result_view().push::<u32>(mesh.num_indices());
-    ufbxi_check_err!(sc.error_view(), !vertex_indices.is_null(), "vertex_indices");
-    // SAFETY: the checked result-arena push owns `num_indices` stable,
-    // write-capable slots. The sentinel pass initializes all of them before
-    // later guarded claims.
-    let vertex_indices_write =
-        unsafe { Run::<u32>::from_raw_parts(vertex_indices, mesh.num_indices()) };
+    let vertex_indices_write = sc.result_view().push_run::<u32>(mesh.num_indices());
+    ufbxi_check_err!(
+        sc.error_view(),
+        vertex_indices_write.is_some(),
+        "vertex_indices"
+    );
+    let vertex_indices_write = vertex_indices_write.unwrap();
+    let vertex_indices = vertex_indices_write.as_mut_ptr();
 
     let min_inputs: usize = max_sz(32, mesh.max_face_triangles().wrapping_add(2));
     ufbxi_check_err!(
@@ -2855,11 +2838,10 @@ pub(crate) unsafe fn subdivide_mesh_level(
     }
 
     let num_faces = result.num_faces();
-    let faces = sc.result_view().push::<Face>(num_faces);
-    ufbxi_check_err!(sc.error_view(), !faces.is_null(), "result->faces.data");
-    // SAFETY: `faces` is the checked fresh `num_faces`-slot result-arena push.
-    // The run permits initialization before the completed list is published.
-    let faces_write = unsafe { Run::<Face>::from_raw_parts(faces, num_faces) };
+    let faces_write = sc.result_view().push_run::<Face>(num_faces);
+    ufbxi_check_err!(sc.error_view(), faces_write.is_some(), "result->faces.data");
+    let faces_write = faces_write.unwrap();
+    let faces = faces_write.as_mut_ptr();
 
     let mut i: usize = 0;
     while i < num_faces {

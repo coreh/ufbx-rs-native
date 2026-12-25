@@ -395,6 +395,52 @@ impl BufView {
         debug_assert!(!core::ptr::eq(self, src));
         push_peek::<T>(self, src, n)
     }
+
+    /// [`Self::push`] as a bounded run; `None` if the allocation failed. The slots
+    /// are uninitialized until written.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_run<T>(&self, n: usize) -> Option<Run<'_, T>> {
+        let data = self.push::<T>(n);
+        // SAFETY: a non-null result is `n` contiguous, writable, arena-stable
+        // slots.
+        (!data.is_null()).then(|| unsafe { Run::from_raw_parts(data, n) })
+    }
+
+    /// [`Self::push_zero`] as a bounded run; `None` if the allocation failed.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_zero_run<T>(&self, n: usize) -> Option<Run<'_, T>> {
+        let data = self.push_zero::<T>(n);
+        // SAFETY: a non-null result is `n` contiguous, writable, arena-stable
+        // slots.
+        (!data.is_null()).then(|| unsafe { Run::from_raw_parts(data, n) })
+    }
+
+    /// [`Self::push_pop`] as a bounded run; `None` if the allocation failed.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_pop_run<T>(&self, src: &BufView, n: usize) -> Option<Run<'_, T>> {
+        let data = self.push_pop::<T>(src, n);
+        // SAFETY: a non-null result is `n` contiguous, writable, arena-stable
+        // slots.
+        (!data.is_null()).then(|| unsafe { Run::from_raw_parts(data, n) })
+    }
+
+    /// C: `ufbxi_push(buf, T, 1)`; `None` if the allocation failed. The value is
+    /// uninitialized until its fields are written.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_one<T>(&self) -> Option<&View<T>> {
+        self.push_run::<T>(1).map(|run| run.at(0))
+    }
+
+    /// C: `ufbxi_push_zero(buf, T, 1)`; `None` if the allocation failed.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn push_zero_one<T>(&self) -> Option<&View<T>> {
+        self.push_zero_run::<T>(1).map(|run| run.at(0))
+    }
 }
 
 impl BufView {

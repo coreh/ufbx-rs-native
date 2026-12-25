@@ -25,9 +25,11 @@ use crate::generated::{Edge, Face, Mesh, TopoEdge, TopoFlags, Vec3};
 #[cfg(feature = "triangulation")]
 use crate::generated::{Vec2, VertexVec3};
 use crate::native::api::get_vertex_vec3;
-use crate::native::platform::{macro_lower_bound_eq, ufbx_assert, unstable_sort, NO_INDEX};
+use crate::native::platform::{macro_lower_bound_eq, ufbx_assert, unstable_sort_run, NO_INDEX};
 #[cfg(feature = "triangulation")]
-use crate::native::platform::{math, max_real, min_real, stable_sort, ufbxi_ignore, KD_FAST_DEPTH};
+use crate::native::platform::{
+    math, max_real, min_real, stable_sort_run, ufbxi_ignore, KD_FAST_DEPTH,
+};
 #[cfg(feature = "triangulation")]
 use crate::native::string_pool::{distsq2, dot3, length3, mul3, slow_normalized_cross3};
 #[cfg(feature = "triangulation")]
@@ -39,9 +41,9 @@ use crate::native::view::{view_read_shared, view_write, Const, Mode, Run, View};
 use crate::prelude::as_f64;
 #[cfg(feature = "triangulation")]
 use crate::prelude::Real;
-use core::ffi::c_void;
 #[cfg(feature = "triangulation")]
 use core::mem::align_of;
+#[cfg(feature = "triangulation")]
 use core::mem::size_of;
 
 // -- KD tree (ufbx.c:28336-28561, `#if UFBXI_FEATURE_KD`)
@@ -503,19 +505,9 @@ pub(crate) unsafe fn kd_check(nc: &NgonContext, points: &[Vec2], indices: &[u32]
 // ufbx.c:28499-28507 `ufbxi_kd_index_less` (an `ufbxi_less_fn`)
 #[cfg(feature = "triangulation")]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn kd_index_less(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> bool {
-    // SAFETY: the sort's comparator contract is that `user` is the value
-    // `kd_build_rec` passed — the `&NgonContext` address — so this forms a
-    // shared borrow of that live context.
-    let nc: &NgonContext = unsafe { &*(user as *const NgonContext) };
+pub(crate) fn kd_index_less(nc: &NgonContext, a: &View<u32, Const>, b: &View<u32, Const>) -> bool {
     let pos: &crate::native::subdivision::VertexVec3View = nc.positions_view();
-    // SAFETY: the comparator contract is that `va`/`vb` address live `u32`
-    // elements of the KD index buffer being sorted.
-    let (a, b) = unsafe { (*(va as *const u32), *(vb as *const u32)) };
+    let (a, b) = (a.copied(), b.copied());
     let a_corner = nc.cur_face_view().index_begin().wrapping_add(a) as usize;
     let a_point = pos.indices_view().copy_at(a_corner) as usize;
     let da: Real = dot3(nc.cur_axis_dir(), pos.values_view().copy_at(a_point));
@@ -531,11 +523,10 @@ pub(crate) unsafe extern "C" fn kd_index_less(
 // (ufbx.c:28511-28512) — same guard split as `ufbxi_kd_check_slow` above.
 #[cfg(feature = "triangulation")]
 #[inline(never)]
-pub(crate) unsafe fn kd_build(
+pub(crate) fn kd_build(
     nc: &NgonContext,
-    indices: *mut u32,
-    tmp: *mut u32,
-    num: u32,
+    indices: Run<'_, u32>,
+    tmp: Run<'_, u32>,
     axis: u32,
     fast_index: u32,
     depth: u32,
@@ -549,30 +540,26 @@ pub(crate) unsafe fn kd_build(
             ufbx_assert!(d.get() < 32);
             d.set(d.get() + 1);
         });
-        // SAFETY: forwards the caller's `nc`/`indices`/`tmp` validity contract
-        // to the recursive body unchanged.
-        unsafe { kd_build_rec(nc, indices, tmp, num, axis, fast_index, depth) };
+        kd_build_rec(nc, indices, tmp, axis, fast_index, depth);
         UFBXI_RECURSION_DEPTH.with(|d| d.set(d.get() - 1));
     }
     #[cfg(not(feature = "regression"))]
     {
-        // SAFETY: forwards the caller's `nc`/`indices`/`tmp` validity contract
-        // to the recursive body unchanged.
-        unsafe { kd_build_rec(nc, indices, tmp, num, axis, fast_index, depth) };
+        kd_build_rec(nc, indices, tmp, axis, fast_index, depth);
     }
 }
 
 // The recursive body (see `kd_check_slow_rec`).
 #[cfg(feature = "triangulation")]
-unsafe fn kd_build_rec(
+fn kd_build_rec(
     nc: &NgonContext,
-    indices: *mut u32,
-    tmp: *mut u32,
-    num: u32,
+    indices: Run<'_, u32>,
+    tmp: Run<'_, u32>,
     axis: u32,
     fast_index: u32,
     depth: u32,
 ) {
+    let num: u32 = indices.len() as u32;
     if num == 0 {
         return;
     }
@@ -586,21 +573,7 @@ unsafe fn kd_build_rec(
     nc.set_cur_axis_dir(axis_dir);
     nc.set_cur_face(face);
 
-    // Sort the remaining indices based on the axis
-    // SAFETY: `indices` addresses `num` live `u32`s and `tmp` is a scratch
-    // buffer of matching size (caller contract), element size / comparator match
-    // `u32` / `kd_index_less`, and the comparator's `user` is `nc`'s own address.
-    unsafe {
-        stable_sort(
-            size_of::<u32>(),
-            16,
-            indices as *mut c_void,
-            tmp as *mut c_void,
-            num as usize,
-            kd_index_less,
-            (nc as *const NgonContext) as *mut c_void,
-        );
-    }
+    stable_sort_run(16, indices, tmp, |a, b| kd_index_less(nc, a, b));
 
     let num_left: u32 = num / 2;
     let begin_right: u32 = num_left.wrapping_add(1);
@@ -614,84 +587,54 @@ unsafe fn kd_build_rec(
             0
         };
 
-        // SAFETY: `num_left = num/2 < num`, so this reads a live entry of the
-        // `num`-element `indices` span the caller vouches for.
-        let index: u32 = unsafe { *indices.add(num_left as usize) };
-        let kd: *mut KdNode = nc.kd_nodes_at(fast_index as usize).as_ptr();
+        let index: u32 = indices.at(num_left as usize).copied();
+        let kd = nc.kd_nodes_at(fast_index as usize);
 
         let corner = face.index_begin.wrapping_add(index) as usize;
         let point_index = pos.indices_view().copy_at(corner) as usize;
         let point = pos.values_view().copy_at(point_index);
-        // SAFETY: `kd` is the address of `nc`'s own live
-        // `kd_nodes[fast_index]` slot.
-        unsafe { (*kd).split = dot3(axis_dir, point) };
-        // SAFETY: `kd` addresses `nc`'s own live `kd_nodes` slot (as above).
-        unsafe {
-            (*kd).index_plus_one = index.wrapping_add(1);
-        }
+        let mut node: KdNode = kd.get();
+        node.split = dot3(axis_dir, point);
+        node.index_plus_one = index.wrapping_add(1);
 
         if depth.wrapping_add(1) == KD_FAST_DEPTH as u32 {
-            // SAFETY: `indices` and `nc.kd_indices()` both point into the single
-            // KD index scratch buffer, so `offset_from` is well defined; `kd`
-            // addresses `nc`'s own live `kd_nodes` slot.
-            unsafe {
-                (*kd).slow_left = indices.offset_from(nc.kd_indices()) as u32;
-                (*kd).slow_right = (*kd).slow_left.wrapping_add(num_left);
-                (*kd).slow_end = (*kd).slow_right.wrapping_add(num_right);
-            }
+            // C: `(uint32_t)(indices - nc->kd_indices)`, both in the one KD
+            // index buffer.
+            let offset = indices.as_mut_ptr() as usize - nc.kd_indices() as usize;
+            node.slow_left = (offset / size_of::<u32>()) as u32;
+            node.slow_right = node.slow_left.wrapping_add(num_left);
+            node.slow_end = node.slow_right.wrapping_add(num_right);
         } else {
-            // SAFETY: `kd` addresses `nc`'s own live `kd_nodes` slot (as above).
-            unsafe {
-                (*kd).slow_left = u32::MAX;
-                (*kd).slow_right = u32::MAX;
-                (*kd).slow_end = u32::MAX;
-            }
+            node.slow_left = u32::MAX;
+            node.slow_right = u32::MAX;
+            node.slow_end = u32::MAX;
         }
+        kd.set(node);
     }
 
     let child_fast: u32 = fast_index.wrapping_mul(2).wrapping_add(1);
-    // SAFETY: the left partition `[0, num_left)` stays within the `num`-element
-    // `indices` span; forwards `nc`/`tmp` validity to the recursive call.
-    unsafe {
-        kd_build(
-            nc,
-            indices,
-            tmp,
-            num_left,
-            axis ^ 1,
-            child_fast.wrapping_add(0),
-            depth.wrapping_add(1),
-        );
-    }
+    kd_build(
+        nc,
+        indices.subrun(0, num_left as usize),
+        tmp,
+        axis ^ 1,
+        child_fast.wrapping_add(0),
+        depth.wrapping_add(1),
+    );
 
     if dst_right != begin_right {
         // C: `memmove(indices + dst_right, indices + begin_right, num_right * sizeof(uint32_t));`
-        // SAFETY: `begin_right + num_right = num` and `dst_right <= begin_right`,
-        // so both `num_right`-element runs lie inside the `num`-element `indices`
-        // span; `ptr::copy` tolerates the overlap (a `memmove`).
-        unsafe {
-            core::ptr::copy(
-                indices.add(begin_right as usize),
-                indices.add(dst_right as usize),
-                num_right as usize,
-            );
-        }
+        indices.copy_within(begin_right as usize, dst_right as usize, num_right as usize);
     }
 
-    // SAFETY: the right partition starts at `indices + dst_right` and spans
-    // `num_right` elements, all inside the `num`-element `indices` span
-    // (`dst_right + num_right <= num`); forwards `nc`/`tmp` validity.
-    unsafe {
-        kd_build(
-            nc,
-            indices.add(dst_right as usize),
-            tmp,
-            num_right,
-            axis ^ 1,
-            child_fast.wrapping_add(1),
-            depth.wrapping_add(1),
-        );
-    }
+    kd_build(
+        nc,
+        indices.subrun(dst_right as usize, num_right as usize),
+        tmp,
+        axis ^ 1,
+        child_fast.wrapping_add(1),
+        depth.wrapping_add(1),
+    );
 }
 
 // -- Triangulation (ufbx.c:28563-28781, `#if UFBXI_FEATURE_TRIANGULATION`)
@@ -852,13 +795,15 @@ pub(crate) unsafe fn triangulate_ngon(nc: &NgonContext, indices: Run<'_, u32>) -
         .checked_add(kd_slow_indices as usize)
         .expect("ngon scratch size overflow");
     ufbx_assert!(scratch_required <= indices.len());
-    let kd_tmp = indices
-        .subrun(face.num_indices as usize, num_kd_indices as usize)
-        .as_mut_ptr();
-    // SAFETY: `kd_indices` holds `num_kd_indices` live entries and `kd_tmp`
-    // is the matching bounded scratch region beginning after the face-sized
-    // prefix.
-    unsafe { kd_build(nc, kd_indices, kd_tmp, num_kd_indices, 0, 0, 0) };
+    let kd_tmp = indices.subrun(face.num_indices as usize, num_kd_indices as usize);
+    kd_build(
+        nc,
+        indices.subrun(0, num_kd_indices as usize),
+        kd_tmp,
+        0,
+        0,
+        0,
+    );
 
     // C: `uint32_t *edges = indices + num_indices - face.num_indices * 2;`
     let edge_begin = indices.len() - edge_words;
@@ -1133,38 +1078,19 @@ impl TopoEdgeView {
 }
 
 // ufbx.c:28783-28789 `ufbxi_topo_less_index_prev_next`
-pub(crate) unsafe extern "C" fn topo_less_index_prev_next(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
+pub(crate) fn topo_less_index_prev_next(
+    a: &View<TopoEdge, Const>,
+    b: &View<TopoEdge, Const>,
 ) -> bool {
-    let _ = user;
-    let a: *const TopoEdge = va as *const TopoEdge;
-    let b: *const TopoEdge = vb as *const TopoEdge;
-    // C: the `prev`/`next` fields temporarily hold vertex indices and are
-    // compared as `int32_t` (a `UFBX_NO_INDEX` sorts as -1, i.e. first).
-    // SAFETY: the sort's comparator contract is that `va`/`vb` address live
-    // `TopoEdge` elements of the array being sorted (`compute_topology`'s `topo`).
-    unsafe {
-        if (*a).prev as i32 != (*b).prev as i32 {
-            return ((*a).prev as i32) < ((*b).prev as i32);
-        }
-        ((*a).next as i32) < ((*b).next as i32)
+    if a.prev() as i32 != b.prev() as i32 {
+        return (a.prev() as i32) < (b.prev() as i32);
     }
+    (a.next() as i32) < (b.next() as i32)
 }
 
 // ufbx.c:28791-28796 `ufbxi_topo_less_index_index`
-pub(crate) unsafe extern "C" fn topo_less_index_index(
-    user: *mut c_void,
-    va: *const c_void,
-    vb: *const c_void,
-) -> bool {
-    let _ = user;
-    let a: *const TopoEdge = va as *const TopoEdge;
-    let b: *const TopoEdge = vb as *const TopoEdge;
-    // SAFETY: the sort's comparator contract is that `va`/`vb` address live
-    // `TopoEdge` elements of the array being sorted (`compute_topology`'s `topo`).
-    unsafe { ((*a).index as i32) < ((*b).index as i32) }
+pub(crate) fn topo_less_index_index(a: &View<TopoEdge, Const>, b: &View<TopoEdge, Const>) -> bool {
+    (a.index() as i32) < (b.index() as i32)
 }
 
 // ufbx.c:28798-28875 `ufbxi_compute_topology`
@@ -1175,7 +1101,6 @@ pub(crate) unsafe extern "C" fn topo_less_index_index(
 pub(crate) unsafe fn compute_topology<M: Mode>(mesh: &View<Mesh, M>, topo: Run<'_, TopoEdge>) {
     let num_indices: usize = mesh.num_indices();
     assert_eq!(topo.len(), num_indices);
-    let topo_ptr = topo.as_mut_ptr();
 
     // Temporarily use `prev` and `next` for vertices
     let mut fi: u32 = 0;
@@ -1207,17 +1132,7 @@ pub(crate) unsafe fn compute_topology<M: Mode>(mesh: &View<Mesh, M>, topo: Run<'
         fi = fi.wrapping_add(1);
     }
 
-    // SAFETY: `topo` addresses `num_indices` live `TopoEdge`s, the element size
-    // and comparator match that type, and the comparator takes no `user` data.
-    unsafe {
-        unstable_sort(
-            topo_ptr as *mut c_void,
-            num_indices,
-            size_of::<TopoEdge>(),
-            topo_less_index_prev_next,
-            core::ptr::null_mut(),
-        );
-    }
+    unstable_sort_run(topo.subrun(0, num_indices), topo_less_index_prev_next);
 
     if !mesh.edges_view().data().is_null() {
         let mut ei: u32 = 0;
@@ -1286,17 +1201,7 @@ pub(crate) unsafe fn compute_topology<M: Mode>(mesh: &View<Mesh, M>, topo: Run<'
         i0 = i1 + 1;
     }
 
-    // SAFETY: `topo` addresses `num_indices` live `TopoEdge`s, the element size
-    // and comparator match that type, and the comparator takes no `user` data.
-    unsafe {
-        unstable_sort(
-            topo_ptr as *mut c_void,
-            num_indices,
-            size_of::<TopoEdge>(),
-            topo_less_index_index,
-            core::ptr::null_mut(),
-        );
-    }
+    unstable_sort_run(topo.subrun(0, num_indices), topo_less_index_index);
 
     // Fix `prev` and `next` to the actual index values
     let mut fi: u32 = 0;
