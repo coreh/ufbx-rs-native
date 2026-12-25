@@ -215,24 +215,21 @@ pub(crate) fn peek_array<const N: usize>(uc: &Context) -> Option<[u8; N]> {
     (!data.is_null()).then(|| unsafe { *(data as *const [u8; N]) })
 }
 
-// The leading `size` bytes of the result are read, the rest are zero.
+// The type code of a value and the 12 bytes after it. The two are copied apart, so
+// the payload reads below hit the stores of the copy exactly (a 13-byte copy splits
+// them, and the failed store forwarding was measurable).
 #[inline(always)]
-fn read_array<const N: usize>(uc: &Context, size: usize) -> Option<[u8; N]> {
-    let mut dst = [0u8; N];
-    let data: *const u8 = read_bytes(uc, size);
-    if data.is_null() {
-        return None;
-    }
-    // SAFETY: a non-null result addresses `size` readable bytes.
-    dst[..size].copy_from_slice(unsafe { slice_from_ptr(data, size) });
-    Some(dst)
+fn peek_value(uc: &Context) -> Option<(u8, [u8; 12])> {
+    let data: *const u8 = peek_bytes(uc, 13);
+    // SAFETY: a non-null result addresses 13 readable bytes.
+    (!data.is_null()).then(|| unsafe { (*data, *(data.add(1) as *const [u8; 12])) })
 }
 
-// The 12 payload bytes after the type code of a peeked value, in native byte
-// order: C's `val = ufbxi_swap_endian_value(uc, val, type)`.
-fn value_words(uc: &Context, window: &[u8; 13], type_: u8) -> Option<[u8; 12]> {
+// The payload of a peeked value in native byte order: C's `val =
+// ufbxi_swap_endian_value(uc, val, type)`.
+fn value_words(uc: &Context, value: &[u8; 12], type_: u8) -> Option<[u8; 12]> {
     let mut words = [0u8; 12];
-    let swapped = swap_endian_value(uc, &window[1..], type_)?;
+    let swapped = swap_endian_value(uc, value, type_)?;
     Run::from_mut_slice(&mut words[..swapped.len()]).copy_from(swapped);
     Some(words)
 }
@@ -471,19 +468,18 @@ pub(crate) fn binary_parse_multivalue_array(
         // slots, C's `d` / `d++` walk.
         let dst_run = dst.run_mut::<String>();
         for i in 0..size {
-            let val_bytes = peek_array::<13>(uc);
+            let val_bytes = peek_value(uc);
             ufbxi_check!(uc, val_bytes.is_some(), "val");
-            let val_bytes = val_bytes.unwrap();
-            let type_: u8 = val_bytes[0];
+            let (type_, value) = val_bytes.unwrap();
             ufbxi_check!(
                 uc,
                 type_ == b'S' || type_ == b'R',
                 "type == 'S' || type == 'R'"
             );
-            let mut value_bytes: &[u8] = &val_bytes[1..];
+            let mut value_bytes: &[u8] = &value;
             let swapped;
             if file_big_endian {
-                swapped = value_words(uc, &val_bytes, type_);
+                swapped = value_words(uc, &value, type_);
                 ufbxi_check!(uc, swapped.is_some(), "val");
                 value_bytes = swapped.as_ref().unwrap();
             }
@@ -530,13 +526,13 @@ pub(crate) fn binary_parse_multivalue_array(
         ($m_dst:ty, $m_type:expr, $m_read:ident) => {{
             let d: Run<$m_dst> = dst.run_mut();
             while base < size {
-                let val_bytes = peek_array::<13>(uc);
+                let val_bytes = peek_value(uc);
                 ufbxi_check!(uc, val_bytes.is_some(), "val");
-                let val_bytes = val_bytes.unwrap();
-                if val_bytes[0] != $m_type {
+                let (type_, value) = val_bytes.unwrap();
+                if type_ != $m_type {
                     break;
                 }
-                d.write_at(base, $m_read(&val_bytes[1..]));
+                d.write_at(base, $m_read(&value));
                 consume_bytes(uc, 1 + size_of::<$m_dst>());
                 base += 1;
             }
@@ -566,14 +562,13 @@ pub(crate) fn binary_parse_multivalue_array(
             let d: Run<$m_dst> = dst.run_mut();
             let mut i: usize = base;
             while i < size {
-                let val_bytes = peek_array::<13>(uc);
+                let val_bytes = peek_value(uc);
                 ufbxi_check!(uc, val_bytes.is_some(), "val");
-                let val_bytes = val_bytes.unwrap();
-                let type_: u8 = val_bytes[0];
-                let mut value_bytes: &[u8] = &val_bytes[1..];
+                let (type_, value) = val_bytes.unwrap();
+                let mut value_bytes: &[u8] = &value;
                 let swapped;
                 if file_big_endian {
-                    swapped = value_words(uc, &val_bytes, type_);
+                    swapped = value_words(uc, &value, type_);
                     ufbxi_check!(uc, swapped.is_some(), "val");
                     value_bytes = swapped.as_ref().unwrap();
                 }
@@ -817,31 +812,31 @@ fn binary_parse_node_rec(
     let values_len: u64;
     let name_len: u8;
     let header_size: usize = if uc.version() >= 7500 { 25 } else { 13 };
-    let header = read_array::<25>(uc, header_size);
-    ufbxi_check!(uc, header.is_some(), "header");
-    let header = header.unwrap();
-    let mut header_words = [0u8; 24];
+    let header: *const u8 = read_bytes(uc, header_size);
+    ufbxi_check!(uc, !header.is_null(), "header");
+    // SAFETY: `header_size` readable bytes of the parser window, which nothing
+    // refills until the fields are read out below.
+    let header = unsafe { slice_from_ptr(header, header_size) };
+    let mut swapped_words = [0u8; 24];
     if uc.version() >= 7500 {
-        let words = &mut header_words[..24];
+        let mut words: &[u8] = &header[..24];
         if uc.file_big_endian() {
-            let swapped = swap_endian(uc, &header[..24], 3, 8);
+            let swapped = swap_endian(uc, words, 3, 8);
             ufbxi_check!(uc, swapped.is_some(), "header_words");
-            Run::from_mut_slice(words).copy_from(swapped.unwrap());
-        } else {
-            words.copy_from_slice(&header[..24]);
+            Run::from_mut_slice(&mut swapped_words).copy_from(swapped.unwrap());
+            words = &swapped_words;
         }
         end_offset = read_u64(&words[0..]);
         num_values64 = read_u64(&words[8..]);
         values_len = read_u64(&words[16..]);
         name_len = header[24];
     } else {
-        let words = &mut header_words[..12];
+        let mut words: &[u8] = &header[..12];
         if uc.file_big_endian() {
-            let swapped = swap_endian(uc, &header[..12], 3, 4);
+            let swapped = swap_endian(uc, words, 3, 4);
             ufbxi_check!(uc, swapped.is_some(), "header_words");
-            Run::from_mut_slice(words).copy_from(swapped.unwrap());
-        } else {
-            words.copy_from_slice(&header[..12]);
+            Run::from_mut_slice(&mut swapped_words[..12]).copy_from(swapped.unwrap());
+            words = &swapped_words;
         }
         end_offset = read_u32(&words[0..]) as u64;
         num_values64 = read_u32(&words[4..]) as u64;
@@ -906,14 +901,14 @@ fn binary_parse_node_rec(
 
         // Peek the first bytes of the array. We can always look at least 13 bytes
         // ahead safely as valid FBX files must end in a 13/25 byte NULL record.
-        let data = peek_array::<13>(uc);
+        let data = peek_value(uc);
         ufbxi_check!(uc, data.is_some(), "data");
-        let data = data.unwrap();
+        let (data_type, data_words) = data.unwrap();
 
         // Check if the data type is one of the explicit array types (post-7000).
         // Otherwise we form the array by concatenating all the normal values of the
         // node (pre-7000)
-        let mut c: u8 = data[0];
+        let mut c: u8 = data_type;
 
         // HACK: Override the "type" if either the array is empty or we want to
         // specifically ignore the contents.
@@ -927,16 +922,15 @@ fn binary_parse_node_rec(
         let mut deferred: bool = false;
 
         if c == b'c' || c == b'b' || c == b'i' || c == b'l' || c == b'f' || c == b'd' {
-            let mut arr_words = [0u8; 12];
-            arr_words.copy_from_slice(&data[1..]);
+            let mut arr_words = data_words;
             if uc.file_big_endian() {
-                let swapped = swap_endian(uc, &data[1..], 3, 4);
+                let swapped = swap_endian(uc, &data_words, 3, 4);
                 ufbxi_check!(uc, swapped.is_some(), "arr_words");
                 Run::from_mut_slice(&mut arr_words).copy_from(swapped.unwrap());
             }
 
             // Parse the array header from the prefix we already peeked above.
-            let mut src_type: u8 = data[0];
+            let mut src_type: u8 = data_type;
             let size: u32 = read_u32(&arr_words[0..]);
             let encoding: u32 = read_u32(&arr_words[4..]);
             let encoded_size: u32 = read_u32(&arr_words[8..]);
@@ -1212,14 +1206,13 @@ fn binary_parse_node_rec(
         while i < num_values as usize {
             // The file must end in a 13/25 byte NULL record, so we can peek
             // up to 13 bytes safely here.
-            let data = peek_array::<13>(uc);
+            let data = peek_value(uc);
             ufbxi_check!(uc, data.is_some(), "data");
-            let data = data.unwrap();
-            let type_: u8 = data[0];
-            let mut value_bytes: &[u8] = &data[1..];
+            let (type_, value) = data.unwrap();
+            let mut value_bytes: &[u8] = &value;
             let swapped;
             if uc.file_big_endian() {
-                swapped = value_words(uc, &data, type_);
+                swapped = value_words(uc, &value, type_);
                 ufbxi_check!(uc, swapped.is_some(), "value");
                 value_bytes = swapped.as_ref().unwrap();
             }
